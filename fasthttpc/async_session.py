@@ -44,6 +44,8 @@ from .retry           import Retry
 from .tls13 import AsyncTLSStream
 from .protocol.async_h2 import AsyncHttp2Connection, H2StreamRefused
 from .protocol.http2_parser import Http2ConnectionError, Http2StreamError
+from .protocol.websocket import (CLOSE_NORMAL, DEFAULT_MAX_MESSAGE, GUID, WebSocketCore, WebSocketFrame,
+                                 handshake_request, validate_handshake_response)
 from .transport.proxy import (ProxyConfig, absolute_form, async_connect_to_proxy,
                               async_connect_via_proxy, authority, forward_proxy_headers,
                               parse_proxy_url, resolve_proxy, select_proxy)
@@ -1894,13 +1896,21 @@ class AsyncSession:
 
                                                                                 
 
-    async def ws_connect(self, url: str) -> "AsyncWebSocket":
-        """Async WebSocket bağlantısı açar."""
-        return await AsyncWebSocket.connect(_api.join_base(self.base_url, url), self)
+    async def ws_connect(self, url: str, *, compression: bool = True,
+                         max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
+        """Async WebSocket bağlantısı açar.
 
-    async def websocket(self, url: str) -> "AsyncWebSocket":
+        ``compression``: tarayıcılar gibi permessage-deflate (RFC 7692) teklif edilir; sunucu
+        kabul ederse iki yön de sıkıştırılır. ``max_size``: birleştirilmiş ve açılmış tek
+        mesajın üst sınırı (bayt); aşan bağlantı 1009 ile kapatılır, ``None`` sınırsızdır.
+        """
+        return await AsyncWebSocket.connect(_api.join_base(self.base_url, url), self,
+                                            compression=compression, max_size=max_size)
+
+    async def websocket(self, url: str, *, compression: bool = True,
+                        max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
         """Senkron ``Session.websocket`` ile aynı ad (``ws_connect`` takma adı)."""
-        return await self.ws_connect(url)
+        return await self.ws_connect(url, compression=compression, max_size=max_size)
 
                                                                                 
 
@@ -1950,48 +1960,37 @@ class AsyncWebSocket:
     yükseltilemez), ``proxy``/``proxies``/rotasyon varsa proxy tüneli üzerinden.
     """
 
-    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    GUID = GUID
 
-    def __init__(self, reader: Any, writer: Any):
+    def __init__(self, reader: Any, writer: Any, core: "WebSocketCore | None" = None,
+                 write_timeout: "float | None" = None):
         self._reader = reader
         self._writer = writer
-        self._buf    = bytearray()
-        self._closed = False
+        self._core = core if core is not None else WebSocketCore()
+        self._write_timeout = write_timeout
+        self._released = False
 
     @classmethod
-    async def connect(cls, url: str, session: AsyncSession) -> "AsyncWebSocket":
-        import base64, hashlib, os
+    async def connect(cls, url: str, session: AsyncSession, compression: bool = True,
+                      max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
         from urllib.parse import urlparse
-        from .protocol.http2_parser import _validate_ws_handshake_response
         u   = URL(url)
         tls = u.scheme in ("wss", "https")
+        default = 443 if tls else 80
         # URL modeli şema-varsayılan portu yalnızca http/https için bilir.
-        port = urlparse(str(url)).port or (443 if tls else 80)
-        key = base64.b64encode(os.urandom(16)).decode()
-        expected = base64.b64encode(hashlib.sha1((key + cls.GUID).encode()).digest()).decode()
-
+        port = urlparse(str(url)).port or default
         proxy_cfg, proxy_url = session._select_proxy(u)
         try:
             reader, writer, _ = await session._connect(
                 u.host, port, proxy_cfg, alpn=["http/1.1"], tls=tls)
-        except Exception:
+        except Exception as e:
             if proxy_url and session._rotator:
                 session._rotator.mark_failed(proxy_url)
-            raise
+            raise_translated(e, connecting=True)
 
         try:
-            default = 443 if tls else 80
-            host = f"[{u.host}]" if ":" in u.host else u.host
-            hostport = host if port == default else f"{host}:{port}"
-            req = (
-                f"GET {u.raw_path.decode()} HTTP/1.1\r\n"
-                f"Host: {hostport}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            )
-            writer.write(req.encode("latin-1"))
+            req, expected = handshake_request(u.host, port, default, u.raw_path.decode(), compression)
+            writer.write(req)
             await _drain(writer, session.timeout.write)
 
             resp = bytearray()
@@ -2004,64 +2003,75 @@ class AsyncWebSocket:
                 if len(resp) > 65536:
                     raise ProtocolError("WebSocket Upgrade response headers are too large.")
             head, _, leftover = bytes(resp).partition(b"\r\n\r\n")
-            _validate_ws_handshake_response(head, expected)
-        except BaseException:
+            core = WebSocketCore(validate_handshake_response(head, expected, compression), max_size)
+        except BaseException as e:
             writer.close()
-            raise
+            raise_translated(e)
 
-        ws = cls(reader, writer)
-        ws._buf += leftover          # 101'den hemen sonra gelen frame'ler kaybolmasın
-        return ws
+        core.feed(leftover)          # 101'den hemen sonra gelen frame'ler kaybolmasın
+        return cls(reader, writer, core, session.timeout.write)
+
+    async def _send(self, data: bytes) -> None:
+        try:
+            self._writer.write(data)
+            await _drain(self._writer, self._write_timeout)
+        except OSError as e:
+            raise_translated(e)
+
+    async def _flush(self) -> None:
+        """Çekirdeğin ürettiği yanıtlar (pong, kapanış). Karşı taraf kapatmış olabilir."""
+        core = self._core
+        if core.outgoing:
+            data, core.outgoing = bytes(core.outgoing), bytearray()
+            try:
+                self._writer.write(data)
+                await B.wait_for(self._writer.drain(), 2.0 if core.closed else self._write_timeout)
+            except (OSError, asyncio.TimeoutError, RuntimeError) as e:
+                if not core.closed:
+                    raise_translated(e)
+                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
 
     async def send_text(self, text: str) -> None:
-        from .protocol.http2_parser import WebSocketFrame
-        frame = WebSocketFrame(WebSocketFrame.OP_TEXT, text.encode("utf-8"))
-        self._writer.write(frame.serialize())
-        await self._writer.drain()
+        await self._send(self._core.send(WebSocketFrame.OP_TEXT, text.encode("utf-8")))
 
     async def send_binary(self, data: bytes) -> None:
-        from .protocol.http2_parser import WebSocketFrame
-        frame = WebSocketFrame(WebSocketFrame.OP_BINARY, bytes(data))
-        self._writer.write(frame.serialize())
-        await self._writer.drain()
+        await self._send(self._core.send(WebSocketFrame.OP_BINARY, bytes(data)))
 
     async def recv(self) -> "tuple[int, bytes]":
-        """Tek frame oku. Döner: ``(opcode, payload)``; bağlantı kapanırsa ``(OP_CLOSE, b"")``."""
-        from .protocol.http2_parser import WebSocketFrame
+        """Sıradaki TAM mesaj (parçaları birleştirilmiş, sıkıştırması açılmış): ``(opcode, payload)``.
+        Bağlantı kapandıysa ``(OP_CLOSE, kapanış yükü ya da b"")``."""
+        core = self._core
         while True:
-            frame, consumed = WebSocketFrame.parse(bytes(self._buf))
-            if frame:
-                del self._buf[:consumed]
-                if frame.opcode == WebSocketFrame.OP_PING:
-                    pong = WebSocketFrame(WebSocketFrame.OP_PONG, frame.payload)
-                    self._writer.write(pong.serialize())
-                    await self._writer.drain()
-                    continue
-                if frame.opcode == WebSocketFrame.OP_CLOSE:
-                    self._closed = True
-                return frame.opcode, frame.payload
-            chunk = await self._reader.read(4096)
-            if not chunk:
-                self._closed = True
-                return WebSocketFrame.OP_CLOSE, b""
-            self._buf += chunk
+            await self._flush()
+            got = core.next_message()
+            if got is not None:
+                return got
+            try:
+                chunk = await self._reader.read(65536)
+            except OSError as e:
+                raise_translated(e)
+            if chunk:
+                core.feed(chunk)
+            else:
+                core.eof()
 
     async def recv_text(self) -> str:
-        """Sıradaki frame'in metni (kapanışta ``""``)."""
-        _, payload = await self.recv()
-        return payload.decode("utf-8", errors="replace")
+        """Sıradaki mesajın metni (kapanışta ``""``)."""
+        op, payload = await self.recv()
+        return "" if op == WebSocketFrame.OP_CLOSE else payload.decode("utf-8", errors="replace")
 
     async def close(self) -> None:
-        if not self._closed:
-            from .protocol.http2_parser import WebSocketFrame
-            self._closed = True
-            try:
-                self._writer.write(WebSocketFrame(
-                    WebSocketFrame.OP_CLOSE, (1000).to_bytes(2, "big")).serialize())
-                await B.wait_for(self._writer.drain(), 2.0)
-            except (OSError, asyncio.TimeoutError, RuntimeError) as e:
-                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
-        self._writer.close()
+        if self._released:
+            return
+        self._released = True
+        core = self._core
+        if not core.closed:
+            core.outgoing += core.close(CLOSE_NORMAL)
+            core.closed = True
+        try:
+            await self._flush()
+        finally:
+            self._writer.close()
         try:
             await B.wait_closed(self._writer)
         except OSError as e:

@@ -20,6 +20,7 @@ from typing import (
 )
 from .headers import Headers
 from ..exceptions import HTTPStatusError
+from ..sse import EventStreamParser, ServerSentEvent, check_content_type
 from ..streaming import (
     DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder, LineSplitter, Rechunker, TextRechunker,
     StreamConsumed, StreamClosed, ResponseNotRead,
@@ -347,6 +348,19 @@ class Response:
         for ln in splitter.flush():
             yield conv(ln)
 
+    def iter_sse(self) -> "Iterator[ServerSentEvent]":
+        """Server-Sent Events akışındaki olaylar (``Content-Type: text/event-stream``), geldikleri
+        anda. Yanıtı ``stream=True`` ile isteyin; aksi hâlde akışın bitmesi beklenir::
+
+            with s.get(url, stream=True) as r:
+                for ev in r.iter_sse():
+                    print(ev.event, ev.data)
+        """
+        check_content_type(self.headers.get("content-type"))
+        parser = EventStreamParser()
+        for c in self._decoded():
+            yield from parser.feed(c)
+
     def _line_conv(self, decode_unicode: bool) -> "Callable[[bytes], bytes | str]":
         if not decode_unicode:
             return lambda b: b
@@ -488,6 +502,17 @@ class Response:
                         yield conv(ln)
             for ln in splitter.flush():
                 yield conv(ln)
+        return self._atrack(gen())
+
+    def aiter_sse(self) -> "AsyncIterator[ServerSentEvent]":
+        """:meth:`iter_sse`'in async karşılığı."""
+        async def gen() -> "AsyncGenerator[ServerSentEvent, None]":
+            check_content_type(self.headers.get("content-type"))
+            parser = EventStreamParser()
+            async with aclosing(self._adecoded()) as src:
+                async for c in src:
+                    for ev in parser.feed(c):
+                        yield ev
         return self._atrack(gen())
 
     async def aclose(self) -> None:

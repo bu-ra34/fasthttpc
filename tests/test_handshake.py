@@ -283,14 +283,14 @@ def test_senkron_ikinci_server_hello_tipi_ve_boyutu():
     with pytest.raises(TLSProtocolError, match=r"unexpected_message: .*while expecting second ServerHello \(2\)"):
         ta._recv_handshake_message(FakeSocket(plain_records(b"\x08\xff\xff\xff")), "second ServerHello",
                                    expect_type=2)
-    with pytest.raises(TLSProtocolError, match="decode_error: 2. ServerHello makul boyutu"):
+    with pytest.raises(TLSProtocolError, match="decode_error: second ServerHello is unreasonably large"):
         ta._recv_handshake_message(FakeSocket(plain_records(b"\x02\xff\xff\xff")), "second ServerHello",
                                    expect_type=2)
     # HRR'den önce görülmüş CCS ile birlikte ikinci CCS reddedilir (el sıkışma boyunca tek CCS).
     st = {"ccs_seen": True}
     with pytest.raises(TLSProtocolError, match="second change_cipher_spec"):
         ta._recv_handshake_message(FakeSocket(CCS_REC + plain_records(server_hello(SID, PUB))),
-                                   "2. ServerHello", st, expect_type=2)
+                                   "second ServerHello", st, expect_type=2)
 
 
 def test_downgrd_isareti_mesajda():

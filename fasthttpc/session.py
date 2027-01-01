@@ -40,6 +40,7 @@ from .metrics    import RequestMetrics
 from .cache      import CacheExchange, ResponseCache, serve
 from .buffer     import AdaptiveReceiver, get_pool
 from .timeout    import Timeout
+from .protocol.websocket import DEFAULT_MAX_MESSAGE
 from .config     import Limits, environ_ca_bundle, resolve_verify
 from .security.client_cert import ClientCert
 from .retry      import Retry
@@ -1579,7 +1580,8 @@ class Session:
                             params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks,
                             stream=stream, proxy=proxy)
 
-    def websocket(self, url: str) -> "WebSocketConnection":
+    def websocket(self, url: str, *, compression: bool = True,
+                  max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "WebSocketConnection":
         """
         WebSocket bağlantısı açar (RFC 6455 HTTP Upgrade handshake).
         'ws://' ve 'wss://' şemalarını destekler; 'wss://' TLS fingerprint
@@ -1589,9 +1591,14 @@ class Session:
             with session.websocket("wss://example.com/socket") as ws:
                 ws.send_text("merhaba")
                 opcode, payload = ws.recv()
+
+        ``compression``: tarayıcılar gibi permessage-deflate (RFC 7692) teklif edilir; sunucu
+        kabul ederse iki yön de sıkıştırılır. ``max_size``: birleştirilmiş ve açılmış tek
+        mesajın üst sınırı (bayt); aşan bağlantı 1009 ile kapatılır, ``None`` sınırsızdır.
         """
         from .protocol.http2_parser import WebSocketConnection
-        return WebSocketConnection.handshake(self, _api.join_base(self.base_url, url))
+        return WebSocketConnection.handshake(self, _api.join_base(self.base_url, url),
+                                             compression=compression, max_size=max_size)
 
     def post(self, url: "str | URL", data: Any = None, json: Any = None, headers: HeadersArg = None,
              files: "dict[str, Any] | None" = None, allow_redirects: bool = True,

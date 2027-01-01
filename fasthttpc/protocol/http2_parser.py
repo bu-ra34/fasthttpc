@@ -20,11 +20,14 @@ from enum import IntEnum
 from typing import Iterable, Iterator, Optional, Generator
 
 from .._log import get_logger
-from ..exceptions import ProtocolError
+from ..exceptions import ProtocolError, TLSError, raise_translated
+from ..security.alerts import describe_alert
 from ..transport.iotimeout import (IOTimeouts, is_attributed, send_all, total_timeout_error,
                                   write_timeout_error)
 # Content-Encoding açma tek yerde: fasthttpc.streaming (çıktısı sınırlı açıcı, FHC-07).
 from ..streaming import DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder
+from .websocket import (CLOSE_NORMAL, DEFAULT_MAX_MESSAGE, GUID, WebSocketCore, WebSocketFrame, handshake_request,
+                        validate_handshake_response as _validate_ws_handshake_response)
 logger = get_logger("http2")
 
 
@@ -1921,7 +1924,6 @@ class HTTP2Detector:
                                      
                                                                                
 
-import base64, hashlib, os as _os
 
 class _PlainSocketAdapter:
     """
@@ -1948,133 +1950,19 @@ class _PlainSocketAdapter:
         return chunk, 23                                        
 
 
-class WebSocketFrame:
-    """RFC 6455 WebSocket frame."""
-    OP_CONTINUATION = 0x0
-    OP_TEXT         = 0x1
-    OP_BINARY       = 0x2
-    OP_CLOSE        = 0x8
-    OP_PING         = 0x9
-    OP_PONG         = 0xA
-
-    def __init__(self, opcode: int, payload: bytes, fin: bool = True, mask: bool = True):
-        self.opcode  = opcode
-        self.payload = payload
-        self.fin     = fin
-        self.mask    = mask
-
-    def serialize(self) -> bytes:
-        """Frame'i wire bytes'a çevir (client→server: maskelenmiş)."""
-        b0 = (0x80 if self.fin else 0) | (self.opcode & 0x0F)
-        pl = self.payload
-        n  = len(pl)
-
-        if self.mask:
-            masking_key = _os.urandom(4)
-            masked      = bytes(b ^ masking_key[i % 4] for i, b in enumerate(pl))
-        else:
-            masking_key = b""
-            masked      = pl
-
-        mask_bit = 0x80 if self.mask else 0
-
-        if n < 126:
-            header = bytes([b0, mask_bit | n])
-        elif n < 65536:
-            header = bytes([b0, mask_bit | 126]) + struct.pack("!H", n)
-        else:
-            header = bytes([b0, mask_bit | 127]) + struct.pack("!Q", n)
-
-        return header + masking_key + masked
-
-    @classmethod
-    def parse(cls, data: bytes) -> tuple[Optional["WebSocketFrame"], int]:
-        """
-        Wire bytes'tan frame parse et.
-        Döner: (frame, consumed_bytes) veya (None, 0) yetersiz veri ise
-        """
-        if len(data) < 2:
-            return None, 0
-
-        b0     = data[0]; b1 = data[1]
-        fin    = bool(b0 & 0x80)
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        pl_len = b1 & 0x7F
-        pos    = 2
-
-        if pl_len == 126:
-            if len(data) < pos + 2: return None, 0
-            pl_len = struct.unpack("!H", data[pos:pos+2])[0]; pos += 2
-        elif pl_len == 127:
-            if len(data) < pos + 8: return None, 0
-            pl_len = struct.unpack("!Q", data[pos:pos+8])[0]; pos += 8
-
-        if masked:
-            if len(data) < pos + 4: return None, 0
-            mk  = data[pos:pos+4]; pos += 4
-        else:
-            mk  = b""
-
-        if len(data) < pos + pl_len:
-            return None, 0
-
-        payload = bytes(data[pos:pos + pl_len])
-        if masked:
-            payload = bytes(b ^ mk[i % 4] for i, b in enumerate(payload))
-
-        return cls(opcode, payload, fin=fin, mask=False), pos + pl_len
-
-
-def _validate_ws_handshake_response(head: bytes, expected_accept: str) -> None:
-    """RFC 6455 §4.1 — sunucunun Upgrade yanıtını doğrular.
-
-    head: status satırı + header'lar (\r\n\r\n hariç). Status kodu TAM
-    OLARAK 101 olmalı; Upgrade: websocket, Connection: upgrade ve doğru
-    Sec-WebSocket-Accept zorunludur. Aksi hâlde ConnectionError.
-    """
-    lines = head.split(b"\r\n")
-    status_line = lines[0].decode("latin-1", errors="replace")
-    parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
-        raise ConnectionError(f"Invalid status line in the WebSocket Upgrade response: {status_line[:100]!r}")
-    if int(parts[1]) != 101:
-        raise ConnectionError(
-            f"WebSocket Upgrade failed: server returned {parts[1]} (expected 101): "
-            f"{status_line[:100]!r}"
-        )
-    hdrs: dict[str, list[str]] = {}
-    for line in lines[1:]:
-        if b":" not in line:
-            continue
-        k, _, v = line.partition(b":")
-        hdrs.setdefault(k.strip().lower().decode("latin-1"), []).append(
-            v.strip().decode("latin-1")
-        )
-    if [v.lower() for v in hdrs.get("upgrade", [])] != ["websocket"]:
-        raise ConnectionError("WebSocket Upgrade response has no 'Upgrade: websocket'.")
-    conn_tokens = {t.strip().lower() for v in hdrs.get("connection", []) for t in v.split(",")}
-    if "upgrade" not in conn_tokens:
-        raise ConnectionError("WebSocket Upgrade response has no 'Connection: Upgrade'.")
-    accepts = hdrs.get("sec-websocket-accept", [])
-    if not accepts:
-        raise ConnectionError("WebSocket Upgrade response has no Sec-WebSocket-Accept, rejected.")
-    if len(accepts) != 1 or accepts[0] != expected_accept:
-        raise ConnectionError("Wrong WebSocket Accept key, possible MITM!")
-
-
 class WebSocketConnection:
     """
     HTTP Upgrade → WebSocket bağlantısı.
-    Senkron mesaj gönderme/alma desteği.
+    Senkron mesaj gönderme/alma desteği. Protokol kuralları (parçalı mesajlar, sıkıştırma,
+    kapanış) :class:`~fasthttpc.protocol.websocket.WebSocketCore` içindedir.
     """
-    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    GUID = GUID
 
-    def __init__(self, conn, url: str, wire=None, session=None):
+    def __init__(self, conn, url: str, wire=None, session=None, core: "WebSocketCore | None" = None):
         self._conn    = conn
         self._url     = url
-        self._buf     = bytearray()
-        self._closed  = False
+        self._core    = core if core is not None else WebSocketCore()
+        self._released = False
         self._session = session
         # wire: send_record/recv_record arayüzüne sahip nesne (EncryptedSocket
         # ya da _PlainSocketAdapter). Geriye dönük uyumluluk için verilmezse
@@ -2082,7 +1970,8 @@ class WebSocketConnection:
         self._wire    = wire if wire is not None else conn.socket
 
     @classmethod
-    def handshake(cls, session, url: str) -> "WebSocketConnection":
+    def handshake(cls, session, url: str, compression: bool = True,
+                  max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "WebSocketConnection":
         """
         HTTP Upgrade handshake gerçekleştirir, WebSocketConnection döner.
         Hem 'wss://' (TLS üzerinden, fingerprint taklidiyle) hem 'ws://'
@@ -2092,11 +1981,6 @@ class WebSocketConnection:
         u = FURL(url) if isinstance(url, str) else url
         use_tls = u.scheme in ("wss", "https")
 
-        key      = base64.b64encode(_os.urandom(16)).decode()
-        expected = base64.b64encode(
-            hashlib.sha1((key + cls.GUID).encode()).digest()
-        ).decode()
-
         # session.timeout bir Timeout nesnesidir; settimeout() float/None ister.
         # Bağlantı/TLS el sıkışması pool'un connect zaman aşımıyla yapılır,
         # sonrasındaki okumalar (Upgrade yanıtı + frame'ler) read zaman aşımıyla.
@@ -2104,7 +1988,11 @@ class WebSocketConnection:
         read_timeout = getattr(tmo, "read_timeout", tmo)
         write_timeout = getattr(tmo, "write_timeout", read_timeout)
 
-        conn = session.pool.acquire(u)
+        connecting = True
+        try:
+            conn = session.pool.acquire(u)
+        except Exception as e:
+            raise_translated(e, connecting)
         try:
             if use_tls:
                 if not conn.tls_established:
@@ -2117,7 +2005,7 @@ class WebSocketConnection:
                     conn.tls_established = True
                 alpn = (getattr(conn.socket, "state", None) or {}).get("alpn", "")
                 if alpn not in ("", "http/1.1") or getattr(conn, "h2_conn", None) is not None:
-                    raise ConnectionError(
+                    raise ProtocolError(
                         f"Server selected ALPN {alpn!r} for a WebSocket; only 'http/1.1' "
                         "was offered (WebSocket Upgrade is not possible over HTTP/2)."
                     )
@@ -2130,94 +2018,107 @@ class WebSocketConnection:
                 # ki WebSocketFrame gönderim/alım kodu değişmeden çalışsın.
                 conn.socket.settimeout(read_timeout)
                 wire = _PlainSocketAdapter(conn.socket)
+            connecting = False
             # Gönderimler (Upgrade isteği, frame'ler) Timeout.write ile sınırlı.
             wire.io = IOTimeouts(read_timeout, write_timeout)
 
-            default_port = 443 if use_tls else 80
-            host = f"[{u.host}]" if ":" in u.host else u.host
-            hostport = host if u.port == default_port else f"{host}:{u.port}"
-            req = (
-                f"GET {u.raw_path.decode()} HTTP/1.1\r\n"
-                f"Host: {hostport}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            )
-            wire.send_record(req.encode("latin-1"))
+            req, expected = handshake_request(u.host, u.port, 443 if use_tls else 80,
+                                              u.raw_path.decode(), compression)
+            wire.send_record(req)
 
             # Yanıt başlığını oku (101'den hemen sonra gelen frame'ler kaybolmasın).
             resp_raw = b""
             while b"\r\n\r\n" not in resp_raw:
                 msg, mt = wire.recv_record(skip_post_handshake=True)
                 if not msg:
-                    raise ConnectionError(
+                    raise ProtocolError(
                         f"Connection closed before the WebSocket Upgrade response was complete: {resp_raw[:200]!r}"
                     )
                 if mt == 23:
                     resp_raw += msg
                 if len(resp_raw) > 65536:
-                    raise ConnectionError("WebSocket Upgrade response headers are too large.")
+                    raise ProtocolError("WebSocket Upgrade response headers are too large.")
 
             head, _, leftover = resp_raw.partition(b"\r\n\r\n")
-            _validate_ws_handshake_response(head, expected)
-        except BaseException:
+            core = WebSocketCore(_validate_ws_handshake_response(head, expected, compression), max_size)
+        except BaseException as e:
             # Handshake başarısız olduysa (KeyboardInterrupt dahil) bağlantıyı havuzda kilitli/yarım
             # bırakmamak için kapatıp semaphore'u serbest bırakıyoruz.
             conn.close()
             session.pool.release(conn)
-            raise
+            raise_translated(e, connecting)
 
-        ws = cls(conn, url, wire, session=session)
-        ws._buf += leftover
+        ws = cls(conn, url, wire, session=session, core=core)
+        core.feed(leftover)
         return ws
 
+    def _send(self, data: bytes) -> None:
+        try:
+            self._wire.send_record(data)
+        except OSError as e:
+            raise_translated(e)
+
+    def _flush(self) -> None:
+        """Çekirdeğin ürettiği yanıtlar (pong, kapanış). Karşı taraf kapatmış olabilir."""
+        core = self._core
+        if core.outgoing:
+            data, core.outgoing = bytes(core.outgoing), bytearray()
+            try:
+                self._wire.send_record(data)
+            except OSError as e:
+                if not core.closed:
+                    raise_translated(e)
+                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
+
     def send_text(self, text: str) -> None:
-        frame = WebSocketFrame(WebSocketFrame.OP_TEXT, text.encode("utf-8"))
-        self._wire.send_record(frame.serialize())
+        self._send(self._core.send(WebSocketFrame.OP_TEXT, text.encode("utf-8")))
 
     def send_binary(self, data: bytes) -> None:
-        frame = WebSocketFrame(WebSocketFrame.OP_BINARY, data)
-        self._wire.send_record(frame.serialize())
+        self._send(self._core.send(WebSocketFrame.OP_BINARY, bytes(data)))
 
     def recv(self) -> tuple[int, bytes]:
-        """Tek frame oku. Döner: (opcode, payload)"""
+        """Sıradaki TAM mesaj (parçaları birleştirilmiş, sıkıştırması açılmış): ``(opcode, payload)``.
+        Bağlantı kapandıysa ``(OP_CLOSE, kapanış yükü ya da b"")``."""
+        core = self._core
         while True:
-            frame, consumed = WebSocketFrame.parse(self._buf)
-            if frame:
-                del self._buf[:consumed]
-                if frame.opcode == WebSocketFrame.OP_PING:
-                    pong = WebSocketFrame(WebSocketFrame.OP_PONG, frame.payload)
-                    self._wire.send_record(pong.serialize())
-                    continue
-                return frame.opcode, frame.payload
-
-            msg, mt = self._wire.recv_record(skip_post_handshake=True)
-            if mt == 23:
-                self._buf += msg
-            elif not msg:
-                self._closed = True
-                return WebSocketFrame.OP_CLOSE, b""
+            self._flush()
+            got = core.next_message()
+            if got is not None:
+                return got
+            try:
+                msg, mt = self._wire.recv_record(skip_post_handshake=True)
+            except OSError as e:
+                raise_translated(e)
+            if mt == 23 and msg:
+                core.feed(msg)
+            elif not msg or (mt == 21 and msg[1:2] == b"\x00"):      # TCP EOF / TLS close_notify
+                core.eof()
+            elif mt == 21:
+                raise TLSError(f"Encrypted TLS alert from the server: {describe_alert(bytes(msg))}")
 
     def recv_text(self) -> str:
-        _, payload = self.recv()
-        return payload.decode("utf-8", errors="replace")
+        """Sıradaki mesajın metni (kapanışta ``""``)."""
+        op, payload = self.recv()
+        return "" if op == WebSocketFrame.OP_CLOSE else payload.decode("utf-8", errors="replace")
 
     def close(self) -> None:
-        if not self._closed:
-            frame = WebSocketFrame(WebSocketFrame.OP_CLOSE, struct.pack("!H", 1000))
-            try:
-                self._wire.send_record(frame.serialize())
-            except OSError as e:  # ConnectionError dahil — karşı taraf zaten kapatmış olabilir
-                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
-            self._closed = True
-        # WebSocket bağlantısı artık HTTP keep-alive için yeniden kullanılamaz
-        # (protokol Upgrade edildi) — soketi kapatıp havuzdaki semaphore'u
-        # serbest bırakıyoruz. release() olmadan bu bağlantı slotu kalıcı
-        # sızar (daha önce HTTP/2 tarafında düzelttiğimiz sorunla aynı kalıp).
-        self._conn.close()
-        if self._session is not None:
-            self._session.pool.release(self._conn)
+        if self._released:
+            return
+        self._released = True
+        core = self._core
+        if not core.closed:
+            core.outgoing += core.close(CLOSE_NORMAL)
+            core.closed = True
+        try:
+            self._flush()
+        finally:
+            # WebSocket bağlantısı artık HTTP keep-alive için yeniden kullanılamaz
+            # (protokol Upgrade edildi) — soketi kapatıp havuzdaki semaphore'u
+            # serbest bırakıyoruz. release() olmadan bu bağlantı slotu kalıcı
+            # sızar (daha önce HTTP/2 tarafında düzelttiğimiz sorunla aynı kalıp).
+            self._conn.close()
+            if self._session is not None:
+                self._session.pool.release(self._conn)
 
     def __enter__(self): return self
     def __exit__(self, *a): self.close()

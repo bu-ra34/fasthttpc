@@ -45,6 +45,7 @@ from .retry         import Retry
 from .transport.mock import MockTransport, BaseTransport
 from .multipart     import encode_multipart
 from .models.response import Response
+from .sse import ServerSentEvent
 from .exceptions    import (
     CertificateError, ConnectError, ConnectTimeout, DecodeError, HTTPError, HTTPStatusError,
     InvalidURL, NetworkError, PoolTimeout, ProtocolError, ProxyError, ReadTimeout, RequestError,
@@ -88,6 +89,7 @@ __all__ = [
     "BaseTransport",
     "encode_multipart",
     "Response",
+    "ServerSentEvent",
     "HTTPStatusError",
     "HTTPError",
     "RequestError",
