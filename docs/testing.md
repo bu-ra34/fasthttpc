@@ -23,6 +23,35 @@ assert len(transport.requests) == 2
 - For a custom transport subclass `fasthttpc.BaseTransport` and implement
   `handle_request(request) -> Response`.
 
+## Fuzzing
+
+`python -m fuzz` (from a source checkout) feeds malformed server data to every parser
+and to whole connections, and keeps going for as long as it is told:
+
+```bash
+python -m fuzz --seconds 3600 --jobs 4        # all targets
+python -m fuzz --seconds 600 http1 tls13      # only these
+python -m fuzz --replay .fuzz/findings/http1/NAME/input http1
+```
+
+- **Targets:** HPACK, QPACK, WebSocket, SSE, body decoders, text headers (cookies,
+  Alt-Svc, auth challenges, cache directives), URLs, DNS HTTPS records, ECH configurations,
+  TLS messages one by one, HTTP/1.1 and HTTP/2 responses, TLS 1.3 and TLS 1.2
+  handshakes, QUIC packets and frames, and HTTP/3 streams. In the encrypted protocols the
+  test server knows the keys, so the damage reaches the parser behind the encryption.
+- **What counts as a finding:** any exception outside fasthttpc's documented
+  classes, an input that takes longer than 5 seconds, a different result when the same
+  bytes arrive split differently, or a different result from `Session` and `AsyncSession`.
+  HPACK is also compared with the `hpack` package when it is installed.
+- **How it works:** inputs that reach new code are kept and mutated further. Coverage comes
+  from `sys.monitoring` (Python 3.12 or later; 3.14 also tracks branches); only the
+  standard library is used, no network.
+- **Output:** the inputs (shortened) and tracebacks in `.fuzz/findings`, the corpus in
+  `.fuzz/corpus`, and how long each target ran in `.fuzz/runs.jsonl`.
+
+The normal test suite replays every input that ever failed (`tests/fuzz_girdileri`) and a
+short, repeatable run of each target.
+
 ## Live HTTP/3 tests
 
 The regular test suite is fully offline: HTTP/3 is exercised against local

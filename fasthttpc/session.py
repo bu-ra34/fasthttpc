@@ -19,6 +19,7 @@ import threading
 import time
 from typing import (TYPE_CHECKING, Any, Generator, Iterable, Optional, TypedDict,
                     Union)
+from urllib.parse import urljoin, urlsplit
 
 from .models.urls     import URL
 from .models.headers  import Headers, check_header_field, check_request_line
@@ -33,7 +34,7 @@ from .transport.proxy           import (ProxyConfig, absolute_form, authority, f
 from .security.tls_adapter      import TLSAdapter
 from .security.alerts          import describe_alert
 from .protocol.http1_parser     import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
-                                         response_framing)
+                                         MAX_INTERIM_RESPONSES, is_interim, parse_head, response_framing)
 from .streaming  import IncrementalDecoder, decode_body
 from .protocol.http2_parser     import Http2ConnectionError, Http2RefusedError, Http2StreamError
 from .protocol.sync_h2 import Http2Connection
@@ -55,7 +56,7 @@ from . import _api
 from ._api       import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                           ParamsArg, ProxyArg, TimeoutArg)
 from ._body      import StreamingBody
-from .exceptions import (ECHError, NetworkError, ProtocolError, ProxyError, TLSError, TooManyRedirects,
+from .exceptions import (ECHError, InvalidURL, NetworkError, ProtocolError, ProxyError, TLSError, TooManyRedirects,
                          UnrewindableBodyError, raise_translated, translate)
 from .auth       import resolve_auth, netrc_credentials, BasicAuth
 from .plugins    import Plugin, RetryPlugin, call_sync
@@ -97,24 +98,17 @@ class _CertKw(TypedDict, total=False):
 def _resolve_location(base: URL, location: str) -> str:
     """Redirect ``Location`` başlığını mutlak URL'ye çevirir (RFC 9110 §10.2.2).
 
-    Mutlak, protokol-göreli (``//host/yol``), kökten (``/yol``) ve göreli
-    (``yol``) biçimlerin hepsini destekler.
+    Göreli biçimler (``//host/yol``, ``/yol``, ``yol``, ``../yol``, ``?sorgu``) RFC 3986
+    §5'e göre çözülür; http(s) dışındaki şema :class:`~fasthttpc.exceptions.InvalidURL`.
     """
-    location = location.strip()
-    if location.startswith(("http://", "https://")):
-        return location
-    if location.startswith("//"):
-        return f"{base.scheme}:{location}"
-
-    default_port = 443 if base.scheme == "https" else 80
-    netloc = base.host if base.port == default_port else f"{base.host}:{base.port}"
-    origin = f"{base.scheme}://{netloc}"
-
-    if location.startswith("/"):
-        return origin + location
-
-    base_dir = base.path.rsplit("/", 1)[0]
-    return f"{origin}{base_dir}/{location}"
+    try:
+        target = urljoin(str(base), location.strip())
+        scheme = urlsplit(target).scheme
+    except ValueError as e:
+        raise InvalidURL(f"Invalid redirect Location {location!r}: {e}") from e
+    if scheme not in ("http", "https"):
+        raise InvalidURL(f"Redirect to an unsupported URL scheme: {location!r}")
+    return target
 
 
 def _proxy_spec(proxy: "ProxySpec", proxies: "ProxySpec") -> "ProxySpec":
@@ -1088,7 +1082,7 @@ class Session:
                     h1_pairs += forward_proxy_headers(fwd)
                 for k, v in h1_pairs:
                     req_lines.append(f"{k}: {v}")
-                head = "\r\n".join(req_lines).encode("ascii") + b"\r\n\r\n"
+                head = "\r\n".join(req_lines).encode("latin-1") + b"\r\n\r\n"
                 if req.stream is None:
                     raw_bytes = head + req.body
                     if metrics: metrics.bytes_sent = len(raw_bytes)
@@ -1103,65 +1097,34 @@ class Session:
                                                                             
                 # bytearray + kaldığı yerden arama: header'lar çok record'a bölünse
                 # bile birleştirme/arama doğrusal kalır.
-                header_acc  = bytearray()
                 got_bytes   = False   # yanıttan en az 1 bayt geldi mi (yeniden deneme güvenliği)
-                first_byte  = True
-                sep         = -1
-                while True:
-                    chunk = self._read_app_data(conn)
-                    if not chunk:
+                first_body_chunk = b""
+                for _ in range(MAX_INTERIM_RESPONSES + 1):
+                    header_acc = bytearray(first_body_chunk)
+                    sep = header_acc.find(b"\r\n\r\n")
+                    while sep == -1:
+                        if len(header_acc) > MAX_RESPONSE_HEADER_BYTES:
+                            raise ProtocolError(
+                                f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
+                        chunk = self._read_app_data(conn)
+                        if not chunk:
+                            # CRLF CRLF görülmeden kapanış: yarım başlık bloğu yanıt SAYILMAZ.
+                            raise ConnectionResetError(
+                                "Server closed the connection before the response headers were complete."
+                                if header_acc else "Server closed the connection without sending a response.")
+                        if not got_bytes and metrics:
+                            metrics.first_byte_time = time.perf_counter()
+                        got_bytes = True
+                        search_from = max(0, len(header_acc) - 3)
+                        header_acc += chunk
+                        sep = header_acc.find(b"\r\n\r\n", search_from)
+                    headers_raw      = bytes(header_acc[:sep])
+                    first_body_chunk = bytes(header_acc[sep + 4:])
+                    status_code, http10, resp_headers = parse_head(headers_raw)
+                    if not is_interim(status_code):
                         break
-                    got_bytes = True
-                    if first_byte and metrics:
-                        metrics.first_byte_time = time.perf_counter()
-                        first_byte = False
-                    search_from = max(0, len(header_acc) - 3)
-                    header_acc += chunk
-                    sep = header_acc.find(b"\r\n\r\n", search_from)
-                    if sep != -1:
-                        break
-                    if len(header_acc) > MAX_RESPONSE_HEADER_BYTES:
-                        raise ProtocolError(
-                            f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
-                header_buf = bytes(header_acc)
-
-                if not header_buf:
-                    raise ConnectionResetError("Server closed the connection without sending a response.")
-                if sep == -1:
-                    # CRLF CRLF görülmeden kapanış: yarım başlık bloğu yanıt SAYILMAZ
-                    # (eskiden sep=-1 dilimleri çöp başlık/gövde üretip 200 dönüyordu).
-                    raise ConnectionResetError(
-                        "Server closed the connection before the response headers were complete.")
-
-                headers_raw      = header_buf[:sep]
-                first_body_chunk = header_buf[sep + 4:]
-
-                                                                              
-                resp_headers = Headers()
-                lines        = headers_raw.split(b"\r\n")
-                for line in lines[1:]:
-                    if b":" not in line:
-                        continue
-                    hk, _, hv = line.partition(b":")
-                    try:
-                        k_str = hk.strip().decode("latin-1")
-                        v_str = hv.strip().decode("latin-1")
-                        resp_headers.add(k_str, v_str)
-                    except (UnicodeDecodeError, ValueError) as e:
-                        logger.debug("Invalid response header skipped %r: %s", line[:80], e)
-
-                             
-                status_code = 0
-                try:
-                    parts = lines[0].decode("ascii", errors="ignore").split(" ", 2)
-                    if len(parts) >= 2:
-                        status_code = int(parts[1])
-                except (ValueError, IndexError):
-                    pass
-
-                                                                           
-                                                                    
-                http10   = lines[0].upper().startswith(b"HTTP/1.0")
+                else:
+                    raise ProtocolError("Server sent too many interim (1xx) responses.")
                 # RFC 9112 §6.3; çelişkili/geçersiz çerçeveleme -> ConnectionError (bağlantı kapanır)
                 framing  = response_framing(req.method, status_code, resp_headers, http10)
                 conn_hdr = resp_headers.get("connection", "").lower()
@@ -1554,7 +1517,7 @@ class Session:
                     }
 
                 if resp.status_code in (301, 302, 303):
-                    method = "GET"
+                    method = "HEAD" if method.upper() == "HEAD" else "GET"
                     body   = b""
                     merged = {k: v for k, v in merged.items()
                               if k.lower() not in ("content-type", "content-length",

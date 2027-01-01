@@ -45,6 +45,8 @@ def test_akis_beklenmeyen_hata_yukselir(monkeypatch):
     from fasthttpc import streaming
 
     class Patlak:
+        eof, unused_data = False, b""
+
         def decompress(self, chunk, max_length=0):
             raise RuntimeError("beklenmeyen")
 

@@ -3,6 +3,8 @@ from collections.abc import Mapping, MutableMapping
 import re
 import typing
 
+from ..exceptions import InvalidURL
+
 # HTTP header adları ve değerleri RFC 7230 §3.2.4 gereği ISO-8859-1 (latin-1)
 # alfabesindedir, ASCII değil. latin-1, 0-255 arası her byte için bire bir
 # (kayıpsız) bir Unicode karşılığa sahiptir; bu yüzden hiçbir zaman
@@ -38,7 +40,7 @@ def check_request_line(method: str, target: str) -> None:
     if not _TOKEN_RE.match(method) or method.startswith(":"):
         raise ValueError(f"Invalid HTTP method: {method!r}")
     if not target or _BAD_TARGET_RE.search(target):
-        raise ValueError(f"Request target must not contain control characters (CR/LF/NUL etc.): {target!r}")
+        raise InvalidURL(f"Request target must not contain control characters (CR/LF/NUL etc.): {target!r}")
 
 
 class Headers(MutableMapping[str, str]):
@@ -83,7 +85,7 @@ class Headers(MutableMapping[str, str]):
 
     def __getitem__(self, key: str) -> str:
         """Key'i bul, varsa tüm değerleri virgülle birleştirip dön."""
-        lookup = key.lower().encode(_HDR_ENCODING, errors="ignore")
+        lookup = key.encode(_HDR_ENCODING, errors="ignore").lower()
         values = [v.decode(_HDR_ENCODING, errors="replace") for _, l_key, v in self._list if l_key == lookup]
         if not values:
             raise KeyError(key)
@@ -134,7 +136,7 @@ class Headers(MutableMapping[str, str]):
             self[key] = value
 
     def __delitem__(self, key: str) -> None:
-        lookup = key.lower().encode(_HDR_ENCODING, errors="ignore")
+        lookup = key.encode(_HDR_ENCODING, errors="ignore").lower()
         new_list = [item for item in self._list if item[1] != lookup]
         if len(new_list) == len(self._list):
             raise KeyError(key)
@@ -153,7 +155,7 @@ class Headers(MutableMapping[str, str]):
 
     def get_list(self, key: str) -> list[str]:
         """Aynı key'den birden fazla varsa hepsini döndür (örn: Set-Cookie)."""
-        lookup = key.lower().encode(_HDR_ENCODING, errors="ignore")
+        lookup = key.encode(_HDR_ENCODING, errors="ignore").lower()
         return [v.decode(_HDR_ENCODING, errors="replace") for _, l_key, v in self._list if l_key == lookup]
 
     @property

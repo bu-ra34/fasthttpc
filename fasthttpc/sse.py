@@ -67,6 +67,7 @@ class EventStreamParser:
             m = _EOL.search(buf, max(pos, self._scan))
             if m is None:
                 break
+            self._check(m.start() - pos)
             line = bytes(buf[pos:m.start()])
             pos = m.end()
             if m.group() == b"\r" and pos == len(buf):
@@ -76,9 +77,12 @@ class EventStreamParser:
                 out.append(ev)
         del buf[:pos]
         self._scan = len(buf)
-        if self._size + len(buf) > self._max:
-            raise DecodeError(f"Server-sent event exceeds the limit of {self._max} bytes.")
+        self._check(len(buf))
         return out
+
+    def _check(self, pending: int) -> None:
+        if self._size + pending > self._max:
+            raise DecodeError(f"Server-sent event exceeds the limit of {self._max} bytes.")
 
     def _line(self, line: bytes) -> "ServerSentEvent | None":
         if not line:
@@ -92,6 +96,7 @@ class EventStreamParser:
         if name == "data":
             self._data.append(value)
             self._size += len(line)
+            self._check(0)
         elif name == "event":
             self._event = value
         elif name == "id":

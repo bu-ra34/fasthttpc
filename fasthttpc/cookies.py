@@ -18,6 +18,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -138,8 +139,13 @@ def _default_path(request_path: str) -> str:
     return "/" if idx <= 0 else request_path[:idx]
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
 def parse_set_cookie(header_value: str, request_host: str, request_path: str) -> Optional[Cookie]:
     """Tek bir ``Set-Cookie`` başlığını Cookie nesnesine çevirir."""
+    if _CONTROL.search(header_value):   # RFC 6265bis §5.6: çerez bütünüyle atılır. Saklansaydı
+        return None                     # aynı siteye sonraki her istek geçersiz başlıkla düşerdi.
     parts = header_value.split(";")
     if not parts or "=" not in parts[0]:
         return None
@@ -176,14 +182,12 @@ def parse_set_cookie(header_value: str, request_host: str, request_path: str) ->
         elif key == "httponly":
             cookie.http_only = True
         elif key == "max-age" and val:
-            try:
-                max_age = time.time() + int(val)
-            except ValueError:
-                pass
+            if re.fullmatch(r"-?[0-9]+", val):
+                max_age = time.time() + float(val[:18])     # 18 hane: milyarlarca yıl
         elif key == "expires" and val:
             try:
                 expires = parsedate_to_datetime(val).timestamp()
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
 
     if domain_attr is not None:
@@ -196,6 +200,9 @@ def parse_set_cookie(header_value: str, request_host: str, request_path: str) ->
         if verdict:
             cookie.domain = declared
             cookie.host_only = False
+
+    if "\t" in cookie.name or "\t" in cookie.path:      # cookies.txt'de alan ayracı (curl de atar)
+        return None
 
     # Max-Age, Expires'a göre önceliklidir (RFC 6265 §5.2.2)
     cookie.expires_at = max_age if max_age is not None else expires

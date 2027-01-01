@@ -363,7 +363,7 @@ def validate_handshake_response(head: bytes, expected_accept: str,
     lines = head.split(b"\r\n")
     status_line = lines[0].decode("latin-1", errors="replace")
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
+    if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not (parts[1].isascii() and parts[1].isdigit()):
         raise ProtocolError(f"Invalid status line in the WebSocket Upgrade response: {status_line[:100]!r}")
     if int(parts[1]) != 101:
         raise ProtocolError(

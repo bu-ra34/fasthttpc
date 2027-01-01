@@ -463,7 +463,7 @@ def next_request(resp: "Response", method: str, current_url: object,
         hdrs = {k: v for k, v in hdrs.items()
                 if k.lower() not in ("authorization", "cookie", "proxy-authorization")}
     if resp.status_code in (301, 302, 303):
-        method, body = "GET", b""
+        method, body = "HEAD" if method.upper() == "HEAD" else "GET", b""
         hdrs = {k: v for k, v in hdrs.items()
                 if k.lower() not in ("content-type", "content-length", "transfer-encoding")}
     return Request(method, target, headers=hdrs, data=body or None)

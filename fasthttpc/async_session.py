@@ -37,8 +37,8 @@ from .metrics         import RequestMetrics
 from .cache           import CacheEntry, CacheExchange, ResponseCache, serve
 from .cookies         import CookieJar
 from .multipart       import encode_multipart
-from .protocol.http1_parser import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
-                                    response_framing)
+from .protocol.http1_parser import (MAX_INTERIM_RESPONSES, MAX_RESPONSE_HEADER_BYTES, BodyFraming,
+                                    is_interim, parse_chunk_size, parse_head, response_framing)
 from .streaming import DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder, decode_body
 from .models.request  import Request
 from .config          import Limits, Timeout, environ_ca_bundle, resolve_verify
@@ -1312,12 +1312,12 @@ class AsyncSession:
             if isinstance(raw_body, StreamingBody):
                 chunked = any(k.lower() == "transfer-encoding" and "chunked" in str(v).lower()
                               for k, v in req_headers.items())
-                n_sent = await self._send_h1_stream(writer, req_line.encode("ascii"),
+                n_sent = await self._send_h1_stream(writer, req_line.encode("latin-1"),
                                                     raw_body, chunked)
                 if metrics:
                     metrics.bytes_sent = n_sent
             else:
-                raw_request = req_line.encode("ascii") + (raw_body or b"")
+                raw_request = req_line.encode("latin-1") + (raw_body or b"")
                 if metrics:
                     metrics.bytes_sent = len(raw_request)
 
@@ -1325,43 +1325,31 @@ class AsyncSession:
                 await _drain(writer, self._tmo().write)
             send_time = time.perf_counter()
 
-            hdr_acc = bytearray()
-            sep     = -1
-            while True:
-                chunk = await B.wait_for(reader.read(4096), timeout=read_to)
-                if not chunk: break
-                got_bytes = True
-                if len(hdr_acc) == 0 and metrics:
-                    metrics.first_byte_time = time.perf_counter()
-                search_from = max(0, len(hdr_acc) - 3)
-                hdr_acc += chunk
-                sep = hdr_acc.find(b"\r\n\r\n", search_from)
-                if sep != -1:
+            first_body_chunk = b""
+            for _ in range(MAX_INTERIM_RESPONSES + 1):
+                hdr_acc = bytearray(first_body_chunk)
+                sep = hdr_acc.find(b"\r\n\r\n")
+                while sep == -1:
+                    if len(hdr_acc) > MAX_RESPONSE_HEADER_BYTES:
+                        raise ProtocolError(
+                            f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
+                    chunk = await B.wait_for(reader.read(4096), timeout=read_to)
+                    if not chunk:
+                        raise ConnectionResetError(
+                            "Server closed the connection before the response headers were complete.")
+                    if not got_bytes and metrics:
+                        metrics.first_byte_time = time.perf_counter()
+                    got_bytes = True
+                    search_from = max(0, len(hdr_acc) - 3)
+                    hdr_acc += chunk
+                    sep = hdr_acc.find(b"\r\n\r\n", search_from)
+                headers_raw      = bytes(hdr_acc[:sep])
+                first_body_chunk = bytes(hdr_acc[sep + 4:])
+                status_code, http10, resp_headers = parse_head(headers_raw)
+                if not is_interim(status_code):
                     break
-                if len(hdr_acc) > MAX_RESPONSE_HEADER_BYTES:
-                    raise ProtocolError(
-                        f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
-            hdr_buf = bytes(hdr_acc)
-            if sep == -1:
-                raise ConnectionResetError("Server closed the connection before the response headers were complete.")
-
-            headers_raw      = hdr_buf[:sep]
-            first_body_chunk = hdr_buf[sep + 4:]
-
-            lines = headers_raw.split(b"\r\n")
-            status_code = 0
-            try:
-                status_code = int(lines[0].decode("ascii", errors="ignore").split(" ", 2)[1])
-            except (IndexError, ValueError):
-                logger.debug("Could not parse the status line: %r", lines[0][:80])
-
-            resp_headers = Headers()
-            for line in lines[1:]:
-                if b":" not in line: continue
-                hk, _, hv = line.partition(b":")
-                resp_headers._list.append((hk.strip(), hk.strip().lower(), hv.strip()))
-
-            http10 = lines[0].upper().startswith(b"HTTP/1.0")
+            else:
+                raise ProtocolError("Server sent too many interim (1xx) responses.")
             # RFC 9112 §6.3; çelişkili/geçersiz çerçeveleme -> ConnectionError (bağlantı kapanır)
             framing = response_framing(method, status_code, resp_headers, http10)
             # TE+CL ya da kapanışla biten gövde: bağlantı bir daha kullanılmaz.
@@ -1793,7 +1781,7 @@ class AsyncSession:
                     }
 
                 if resp.status_code in (301, 302, 303):
-                    method = "GET"
+                    method = "HEAD" if method.upper() == "HEAD" else "GET"
                     body   = b""
                     merged = {k: v for k, v in merged.items()
                               if k.lower() not in ("content-type", "content-length",

@@ -129,7 +129,7 @@ class Retry:
         value = (value or "").strip()
         if not value:
             return None
-        if value.isdigit():
+        if value.isascii() and value.isdigit():
             return float(value)
         try:
             dt = email.utils.parsedate_to_datetime(value)

@@ -163,10 +163,10 @@ def _split_host_port(entry: str) -> "tuple[str, Optional[int]]":
     if entry.startswith("["):
         host, _, rest = entry[1:].partition("]")
         port = rest[1:] if rest.startswith(":") else ""
-        return host, int(port) if port.isdigit() else None
+        return host, int(port) if port.isascii() and port.isdigit() else None
     if entry.count(":") == 1:
         host, _, port = entry.partition(":")
-        if port.isdigit():
+        if port.isascii() and port.isdigit():
             return host, int(port)
     return entry, None
 
@@ -325,7 +325,7 @@ def http_connect(sock: socket.socket, proxy: ProxyConfig, host: str, port: int,
 
     status_line = bytes(buf).split(b"\r\n", 1)[0].decode("latin-1")
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not (parts[1].isascii() and parts[1].isdigit()):
         raise ProxyError(f"Invalid proxy response: {status_line!r}")
     code = int(parts[1])
     if code == 407:
@@ -457,7 +457,7 @@ def check_connect_response(head: bytes) -> None:
     """CONNECT yanıt başlıklarını doğrular; başarısızsa :class:`ProxyError`."""
     status_line = bytes(head).split(b"\r\n", 1)[0].decode("latin-1")
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not (parts[1].isascii() and parts[1].isdigit()):
         raise ProxyError(f"Invalid proxy response: {status_line!r}")
     code = int(parts[1])
     if code == 407:

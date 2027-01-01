@@ -209,6 +209,7 @@ class Decoder:
         self.inserted = 0                      # toplam ekleme sayısı
         self._instructions = b""
         self._reported = 0                     # kodlayıcının bildiği ekleme sayısı
+        self._ready: "dict[int, int]" = {}     # unblocked()'ın verdiği, henüz çözülmemiş bölümler
         self.blocked: "dict[int, tuple[int, bytes]]" = {}      # akış -> (gereken ekleme, bölüm)
         self.out = bytearray()                 # çözücü akışına yazılacaklar
 
@@ -283,12 +284,13 @@ class Decoder:
         """Artık çözülebilen ``(akış, bölüm)``ler; her biri yeniden :meth:`decode` edilir."""
         ready = [(s, section) for s, (need, section) in self.blocked.items() if need <= self.inserted]
         for stream, _ in ready:
-            del self.blocked[stream]
+            self._ready[stream] = self.blocked.pop(stream)[0]
         return ready
 
     def cancel(self, stream: int) -> None:
         """Bölümü okunmadan bırakılan akış (§4.4.2)."""
         self.blocked.pop(stream, None)
+        self._ready.pop(stream, None)
         if self._max_capacity:
             self.out += put_int(stream, 6, 0x40)
 
@@ -317,7 +319,8 @@ class Decoder:
 
     def _decode(self, stream: int, p: bytes) -> "list[tuple[bytes, bytes]]":
         encoded, pos = get_int(p, 0, 8)
-        need = self._required(encoded)
+        # Beklerken gelen eklemeler sayacı ilerletti: gereken sayı yeniden hesaplanmaz.
+        need = self._ready.pop(stream, None) or self._required(encoded)
         negative = p[pos] & 0x80
         delta, pos = get_int(p, pos, 7)
         if need > self.inserted:

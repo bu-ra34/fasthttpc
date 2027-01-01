@@ -87,6 +87,10 @@ class TLSProtocolError(TLSError):
     """TLS protokol ihlali (RFC 8446 alert türü mesajın başında yer alır)."""
 
 
+class BadRecordMac(TLSProtocolError, ValueError):
+    """Şifreli kayıt doğrulanamadı (0.8'de çıplak ``ValueError``'dı)."""
+
+
 def _unexpected(detail: str) -> TLSProtocolError:
     return TLSProtocolError(f"unexpected_message: {detail}")
 
@@ -580,9 +584,12 @@ class EncryptedSocket:
             # AAD, telde GELEN record header'ının birebir kendisidir (RFC 8446 §5.2).
             # Sabit 0x17/0x0303 varsaymak, farklı legacy_record_version gönderen
             # sunucularda tag doğrulamasını hatalı biçimde başarısız kılar.
-            # payload = ct || tag; AEAD doğrulaması başarısızsa ValueError (seq artmaz).
+            # payload = ct || tag; AEAD doğrulaması başarısızsa seq artmaz.
             cipher, _is_aes = self._cipher(key)
-            pt = cipher.open(nonce, payload, record_header)
+            try:
+                pt = cipher.open(nonce, payload, record_header)
+            except ValueError as e:
+                raise BadRecordMac(f"bad_record_mac: could not authenticate the TLS record ({e})") from e
 
             self.state[seq_name] = seq + 1
 

@@ -6,6 +6,7 @@ Yenilikler:
   - Chunked decoder iyileştirildi
 """
 from __future__ import annotations
+import re
 from typing import NamedTuple
 from ..exceptions import ProtocolError
 from ..models.headers import Headers
@@ -144,6 +145,37 @@ def response_framing(method: str, status: int, headers: Headers,
     return BodyFraming("length", length=lengths.pop())
 
 
+_STATUS_LINE = re.compile(rb"HTTP/(\d)\.(\d) +([1-9]\d\d)(?: .*)?", re.I | re.S)
+#: Asıl yanıttan önce kabul edilen ara yanıt (1xx) sayısı.
+MAX_INTERIM_RESPONSES = 32
+
+
+def parse_head(raw: bytes) -> "tuple[int, bool, Headers]":
+    """Durum satırı ve başlıklar: ``(durum, HTTP/1.0 mı, başlıklar)``. Durum satırı HTTP/1.x
+    değilse :class:`~fasthttpc.exceptions.ProtocolError`; adı ya da iki noktası olmayan satır atlanır."""
+    lines = raw.split(b"\r\n")
+    m = _STATUS_LINE.fullmatch(lines[0])
+    if m is None or m.group(1) != b"1":
+        raise ProtocolError(f"Invalid HTTP/1.1 status line: {lines[0][:80]!r}")
+    headers = Headers()
+    out = headers._list
+    for line in lines[1:]:
+        if line[:1] in (b" ", b"\t") and out:       # katlanmış satır (RFC 9112 §5.2)
+            k, lk, v = out[-1]
+            out[-1] = (k, lk, (v + b" " + line.strip()).strip())
+            continue
+        k, colon, v = line.partition(b":")
+        k = k.strip()
+        if k and colon:
+            out.append((k, k.lower(), v.strip()))
+    return int(m.group(3)), m.group(2) == b"0", headers
+
+
+def is_interim(status: int) -> bool:
+    """Ardından asıl yanıtın geleceği 1xx (101 son yanıttır)."""
+    return 100 <= status < 200 and status != 101
+
+
 class HTTP1Parser:
     """Ham HTTP/1.1 bayt akışını Response nesnesine dönüştüren protokol ayrıştırıcısı."""
 
@@ -165,30 +197,8 @@ class HTTP1Parser:
             reader.skip(4)                                        
             body_raw   = bytes(reader.read(reader.remaining))
 
-        lines = header_raw.split(b"\r\n")
-        if not lines or not lines[0]:
-            return Response(status_code=0, body=b"")
-
-                         
-        status_code = 0
-        try:
-            parts = lines[0].decode("ascii", errors="ignore").split(" ", 2)
-            if len(parts) >= 2:
-                status_code = int(parts[1])
-        except (IndexError, ValueError):
-            pass
-
-                                                              
-        headers = Headers()
-        for line in lines[1:]:
-            if b":" not in line:
-                continue
-            k, _, v = line.partition(b":")
-            headers._list.append((k.strip(), k.strip().lower(), v.strip()))
-
-                              
-        framing = response_framing(method, status_code, headers,
-                                   http10=lines[0].upper().startswith(b"HTTP/1.0"))
+        status_code, http10, headers = parse_head(header_raw)
+        framing = response_framing(method, status_code, headers, http10=http10)
         if framing.kind == "none":
             body_raw = b""
         elif framing.kind == "chunked":

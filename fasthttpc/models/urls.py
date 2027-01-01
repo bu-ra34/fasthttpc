@@ -1,8 +1,13 @@
                           
+import re
 from typing import Any
-from urllib.parse import urlparse, urlencode, parse_qs, unquote
+from urllib.parse import urlparse, urlencode, parse_qs, quote, unquote
 
 from ..exceptions import InvalidURL
+
+# ASCII dışı, denetim karakterleri ve RFC 3986'nın host'ta izin vermediği imler.
+_BAD_HOST = re.compile(r'[^!$-;=A-Z\[\]_a-z~]')
+_KEEP = "".join(chr(c) for c in range(128) if c != 32)      # denetim karakterini istek yolu reddeder
 
 class QueryParams:
     """Immutable (değişmez) query parametreleri yönetimi."""
@@ -23,7 +28,10 @@ class URL:
     """Immutable URL nesnesi."""
 
     def __init__(self, url: str):
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError as e:
+            raise InvalidURL(f"{e}: {url!r}") from e
         self.scheme = (parsed.scheme or "https").lower()
 
         if not parsed.hostname:
@@ -40,6 +48,8 @@ class URL:
             host = host.encode("idna").decode("ascii")
         except UnicodeError:
             pass
+        if _BAD_HOST.search(host):
+            raise InvalidURL(f"Invalid character in the host name: {url!r}")
         self.host = host
         # URL'deki ``user:pass@`` (str(URL)/istek satırına ASLA yazılmaz; auth için).
         self.username = unquote(parsed.username) if parsed.username else ""
@@ -93,17 +103,17 @@ class URL:
     def raw_path(self) -> bytes:
         """İstek satırına basılacak (path + query) bytes verisi.
 
-        Query string kullanıcının verdiği hâliyle korunur, yeniden kodlanmaz.
+        Kullanıcının verdiği hâliyle korunur; yalnız boşluk ve ASCII dışı karakterler
+        (UTF-8 olarak) yüzdelenir, çünkü istek satırında bulunamazlar.
         """
         q = self.raw_query
         full_path = f"{self.path}?{q}" if q else self.path
-        # urlencode zaten non-ASCII karakterleri percent-encode eder, bu yüzden
-        # normalde ascii yeterlidir; yine de elle set edilmiş/encode edilmemiş
-        # bir path gelirse (örn. copy_with ile) patlamaması için latin-1 fallback.
-        try:
+        if full_path.isascii() and " " not in full_path:
             return full_path.encode("ascii")
-        except UnicodeEncodeError:
-            return full_path.encode("utf-8")
+        try:
+            return quote(full_path, safe=_KEEP).encode("ascii")
+        except UnicodeEncodeError as e:
+            raise InvalidURL(f"URL cannot be encoded as UTF-8: {full_path!r}") from e
 
     @property
     def origin(self) -> tuple[str, str, int]:
@@ -111,7 +121,8 @@ class URL:
 
     def __str__(self) -> str:
         default = 443 if self.scheme in ("https", "wss") else 80
-        netloc = self.host if self.port == default else f"{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        netloc = host if self.port == default else f"{host}:{self.port}"
         q = f"?{self.raw_query}" if self.raw_query else ""
         return f"{self.scheme}://{netloc}{self.path}{q}"
 

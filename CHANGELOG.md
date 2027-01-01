@@ -5,7 +5,8 @@
 0.9.0 için hazırlanıyor. Bir istekten çıkan bütün hataların ortak ağacı, İngilizce
 mesajlar, gerçekten çalışan bir yanıt önbelleği, `impersonate=None` için sistemin
 OpenSSL'i, Windows ve macOS güven depoları, `fasthttpc.get()` ailesi, SSE, sıkıştırmalı
-WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
+WebSocket, Edge / Android / iOS profilleri, Python 3.14 ile 3.15, senkron HTTP/2 çoklama,
+gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
 
 ### Uyumluluğu etkileyen değişiklikler
 - **Hata ve günlük mesajları İngilizce.** `str(e)` içinde Türkçe metin arayan kod artık
@@ -18,7 +19,6 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
 - **`cache_ttl` varsayılanı `None`:** sunucunun süre vermediği yanıt taze sayılmaz.
 - **WebSocket `recv()` bütün mesaj döner** (parçalar birleştirilir, PONG gösterilmez) ve
   sıkıştırma varsayılan önerilir (`compression=False` kapatır).
-
 - **`max_connections` senkron HTTP/2'de artık istek sayısını sınırlamaz** (bkz. Eklendi):
   aynı anda kaç istek gideceğini iş parçacığı sayınızla sınırlayın.
 
@@ -52,6 +52,7 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
 - **Profil eskidi uyarısı:** `python -m fasthttpc profiles`, `check_profiles()` ve 120
   günden eski profilde günlüğe tek uyarı.
 - **Python 3.14 ve 3.15.**
+- **Sürekli bozuk veri (fuzz) testi:** `python -m fuzz`; ayrıntı docs/testing.md'de.
 - **HTTP/3'te tarayıcı parmak izi.** `chrome_158`, `edge_159`, `firefox_160`, `safari_27`
   (ve mobil biçimleri) artık kendi QUIC istemcimizle gider: ClientHello, taşıma
   parametreleri, ilk datagramların düzeni ve SETTINGS tarayıcınınkidir; aioquic gerekmez.
@@ -73,6 +74,23 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
   §5.1: 0x0303): Go ile yazılmış sunucular bağlantıyı reddediyordu. ECH GREASE uzantısı da
   artık tarayıcılardaki gibi aynen tekrarlanır.
 - Sertifika hatası hiçbir yoldan yeniden denenmez.
+
+- **Bozuk veri testinin bulduğu hatalar** (`python -m fuzz`; girdileri `tests/fuzz_girdileri`):
+  - Sunucunun denetim karakterli ya da ASCII dışı çerezi, aynı siteye sonraki her isteği
+    hatayla düşürüyordu; sekmeli çerez kaydedilen `cookies.txt`'yi okunmaz yapıyordu.
+  - Asıl yanıttan önce gelen 1xx (ör. `103 Early Hints`) HTTP/1.1'de son yanıt sanılıyordu.
+  - HTTP/1.x olmayan ya da bozuk durum satırı sessizce kabul ediliyordu: artık `ProtocolError`.
+  - Bozuk `Location`, `Retry-After`, `Alt-Svc`, `Max-Age` ve `charset` değerleri ham
+    `ValueError` / `OverflowError` sızdırıyordu; `ma=nan` Alt-Svc kaydını süresiz yapıyordu;
+    `iter_text()` `charset=zlib` ile metin yerine bayt verebiliyordu.
+  - Göreli yönlendirme (`?x=1`, `../x`, IPv6 adresli sunucu) yanlış çözülüyordu; http(s)
+    dışındaki şemaya yönlendirme `InvalidURL` verir. `HEAD` yönlendirmede `HEAD` kalır.
+  - Zlib sarmalı olmayan `deflate` ve yanlış etiketlenmiş gövde, verinin ağdan nasıl bölünerek
+    geldiğine göre bazen hata veriyordu. Art arda gzip üyelerinin yalnız ilki açılıyordu.
+  - Senkron HTTP/1.1'de ve async'te `é` gibi latin-1 başlık değeri gönderilemiyordu; URL'deki
+    boşluk ve ASCII dışı karakterler artık yüzdelenir; host'taki geçersiz karakter `InvalidURL`.
+  - Şifreli TLS kaydı doğrulanamayınca çıplak `ValueError` yerine `TLSError` (eski
+    `except ValueError` da çalışır). SSE olay sınırı tek parçada gelen olaya uygulanmıyordu.
 
 ### Kaldırıldı
 - `fasthttpc.tls_tools.ECHManager`: şifreleme yapmayan taslaktı, yerini `ech=` aldı.

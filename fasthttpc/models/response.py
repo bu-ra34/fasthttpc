@@ -7,6 +7,7 @@ history ve links özelliklerini içerir.
 from __future__ import annotations
 
 import codecs
+import functools
 import http
 import io
 import json as jsonlib
@@ -55,6 +56,22 @@ class AsyncBodyStream(Protocol):
     async def read_chunk(self) -> bytes: ...
     def close_nowait(self) -> None: ...
     async def aclose(self) -> None: ...
+
+
+@functools.lru_cache(maxsize=64)
+def _text_codec(name: str) -> str:
+    """Sunucunun verdiği charset adı metin çözebiliyorsa o, yoksa ``utf-8``. Python'un zlib gibi
+    metin olmayan, ``idna`` gibi gövdede anlamsız ve hata veren kodlayıcıları kullanılmaz."""
+    if not name.isascii():
+        return "utf-8"
+    try:
+        if codecs.lookup(name).name in ("idna", "punycode", "undefined", "unicode-escape", "raw-unicode-escape"):
+            return "utf-8"
+        b"a".decode(name)
+        codecs.getincrementaldecoder(name)
+    except (LookupError, ValueError):
+        return "utf-8"
+    return name
 
 
 _CHARSET_RE = re.compile(r"""charset\s*=\s*["']?([^\s;"']+)""", re.IGNORECASE)
@@ -190,11 +207,7 @@ class Response:
         byte'lar ``replace`` ile). Eski kullanım ``r.text()`` ve
         ``r.text(encoding="latin-1", errors="strict")`` da çalışır.
         """
-        try:
-            s = self.body.decode(self.encoding, errors="replace")
-        except LookupError:            # bilinmeyen charset adı
-            s = self.body.decode("utf-8", errors="replace")
-        return _Text(s, self.body)
+        return _Text(self.body.decode(_text_codec(self.encoding), errors="replace"), self.body)
 
     @property
     def elapsed(self) -> float:
@@ -317,10 +330,7 @@ class Response:
         return self.iter_bytes(chunk_size)
 
     def _text_decoder(self) -> codecs.IncrementalDecoder:
-        try:
-            return codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        except LookupError:
-            return codecs.getincrementaldecoder("utf-8")(errors="replace")
+        return codecs.getincrementaldecoder(_text_codec(self.encoding))(errors="replace")
 
     def iter_text(self, chunk_size: "int | None" = None) -> Iterator[str]:
         """Gövde ``str`` parçaları (çok baytlı karakterler parça sınırında bölünmez)."""

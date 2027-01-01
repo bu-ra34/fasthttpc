@@ -59,15 +59,13 @@ def parse_alt_svc(value: str) -> "Optional[list[AltService]]":
             continue
         authority, rest = m.group(2), m.group(3)
         host, sep, port_s = authority.rpartition(":")
-        if not sep or not port_s.isdigit() or not 0 < int(port_s) < 65536:
+        if not sep or not (port_s.isascii() and port_s.isdigit()) or len(port_s) > 5 or not 0 < int(port_s) < 65536:
             continue
         ma = float(DEFAULT_MA)
         for pk, pv in _PARAM_RE.findall(rest):
             if pk.lower() == "ma":
-                try:
-                    ma = float(pv.strip('"'))
-                except ValueError:
-                    ma = float(DEFAULT_MA)
+                seconds = pv.strip('"')
+                ma = float(seconds if seconds.isascii() and seconds.isdigit() else DEFAULT_MA)
         if ma <= 0:
             continue
         if host.startswith("[") and host.endswith("]"):
