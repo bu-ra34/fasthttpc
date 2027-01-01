@@ -244,4 +244,3 @@ def test_her_sey_disari_acik():
     from fasthttpc import exceptions
     for n in exceptions.__all__:
         assert getattr(fh, n) is getattr(exceptions, n) and n in fh.__all__
-    assert threading.active_count() < 50

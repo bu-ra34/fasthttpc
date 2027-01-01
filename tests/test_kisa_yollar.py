@@ -215,11 +215,13 @@ def test_stdlib_ile_ayni_bicim(tmp_path):
     p = tmp_path / "c.txt"
     _jar().save(p)
     m = MozillaCookieJar(str(p))
-    m.load(ignore_discard=True)
+    # Oturum çerezinin süresi curl'deki gibi 0 yazılır; eski http.cookiejar sürümleri
+    # bunu "süresi geçmiş" sayar (yenileri saymaz), bu yüzden ignore_expires.
+    m.load(ignore_discard=True, ignore_expires=True)
     assert {(c.name, c.domain, c.path, c.secure) for c in m} == {
         ("oturum", "www.ornek.test", "/", True), ("kalici", ".ornek.test", "/x", False),
         ("bos", "www.ornek.test", "/", False)}
-    m.save(ignore_discard=True)
+    m.save(ignore_discard=True, ignore_expires=True)
     j = CookieJar()
     assert j.load(p) == 3
 

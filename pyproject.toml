@@ -27,6 +27,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Framework :: AsyncIO",
     "Framework :: AnyIO",
     "Framework :: Trio",
@@ -36,7 +38,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 # brotli/zstandard: browser profiles advertise "br"/"zstd" in Accept-Encoding, so
-# the decoders are regular dependencies (both ship wheels for CPython 3.10-3.13 on
+# the decoders are regular dependencies (both ship wheels for CPython 3.10-3.15 on
 # Linux/macOS/Windows). PyPy: brotlicffi (has PyPy wheels); zstandard has no PyPy
 # wheels, so there it stays opt-in via the "zstd" extra.
 # brotli/brotlicffi >= 1.2: Decompressor.process(output_buffer_limit=...) lets the

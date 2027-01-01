@@ -272,6 +272,8 @@ CH_GROUPS = {
     "safari_27": ([G, *_PQ, 0x001D, 0x0017, 0x0018, 0x0019], [(G, 1), *_PQ_KS, (0x001D, 32)]),
     "default": ([0x001D, 0x0017, 0x0018], [(0x001D, 32)]),
 }
+CH_GROUPS |= {"edge_159": CH_GROUPS["chrome_158"], "chrome_158_android": CH_GROUPS["chrome_158"],
+              "safari_27_ios": CH_GROUPS["safari_27"]}
 
 
 def test_sabitleme_tum_profilleri_kapsar():
