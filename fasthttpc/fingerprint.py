@@ -782,9 +782,9 @@ def get_profile(name: str | None) -> dict:
     canonical = PROFILE_ALIASES.get(name, name)
     if canonical not in PROFILES:
         raise ValueError(
-            f"Bilinmeyen TLS profili: {name!r}. "
-            f"Kullanılabilir profiller: {', '.join(available_profiles())}. "
-            f"Takma adlar: {', '.join(sorted(PROFILE_ALIASES))}."
+            f"Unknown TLS profile: {name!r}. "
+            f"Available profiles: {', '.join(available_profiles())}. "
+            f"Aliases: {', '.join(sorted(PROFILE_ALIASES))}."
         )
     profile = dict(PROFILES[canonical])
     profile["_name"] = canonical
@@ -857,7 +857,7 @@ def ja3_string_from_client_hello(client_hello: bytes) -> str:
         client_hello: TLS record header'ı DAHİL ham ClientHello.
     """
     if len(client_hello) < 5 or client_hello[0] != 0x16:
-        raise ValueError("Geçerli bir TLS handshake record'u değil.")
+        raise ValueError("Not a valid TLS handshake record.")
 
     body = client_hello[5 + 4:]  # record header + handshake header atlanır
     pos = 2 + 32                 # client_version + random
@@ -1022,7 +1022,7 @@ def akamai_h2_hash(profile_name: str | None) -> str:
 def _parse_client_hello_fields(client_hello: bytes) -> tuple[list[int], list[tuple[int, bytes]]]:
     """(cipher_suites, [(ext_type, payload), ...]) — record başlığı DAHİL ham CH."""
     if len(client_hello) < 9 or client_hello[0] != 0x16:
-        raise ValueError("Geçerli bir TLS handshake record'u değil.")
+        raise ValueError("Not a valid TLS handshake record.")
     body = client_hello[9:]
     pos = 34
     pos += 1 + body[pos]

@@ -218,8 +218,8 @@ class TLSImpersonator:
 
         if not any(c in self._TLS13_SUITES for c in suites):
             raise ValueError(
-                f"'{self.profile.get('_name', '?')}' profili hiç TLS 1.3 cipher suite "
-                f"içermiyor; bu istemci yalnızca TLS 1.3 destekler."
+                f"Profile '{self.profile.get('_name', '?')}' has no TLS 1.3 cipher suite; "
+                f"this client supports only TLS 1.3."
             )
         if self.legacy_tls:
             # Profilde olmayan eski suite'ler SONA eklenir; olanlar yerinde kalır (parmak izi).
@@ -366,7 +366,7 @@ class TLSImpersonator:
         if self.legacy_tls and 0x0303 not in versions:
             versions.append(0x0303)       # legacy: TLS 1.2 sunucularına bağlanabilmek için ilan şart
         if 0x0304 not in versions:
-            raise ValueError("Profilin supported_versions listesi 0x0304 (TLS 1.3) içermeli.")
+            raise ValueError("The profile's supported_versions list must include 0x0304 (TLS 1.3).")
         raw = b"".join(struct.pack("!H", v) for v in versions)
         return self._ext(0x002B, struct.pack("!B", len(raw)) + raw)
 
@@ -559,12 +559,12 @@ class TLSImpersonator:
         Yeni özel anahtar ``self.key_shares`` içindedir.
         """
         if self._client_random is None:
-            raise RuntimeError("build_retry_client_hello, build_client_hello'dan önce çağrılamaz.")
+            raise RuntimeError("build_retry_client_hello cannot be called before build_client_hello.")
         if group not in self.advertised_groups():
             # RFC 8446 §4.1.4: HRR'nin grubu 1. ClientHello'nun supported_groups'unda olmalı.
-            raise ValueError(f"HRR grubu supported_groups'ta ilan edilmedi: {group_name(group)}")
+            raise ValueError(f"HRR group was not announced in supported_groups: {group_name(group)}")
         if group not in SUPPORTED_GROUPS:
-            raise ValueError(f"HRR grubu desteklenmiyor: {group_name(group)}")
+            raise ValueError(f"Unsupported HRR group: {group_name(group)}")
         self.key_shares = KeyShareSet([group])
         self._cookie = cookie
         self._is_retry = True

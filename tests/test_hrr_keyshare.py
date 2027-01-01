@@ -83,7 +83,7 @@ def test_x25519_zero_shared_rejected():
 def test_unsupported_group_raises():
     with pytest.raises(ValueError):
         generate_key_share(0x6399)      # X25519Kyber768Draft00: uygulanmadı
-    with pytest.raises(ValueError, match="göndermedik"):
+    with pytest.raises(ValueError, match="did not send"):
         KeyShareSet([GROUP_X25519]).shared_secret(GROUP_SECP256R1, b"\x04" * 65)
 
 
@@ -204,7 +204,7 @@ def test_hrr_with_cookie(trust_leaf):
 
 def test_second_hrr_rejected(trust_leaf):
     srv = FakeTLS13Server(hrr_group=GROUP_SECP256R1, double_hrr=True)
-    with pytest.raises(ConnectionError, match="ikinci bir HelloRetryRequest"):
+    with pytest.raises(ConnectionError, match="second HelloRetryRequest"):
         _connect(srv)
     srv.close()
 
@@ -223,7 +223,7 @@ def test_hrr_for_unimplemented_group_clear_error(trust_leaf, monkeypatch):
     prof["supported_groups"] = list(prof["supported_groups"]) + [0x0102]
     monkeypatch.setitem(PROFILES, "firefox_133", prof)
     srv = FakeTLS13Server(hrr_group=0x0102)
-    with pytest.raises(ConnectionError, match="ffdhe4096.*implemente edilmedi"):
+    with pytest.raises(ConnectionError, match="ffdhe4096.*does not implement"):
         _connect(srv, "firefox_133")
     srv.close()
 

@@ -32,15 +32,15 @@ class Http3Options:
             return cls()
         if isinstance(value, cls):
             if value.mode not in ("auto", "force"):
-                raise ValueError(f"http3 mode 'auto' veya 'force' olmalı: {value.mode!r}")
+                raise ValueError(f"http3 mode must be 'auto' or 'force': {value.mode!r}")
             # aioquic >= 1.9 bu aralık dışındaki değerle QuicConnection kurmayı reddeder (ilk h3
             # isteğinde ConnectionConfigurationError); her sürümde burada açık hata.
             if not 0.001 <= value.idle_timeout <= _MAX_IDLE_TIMEOUT:
-                raise ValueError(f"http3 idle_timeout 0.001 sn ile {_MAX_IDLE_TIMEOUT} sn arasında olmalı: "
+                raise ValueError(f"http3 idle_timeout must be between 0.001 s and {_MAX_IDLE_TIMEOUT} s: "
                                  f"{value.idle_timeout!r}")
             return value
         if value == "force":
             return cls(mode="force")
         if value == "auto":
             return cls()
-        raise ValueError(f"http3 True/False, 'force' veya Http3Options olmalı: {value!r}")
+        raise ValueError(f"http3 must be True/False, 'force' or Http3Options: {value!r}")

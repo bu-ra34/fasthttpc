@@ -71,9 +71,9 @@ def test_saf_fonksiyonlar_senkronla_ayni_baytlari_uretir():
     assert P.socks5_connect_request("example.com", 443)[3] == 3          # ATYP=DOMAIN (DNS proxy'de)
     with pytest.raises(ProxyError, match="407"):
         P.check_connect_response(b"HTTP/1.1 407 X\r\n\r\n")
-    with pytest.raises(ProxyError, match="reddedildi"):
+    with pytest.raises(ProxyError, match="refused"):
         P.check_connect_response(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-    with pytest.raises(ProxyError, match="Geçersiz"):
+    with pytest.raises(ProxyError, match="Invalid"):
         P.check_connect_response(b"garbage\r\n\r\n")
 
 
@@ -133,7 +133,7 @@ def test_proxy_yanlis_kimlik_hata(kind, pki, ca):
 def test_proxy_http_reddi_ve_socks_reddi(pki, ca):
     with pytest.raises(ProxyError, match="403"):
         run(_via("http", pki, ca, reply=b"HTTP/1.1 403 Forbidden\r\n\r\n"))
-    with pytest.raises(ProxyError, match="reddedildi"):
+    with pytest.raises(ProxyError, match="refused"):
         run(_via("socks5", pki, ca, reply=5))
 
 
@@ -142,15 +142,15 @@ def test_proxy_ulasilamaz_proxyerror(ca):
 
     async def main():
         a = AsyncSession(verify=ca, timeout=2, proxy=f"http://127.0.0.1:{port}")
-        with pytest.raises(ProxyError, match="bağlanılamadı"):
+        with pytest.raises(ProxyError, match="Could not connect"):
             await a.get("https://example.com/")
     run(main())
 
 
 def test_proxy_parametre_dogrulamasi(ca):
-    with pytest.raises(ValueError, match="birlikte"):
+    with pytest.raises(ValueError, match="together"):
         AsyncSession(verify=ca, proxy="http://a:1", proxies={"https": "http://b:1"})
-    with pytest.raises(ValueError, match="https:// proxy"):
+    with pytest.raises(ValueError, match="https:// prox"):
         AsyncSession(verify=ca, proxy="https://a:1")
     with pytest.raises(ValueError):
         AsyncSession(verify=ca, proxies={"https": "ftp://a"})
@@ -308,7 +308,7 @@ def test_h1_head_govdesiz(pki_local, ca_local):
 
 
 def test_h1_eksik_content_length_hata(pki_local, ca_local):
-    with pytest.raises(ConnectionResetError, match="eksik"):
+    with pytest.raises(ConnectionResetError, match="Incomplete"):
         run(_get(pki_local, ca_local, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789"))
 
 

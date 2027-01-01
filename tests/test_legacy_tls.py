@@ -472,7 +472,7 @@ def test_legacy_sha1_ske_yalnizca_legacyde(fpki, tmp_path, suite, key):
 
 
 def test_legacy_sha1_ske_gecersiz_imza_yine_reddedilir(fpki, tmp_path):
-    with pytest.raises(ConnectionError, match="GEÇERSİZ|imza"):
+    with pytest.raises(ConnectionError, match="INVALID|signature"):
         _fake_connect(fpki, tmp_path, {"sha1_sig", "bad_ske_sig"}, True)
 
 

@@ -100,15 +100,15 @@ def check_compat_ccs(payload: bytes, *, seen: bool, handshake_done: bool, buffer
     sonra YALNIZCA BİR KEZ gönderir — ikincisi reddedilir. Senkron ve async yol ortak kullanır.
     """
     if handshake_done:
-        raise _unexpected("el sıkışma bittikten sonra change_cipher_spec record'u (RFC 8446 §5).")
+        raise _unexpected("change_cipher_spec record after the end of the handshake (RFC 8446 §5).")
     if seen:
-        raise _unexpected("ikinci change_cipher_spec record'u — uyumluluk CCS'i yalnızca bir kez "
-                          "yok sayılır (RFC 8446 §D.4).")
+        raise _unexpected("second change_cipher_spec record: a compatibility CCS is ignored only "
+                          "once (RFC 8446 §D.4).")
     if buffered:
-        raise _unexpected("change_cipher_spec, bölünmüş bir handshake mesajının parçaları arasına "
-                          "girdi (RFC 8446 §5.1).")
+        raise _unexpected("change_cipher_spec between the fragments of a split handshake message "
+                          "(RFC 8446 §5.1).")
     if payload != b"\x01":
-        raise _unexpected("geçersiz change_cipher_spec içeriği (yalnızca tek bayt 0x01 yok sayılır).")
+        raise _unexpected("invalid change_cipher_spec content (only a single 0x01 byte is ignored).")
 
 
 def _recv_all(sock: socket.socket, length: int) -> bytes:
@@ -117,7 +117,7 @@ def _recv_all(sock: socket.socket, length: int) -> bytes:
         packet = sock.recv(length - len(data))
         if not packet:
             raise ConnectionResetError(
-                f"Sunucu aniden bağlantıyı kesti! (Beklenen: {length}, Alınan: {len(data)})"
+                f"Server closed the connection abruptly! (Expected: {length}, got: {len(data)})"
             )
         data.extend(packet)
     return bytes(data)
@@ -136,8 +136,8 @@ def suite_params(cipher_suite: int):
     if cipher_suite == 0x1303:
         return "CHACHA20-POLY1305", 32, hashlib.sha256
     raise TLSProtocolError(
-        f"illegal_parameter: Sunucu desteklenmeyen bir cipher suite seçti: 0x{cipher_suite:04x}. "
-        f"Bu istemci yalnızca TLS 1.3 suite'lerini destekler."
+        f"illegal_parameter: Server selected an unsupported cipher suite: 0x{cipher_suite:04x}. "
+        f"This client supports only TLS 1.3 suites."
     )
 
 
@@ -149,7 +149,7 @@ def check_offered_suite(cipher_suite: int, client_hello: bytes) -> None:
     offered = struct.unpack(f"!{n // 2}H", client_hello[off + 2:off + 2 + n])
     if cipher_suite not in offered:
         raise TLSProtocolError(
-            f"illegal_parameter: Sunucu teklif etmediğimiz cipher suite'i seçti: 0x{cipher_suite:04x}.")
+            f"illegal_parameter: Server selected a cipher suite that we did not offer: 0x{cipher_suite:04x}.")
 
 
 def check_offered_alpn(ee_msg: bytes, offered: "Iterable[str]") -> str:
@@ -165,11 +165,11 @@ def check_offered_alpn(ee_msg: bytes, offered: "Iterable[str]") -> str:
             continue
         if len(data) < 4 or struct.unpack("!H", data[:2])[0] != len(data) - 2 \
                 or data[2] != len(data) - 3:
-            raise TLSProtocolError("decode_error: bozuk ALPN uzantısı (tek protokol beklenir).")
+            raise TLSProtocolError("decode_error: malformed ALPN extension (a single protocol is expected).")
         proto = data[3:].decode("latin-1")
         if proto not in offered:
             raise TLSProtocolError(
-                f"illegal_parameter: Sunucu teklif etmediğimiz ALPN protokolünü seçti: {proto!r}.")
+                f"illegal_parameter: Server selected an ALPN protocol that we did not offer: {proto!r}.")
         return proto
     return ""
 
@@ -185,46 +185,46 @@ def parse_server_hello(sh_msg: bytes, sent_session_id: bytes | None = None) -> d
     Hata: TLSProtocolError.
     """
     if len(sh_msg) < 4:
-        raise TLSProtocolError("decode_error: ServerHello başlığı eksik.")
+        raise TLSProtocolError("decode_error: incomplete ServerHello header.")
     if sh_msg[0] != _HS_SERVER_HELLO:
-        raise _unexpected(f"ServerHello (2) beklenirken handshake tipi {sh_msg[0]} geldi.")
+        raise _unexpected(f"Got handshake type {sh_msg[0]} while expecting ServerHello (2).")
     hs_len = int.from_bytes(sh_msg[1:4], "big")
     if hs_len != len(sh_msg) - 4:
-        raise TLSProtocolError("decode_error: ServerHello uzunluk alanı mesajla uyuşmuyor.")
+        raise TLSProtocolError("decode_error: ServerHello length field does not match the message.")
     body = sh_msg[4:]
     if len(body) < 35:
-        raise TLSProtocolError("decode_error: ServerHello mesajı bozuk (çok kısa).")
+        raise TLSProtocolError("decode_error: malformed ServerHello message (too short).")
 
     random = body[2:34]
     is_hrr = random == _HELLO_RETRY_REQUEST_RANDOM
     sid_len = body[34]
     if sid_len > 32:
-        raise TLSProtocolError("decode_error: legacy_session_id_echo 32 byte'tan uzun.")
+        raise TLSProtocolError("decode_error: legacy_session_id_echo is longer than 32 bytes.")
     offset = 35 + sid_len
     if len(body) < offset + 5:
-        raise TLSProtocolError("decode_error: ServerHello mesajı bozuk (cipher suite okunamadı).")
+        raise TLSProtocolError("decode_error: malformed ServerHello message (could not read the cipher suite).")
     session_id = body[35:offset]
 
     cipher_suite = struct.unpack("!H", body[offset:offset + 2])[0]
     if body[offset + 2] != 0:
-        raise TLSProtocolError("illegal_parameter: legacy_compression_method sıfır değil.")
+        raise TLSProtocolError("illegal_parameter: legacy_compression_method is not zero.")
     ext_total = struct.unpack("!H", body[offset + 3:offset + 5])[0]
     curr = offset + 5
     if curr + ext_total != len(body):
-        raise TLSProtocolError("decode_error: ServerHello extension uzunluğu mesajla uyuşmuyor.")
+        raise TLSProtocolError("decode_error: ServerHello extension length does not match the message.")
 
     extensions: list[tuple[int, bytes]] = []
     seen: set[int] = set()
     while curr < len(body):
         if curr + 4 > len(body):
-            raise TLSProtocolError("decode_error: ServerHello extension başlığı kesik.")
+            raise TLSProtocolError("decode_error: truncated ServerHello extension header.")
         ext_type, ext_len = struct.unpack("!HH", body[curr:curr + 4])
         curr += 4
         if curr + ext_len > len(body):
-            raise TLSProtocolError("decode_error: ServerHello extension gövdesi kesik.")
+            raise TLSProtocolError("decode_error: truncated ServerHello extension body.")
         if ext_type in seen:
             raise TLSProtocolError(
-                f"illegal_parameter: ServerHello'da extension 0x{ext_type:04x} tekrarlandı."
+                f"illegal_parameter: repeated extension 0x{ext_type:04x} in ServerHello."
             )
         seen.add(ext_type)
         extensions.append((ext_type, body[curr:curr + ext_len]))
@@ -235,44 +235,44 @@ def parse_server_hello(sh_msg: bytes, sent_session_id: bytes | None = None) -> d
     for ext_type, data in extensions:
         if ext_type == 43:
             if len(data) != 2:
-                raise TLSProtocolError("decode_error: supported_versions uzunluğu hatalı.")
+                raise TLSProtocolError("decode_error: wrong supported_versions length.")
             selected_version = struct.unpack("!H", data)[0]
         elif ext_type == 51:
             if is_hrr:
                 if len(data) != 2:
-                    raise TLSProtocolError("decode_error: HRR key_share uzunluğu hatalı.")
+                    raise TLSProtocolError("decode_error: wrong HRR key_share length.")
                 selected_group = struct.unpack("!H", data)[0]
             else:
                 if len(data) < 4:
-                    raise TLSProtocolError("decode_error: key_share uzunluğu hatalı.")
+                    raise TLSProtocolError("decode_error: wrong key_share length.")
                 selected_group, klen = struct.unpack("!HH", data[:4])
                 if klen != len(data) - 4 or klen == 0:
-                    raise TLSProtocolError("decode_error: key_share anahtar uzunluğu hatalı.")
+                    raise TLSProtocolError("decode_error: wrong key_share key length.")
                 server_pub = data[4:]
         elif ext_type == 41:
             if is_hrr or len(data) != 2:
-                raise TLSProtocolError("illegal_parameter: pre_shared_key extension hatalı.")
+                raise TLSProtocolError("illegal_parameter: wrong pre_shared_key extension.")
             selected_identity = struct.unpack("!H", data)[0]
         elif ext_type == 44:
             if len(data) < 2 or struct.unpack("!H", data[:2])[0] != len(data) - 2:
-                raise TLSProtocolError("decode_error: cookie extension bozuk.")
+                raise TLSProtocolError("decode_error: malformed cookie extension.")
             cookie = data[2:]
 
     if selected_version != 0x0304:
         hint = ""
         if random[24:32] in (b"DOWNGRD\x01", b"DOWNGRD\x00"):
-            hint = " ServerHello.random DOWNGRD işareti taşıyor — olası downgrade saldırısı."
+            hint = " ServerHello.random carries the DOWNGRD marker, possible downgrade attack."
         raise TLSProtocolError(
-            "protocol_version: Sunucu TLS 1.3 (supported_versions=0x0304) müzakere etmedi ve TLS 1.2 "
-            "(0x0303) de seçmedi. Bu istemci yalnızca TLS 1.3 ve güvenli TLS 1.2 alt kümesini "
-            "destekler; TLS 1.1 ve altı reddedilir." + hint
+            "protocol_version: Server negotiated neither TLS 1.3 (supported_versions=0x0304) nor TLS 1.2 "
+            "(0x0303). This client supports only TLS 1.3 and the secure TLS 1.2 subset; "
+            "TLS 1.1 and below are refused." + hint
         )
     # Sürüm kontrolünden SONRA: TLS 1.2 ServerHello'su session_id'mizi geri
     # göndermek zorunda değildir; önce kontrol edilirse kullanıcı TLS 1.2
     # yerine yanıltıcı bir "session_id eşleşmiyor" hatası görür.
     if sent_session_id is not None and session_id != sent_session_id:
         raise TLSProtocolError(
-            "illegal_parameter: ServerHello legacy_session_id_echo gönderilen session_id ile eşleşmiyor."
+            "illegal_parameter: ServerHello legacy_session_id_echo does not match the session_id we sent."
         )
 
     return {
@@ -322,9 +322,9 @@ def build_key_update(request_update: bool) -> bytes:
 def parse_key_update(msg: bytes) -> bool:
     """KeyUpdate mesajını (başlık dahil) ayrıştırır; update_requested döner."""
     if len(msg) != 5 or msg[0] != _HS_KEY_UPDATE or msg[1:4] != b"\x00\x00\x01":
-        raise TLSProtocolError("decode_error: KeyUpdate mesajı bozuk.")
+        raise TLSProtocolError("decode_error: malformed KeyUpdate message.")
     if msg[4] not in (0, 1):
-        raise TLSProtocolError("illegal_parameter: KeyUpdate request_update değeri geçersiz.")
+        raise TLSProtocolError("illegal_parameter: invalid KeyUpdate request_update value.")
     return msg[4] == 1
 
 
@@ -371,9 +371,9 @@ class HandshakeOrderValidator:
     def expect(self, hs_type: int, *, is_hrr: bool = False) -> str:
         if is_hrr:
             if self.state != "WAIT_SH" or hs_type != _HS_SERVER_HELLO:
-                raise _unexpected("HelloRetryRequest yalnızca ilk ServerHello yerine gelebilir.")
+                raise _unexpected("HelloRetryRequest can only come in place of the first ServerHello.")
             if self.hrr_seen:
-                raise _unexpected("ikinci HelloRetryRequest alındı.")
+                raise _unexpected("second HelloRetryRequest received.")
             self.hrr_seen = True
             return self.state
         if self.psk_accepted and self.state == "WAIT_EE" and hs_type == _HS_ENCRYPTED_EXTENSIONS:
@@ -385,7 +385,7 @@ class HandshakeOrderValidator:
         nxt = self._TRANSITIONS[self.state].get(hs_type)
         if nxt is None:
             name = self._NAMES.get(hs_type, f"tip {hs_type}")
-            raise _unexpected(f"{self.state} durumunda beklenmeyen handshake mesajı: {name}.")
+            raise _unexpected(f"unexpected handshake message in state {self.state}: {name}.")
         self.state = nxt
         return nxt
 
@@ -447,7 +447,7 @@ class EncryptedSocket:
 
     def _read_raw_record(self) -> tuple[int, bytes, bytes]:
         """Telden bir ham TLS record'u okur: (rec_type, 5 baytlık header, payload)."""
-        self._fill(5, "TLS şifreli paket beklenirken bağlantı koptu!")
+        self._fill(5, "Connection lost while waiting for an encrypted TLS record!")
         off = self._rbuf_off
         buf = self.read_buffer
         with memoryview(buf) as mv:
@@ -457,10 +457,10 @@ class EncryptedSocket:
         if rec_len > MAX_CIPHERTEXT:
             self.close()
             raise TLSProtocolError(
-                f"record_overflow: TLS record uzunluğu {rec_len} > {MAX_CIPHERTEXT} (2^14+256)."
+                f"record_overflow: TLS record length {rec_len} > {MAX_CIPHERTEXT} (2^14+256)."
             )
 
-        self._fill(5 + rec_len, "TLS paket gövdesi okunurken koptu.")
+        self._fill(5 + rec_len, "Connection lost while reading a TLS record body.")
         off = self._rbuf_off
         # memoryview üzerinden TEK kopya (bytearray dilimi + bytes() iki kopyaydı).
         # Görünüm, tampon yeniden boyutlanmadan önce bırakılır.
@@ -479,7 +479,7 @@ class EncryptedSocket:
 
     def send_record(self, data: bytes, content_type: int = 0x17, use_app_keys: bool = True) -> None:
         if not self.state.get("is_tls13"):
-            raise TLSProtocolError("Yalnızca TLS 1.3 desteklenmektedir.")
+            raise TLSProtocolError("Only TLS 1.3 is supported.")
         # RFC 8446 §5.1: TLSPlaintext.length <= 2^14 — büyük veriyi böl.
         limit = self.state.get("send_limit", MAX_PLAINTEXT)  # sunucunun record_size_limit'i (RFC 8449)
         if len(data) > limit:
@@ -496,7 +496,7 @@ class EncryptedSocket:
         if seq > _MAX_SEQ_NUM:
             self.close()
             raise TLSProtocolError(
-                "Gönderim sequence number'ı 2^64-1'i aştı — bağlantı kapatıldı (RFC 8446 §5.3)."
+                "Send sequence number exceeded 2^64-1, connection closed (RFC 8446 §5.3)."
             )
 
         inner = data + bytes((content_type,))
@@ -513,7 +513,7 @@ class EncryptedSocket:
         try:
             self.raw_socket.close()
         except OSError as e:
-            logger.debug("Soket kapatılırken hata yok sayıldı: %s", e)
+            logger.debug("Error ignored while closing the socket: %s", e)
 
     def recv_record(self, skip_post_handshake: bool = False) -> tuple[bytes, int]:
         """Bir TLS record'u şifresini çözerek döner.
@@ -544,15 +544,15 @@ class EncryptedSocket:
                 st["ccs_seen"] = True
                 continue
             if rec_type == 21:  # açık (şifresiz) alert
-                raise TLSProtocolError(f"Açık (şifresiz) TLS alert alındı: {describe_alert(payload)}")
+                raise TLSProtocolError(f"Plaintext (unencrypted) TLS alert received: {describe_alert(payload)}")
             if rec_type != 23:
-                raise _unexpected(f"şifreli bağlantıda beklenmeyen record tipi {rec_type}.")
+                raise _unexpected(f"unexpected record type {rec_type} on an encrypted connection.")
 
             if not self.state.get("is_tls13"):
-                raise TLSProtocolError("Yalnızca TLS 1.3 desteklenmektedir.")
+                raise TLSProtocolError("Only TLS 1.3 is supported.")
 
             if len(payload) < 17:
-                raise TLSProtocolError("TLS record'u AEAD tag'i için fazla kısa — bozuk veri.")
+                raise TLSProtocolError("TLS record is too short for the AEAD tag, corrupted data.")
 
             using_app = self.state.get("using_app_keys")
             key = self.state["app_server_write_key"] if using_app else self.state["server_write_key"]
@@ -562,7 +562,7 @@ class EncryptedSocket:
             if seq > _MAX_SEQ_NUM:
                 self.close()
                 raise TLSProtocolError(
-                    "Alım sequence number'ı 2^64-1'i aştı — bağlantı kapatıldı (RFC 8446 §5.3)."
+                    "Receive sequence number exceeded 2^64-1, connection closed (RFC 8446 §5.3)."
                 )
 
             nonce = _nonce(iv, seq)
@@ -578,14 +578,14 @@ class EncryptedSocket:
 
             if len(pt) > MAX_PLAINTEXT + 1:
                 self.close()
-                raise TLSProtocolError("record_overflow: çözülmüş TLSInnerPlaintext 2^14+1'i aşıyor.")
+                raise TLSProtocolError("record_overflow: decrypted TLSInnerPlaintext exceeds 2^14+1.")
 
             # TLSInnerPlaintext: content || content_type || zero-padding
             # (sondaki sıfırlar C hızında atılır; bayt bayt Python döngüsü yerine).
             stripped = pt.rstrip(b"\x00")
             if not stripped:
                 raise TLSProtocolError(
-                    "TLS record'u yalnızca padding içeriyor, content_type yok — protokol hatası."
+                    "TLS record contains only padding and no content_type, protocol error."
                 )
             inner = stripped[:-1]
             inner_type = stripped[-1]
@@ -596,7 +596,7 @@ class EncryptedSocket:
                 self._process_post_handshake_record(inner)
                 continue
             if using_app and self._post_hs_buffer:
-                raise _unexpected("bölünmüş handshake mesajı tamamlanmadan başka record geldi.")
+                raise _unexpected("another record arrived before a split handshake message was complete.")
 
             return inner, inner_type
 
@@ -609,7 +609,7 @@ class EncryptedSocket:
                 break
             msg, buf = buf[:4 + hs_len], buf[4 + hs_len:]
             if msg[0] == _HS_KEY_UPDATE and buf:
-                raise _unexpected("KeyUpdate record sınırında bitmiyor.")
+                raise _unexpected("KeyUpdate does not end at a record boundary.")
             self._handle_post_handshake(msg)
         self._post_hs_buffer = buf
 
@@ -628,11 +628,11 @@ class EncryptedSocket:
                 self.send_record(b"\x02\x0a", content_type=0x15, use_app_keys=True)
             except Exception:  # best-effort
                 pass
-            raise _unexpected("handshake sonrası CertificateRequest — post_handshake_auth ilan edilmedi.")
+            raise _unexpected("CertificateRequest after the handshake: post_handshake_auth was not announced.")
         if hs_type == _HS_KEY_UPDATE:
             self._handle_key_update(msg)
             return
-        raise _unexpected(f"handshake sonrası beklenmeyen mesaj hs_type={hs_type}.")
+        raise _unexpected(f"unexpected message after the handshake hs_type={hs_type}.")
 
     # ---- KeyUpdate (RFC 8446 §4.6.3, §7.2) ---------------------------------
     def _handle_key_update(self, msg: bytes) -> None:
@@ -647,7 +647,7 @@ class EncryptedSocket:
         st["app_server_seq_num"] = 0
         st["key_updates_received"] = st.get("key_updates_received", 0) + 1
         self._invalidate_cipher_cache()
-        logger.debug("Sunucu KeyUpdate işlendi (update_requested=%s)", update_requested)
+        logger.debug("Server KeyUpdate processed (update_requested=%s)", update_requested)
 
         if update_requested:
             self.send_key_update(request_update=False)
@@ -689,7 +689,7 @@ def _parse_record_size_limit(hs_payload: bytes) -> int:
             cur += 4
             if et == 28:
                 if el != 2:
-                    raise _unexpected("decode_error: bozuk record_size_limit uzantısı.")
+                    raise _unexpected("decode_error: malformed record_size_limit extension.")
                 return struct.unpack("!H", hs_payload[cur:cur + 2])[0]
             cur += el
     except (struct.error, IndexError):
@@ -706,7 +706,7 @@ def _read_server_hello(raw_socket: socket.socket, allow_ccs: bool = True,
     """
     msg, trailing = _read_server_hello_ex(raw_socket, allow_ccs, state)
     if trailing:
-        raise _unexpected("ServerHello sonrasında şifresiz handshake verisi.")
+        raise _unexpected("unencrypted handshake data after ServerHello.")
     return msg
 
 
@@ -730,10 +730,10 @@ def _read_server_hello_ex(raw_socket: socket.socket, allow_ccs: bool = True,
         header = _recv_all(raw_socket, 5)
         rec_type, _ver, rec_len = struct.unpack("!BHH", header)
         if header[:4] == b"HTTP":
-            raise TLSProtocolError("Sunucu TLS yerine düz HTTP ile yanıt verdi (bu port TLS konuşmuyor olabilir).")
+            raise TLSProtocolError("Server answered with plain HTTP instead of TLS (this port may not speak TLS).")
         if rec_len > MAX_PLAINTEXT:
             raise TLSProtocolError(
-                f"record_overflow: düz record uzunluğu {rec_len} > {MAX_PLAINTEXT}."
+                f"record_overflow: plaintext record length {rec_len} > {MAX_PLAINTEXT}."
             )
         payload = _recv_all(raw_socket, rec_len)
         if rec_type == 20 and allow_ccs:
@@ -742,18 +742,18 @@ def _read_server_hello_ex(raw_socket: socket.socket, allow_ccs: bool = True,
             st["ccs_seen"] = True
             continue
         if rec_type == 21:
-            raise TLSProtocolError(f"Sunucu el sıkışmayı reddetti: {describe_alert(payload)}")
+            raise TLSProtocolError(f"Server refused the handshake: {describe_alert(payload)}")
         if rec_type != 22:
-            raise _unexpected(f"ServerHello beklenirken beklenmeyen record tipi: {rec_type}")
+            raise _unexpected(f"Unexpected record type while expecting ServerHello: {rec_type}")
         if not payload:
-            raise TLSProtocolError("decode_error: boş handshake record'u.")
+            raise TLSProtocolError("decode_error: empty handshake record.")
         buf += payload
         if len(buf) >= 4:
             if buf[0] != _HS_SERVER_HELLO:
-                raise _unexpected(f"ServerHello (2) beklenirken handshake tipi {buf[0]} geldi.")
+                raise _unexpected(f"Got handshake type {buf[0]} while expecting ServerHello (2).")
             total = 4 + int.from_bytes(buf[1:4], "big")
             if total > _MAX_SERVER_HELLO:
-                raise TLSProtocolError("decode_error: ServerHello makul boyutu aşıyor.")
+                raise TLSProtocolError("decode_error: ServerHello is unreasonably large.")
             if len(buf) == total:
                 return buf, b""
             if len(buf) > total:
@@ -778,7 +778,7 @@ def _recv_handshake_message(raw_socket: socket.socket, what: str, state: dict | 
         header = _recv_all(raw_socket, 5)
         rec_type, _ver, rec_len = struct.unpack("!BHH", header)
         if rec_len > 16384:
-            raise TLSProtocolError(f"record_overflow: düz record uzunluğu {rec_len} > 16384.")
+            raise TLSProtocolError(f"record_overflow: plaintext record length {rec_len} > 16384.")
         payload = _recv_all(raw_socket, rec_len)
         if rec_type == 20:
             # HRR'den sonra sunucu sahte CCS gönderebilir (RFC 8446 §D.4).
@@ -787,21 +787,21 @@ def _recv_handshake_message(raw_socket: socket.socket, what: str, state: dict | 
             st["ccs_seen"] = True
             continue
         if rec_type == 21:
-            raise TLSProtocolError(f"Sunucu el sıkışmayı reddetti: {describe_alert(payload)}")
+            raise TLSProtocolError(f"Server refused the handshake: {describe_alert(payload)}")
         if rec_type != 22:
-            raise TLSProtocolError(f"{what} beklenirken beklenmeyen record tipi: {rec_type}")
+            raise TLSProtocolError(f"Unexpected record type while expecting {what}: {rec_type}")
         if not payload:
-            raise TLSProtocolError("decode_error: boş handshake record'u.")
+            raise TLSProtocolError("decode_error: empty handshake record.")
         buf += payload
         if len(buf) >= 4:
             if expect_type is not None and buf[0] != expect_type:
-                raise _unexpected(f"{what} ({expect_type}) beklenirken handshake tipi {buf[0]} geldi.")
+                raise _unexpected(f"Got handshake type {buf[0]} while expecting {what} ({expect_type}).")
             hs_len = struct.unpack("!I", b"\x00" + buf[1:4])[0]
             if hs_len > _MAX_SERVER_HELLO:
-                raise TLSProtocolError(f"decode_error: {what} makul boyutu aşıyor ({hs_len} bayt).")
+                raise TLSProtocolError(f"decode_error: {what} is unreasonably large ({hs_len} bytes).")
             if len(buf) >= 4 + hs_len:
                 if len(buf) > 4 + hs_len:
-                    raise TLSProtocolError(f"{what} ile aynı record'da beklenmeyen ek veri.")
+                    raise TLSProtocolError(f"unexpected extra data in the same record as {what}.")
                 return buf
 
 
@@ -817,45 +817,45 @@ def _handle_hrr(raw_socket: socket.socket, impersonator: TLSImpersonator,
     = message_hash(CH1) || HRR || CH2 || ServerHello2 — §4.4.1.
     """
     if hrr_msg[0] != 2:
-        raise TLSProtocolError("HelloRetryRequest handshake tipi ServerHello (2) değil.")
+        raise TLSProtocolError("HelloRetryRequest handshake type is not ServerHello (2).")
     try:
         hrr = parse_hrr(hrr_msg[4:])
     except ValueError as e:
-        raise TLSProtocolError(f"Bozuk HelloRetryRequest: {e}") from e
+        raise TLSProtocolError(f"Malformed HelloRetryRequest: {e}") from e
 
     if hrr.selected_version != 0x0304:
-        raise TLSProtocolError("HelloRetryRequest TLS 1.3 (supported_versions) seçmedi.")
+        raise TLSProtocolError("HelloRetryRequest did not select TLS 1.3 (supported_versions).")
     hash_func = _SUITE_HASH.get(hrr.cipher_suite)
     if hash_func is None:
         raise TLSProtocolError(
-            f"HelloRetryRequest desteklenmeyen cipher suite seçti: 0x{hrr.cipher_suite:04x}"
+            f"HelloRetryRequest selected an unsupported cipher suite: 0x{hrr.cipher_suite:04x}"
         )
     group = hrr.selected_group
     if group is None and hrr.cookie is None:
         # §4.1.4: CH1'de hiçbir değişikliğe yol açmayacak HRR → illegal_parameter
-        raise TLSProtocolError("HelloRetryRequest ne key_share grubu ne cookie içeriyor.")
+        raise TLSProtocolError("HelloRetryRequest has neither a key_share group nor a cookie.")
     if group is None:
         # Yalnızca cookie istendi: aynı key_share'lerle tekrar dene.
         groups = impersonator.key_shares.groups
         group = groups[0]
         if len(groups) != 1:
-            raise TLSProtocolError("Yalnızca cookie içeren HRR, çoklu key_share ile desteklenmiyor.")
+            raise TLSProtocolError("A cookie-only HRR is not supported with multiple key_shares.")
     else:
         if group in impersonator.key_shares.groups:
             raise TLSProtocolError(
-                f"HelloRetryRequest zaten key_share gönderdiğimiz grubu ({group_name(group)}) "
-                f"istedi — protokol ihlali (illegal_parameter)."
+                f"HelloRetryRequest asked for a group ({group_name(group)}) whose key_share we already "
+                f"sent, protocol violation (illegal_parameter)."
             )
         if group not in impersonator.advertised_groups():
             raise TLSProtocolError(
-                f"HelloRetryRequest supported_groups'ta ilan etmediğimiz grubu istedi: "
-                f"{group_name(group)} — protokol ihlali (illegal_parameter)."
+                f"HelloRetryRequest asked for a group that supported_groups did not announce: "
+                f"{group_name(group)}, protocol violation (illegal_parameter)."
             )
         if not is_supported_group(group):
             raise TLSProtocolError(
-                f"Sunucu HelloRetryRequest ile {group_name(group)} grubunu istedi; bu grup "
-                f"profilde ilan ediliyor ama bu istemci tarafından implemente edilmedi "
-                f"(desteklenenler: {supported_group_names()})."
+                f"Server asked for group {group_name(group)} with HelloRetryRequest; the profile "
+                f"announces it but this client does not implement it "
+                f"(supported: {supported_group_names()})."
             )
 
     ch2_record = impersonator.build_retry_client_hello(group, hrr.cookie)
@@ -863,13 +863,13 @@ def _handle_hrr(raw_socket: socket.socket, impersonator: TLSImpersonator,
     # önce sahte bir change_cipher_spec gönderir.
     raw_socket.sendall(b"\x14\x03\x03\x00\x01\x01" + ch2_record)
 
-    sh2 = _recv_handshake_message(raw_socket, "2. ServerHello", state, expect_type=_HS_SERVER_HELLO)
+    sh2 = _recv_handshake_message(raw_socket, "second ServerHello", state, expect_type=_HS_SERVER_HELLO)
     if sh2[0] != 2 or len(sh2) < 4 + 35:
-        raise TLSProtocolError("HRR sonrası ServerHello bekleniyordu.")
+        raise TLSProtocolError("Expected a ServerHello after HRR.")
     if is_hello_retry_request(sh2[6:38]):
         raise TLSProtocolError(
-            "Sunucu ikinci bir HelloRetryRequest gönderdi — RFC 8446 §4.1.4 gereği "
-            "handshake sonlandırıldı (unexpected_message)."
+            "Server sent a second HelloRetryRequest; handshake ended as RFC 8446 §4.1.4 "
+            "requires (unexpected_message)."
         )
     transcript = message_hash(hash_func, client_hello1) + hrr_msg + ch2_record[5:] + sh2
     return sh2, transcript, hrr
@@ -943,14 +943,14 @@ class TLSAdapter:
             if state.get("ccs_seen"):
                 # Uyumluluk CCS'i yalnızca TLS 1.3'e özgü (RFC 8446 §D.4); TLS 1.2'de CCS ancak
                 # istemci uçuşundan sonra geçerlidir (RFC 5246 §7.1).
-                raise _unexpected("TLS 1.2 ServerHello'dan önce ChangeCipherSpec alındı.")
+                raise _unexpected("ChangeCipherSpec received before a TLS 1.2 ServerHello.")
             return tls12.negotiate_tls12(
                 raw_socket, host, record_bytes, server_hello_payload, sh_trailing, ca_path=ca_path,
                 legacy_tls=legacy_tls,
                 client_cert=client_cert,
             )
         if sh_trailing:
-            raise _unexpected("ServerHello sonrasında şifresiz handshake verisi.")
+            raise _unexpected("unencrypted handshake data after ServerHello.")
         sh = parse_server_hello(server_hello_payload, sent_session_id)
 
         hrr = None
@@ -973,18 +973,18 @@ class TLSAdapter:
 
         if hrr is not None and cipher_suite != hrr.cipher_suite:
             raise TLSProtocolError(
-                "HRR sonrası ServerHello farklı bir cipher suite seçti — protokol ihlali."
+                "ServerHello after HRR selected a different cipher suite, protocol violation."
             )
         psk_selected = sh["selected_identity"]
         selected_group = sh["selected_group"]
         server_pub = sh["server_pub"]
         if not server_pub or selected_group is None:
             raise TLSProtocolError(
-                "ServerHello geçerli bir key_share içermiyor — handshake tamamlanamaz."
+                "ServerHello has no valid key_share, the handshake cannot be completed."
             )
         if hrr is not None and hrr.selected_group is not None and selected_group != hrr.selected_group:
             raise TLSProtocolError(
-                "HRR sonrası ServerHello, HRR'de istenen gruptan farklı bir grup seçti."
+                "ServerHello after HRR selected a group other than the one HRR asked for."
             )
 
         try:
@@ -1002,7 +1002,7 @@ class TLSAdapter:
         try:
             shared = impersonator.key_shares.shared_secret(selected_group, server_pub)
         except ValueError as e:
-            raise TLSProtocolError(f"key_share işlenemedi ({group_name(selected_group)}): {e}") from e
+            raise TLSProtocolError(f"could not process the key_share ({group_name(selected_group)}): {e}") from e
         t_hash = hash_func(state["handshake_messages"]).digest()
         if psk_accepted:
             hs, ck, civ, sk, siv, c_hts, s_hts = session_tickets.derive_handshake_keys_psk(
@@ -1010,7 +1010,7 @@ class TLSAdapter:
             )
             state["peer_certificate"] = ticket.peer_certificate
             state["resumed"] = True
-            logger.debug("PSK resumption kabul edildi: host=%s", host)
+            logger.debug("PSK resumption accepted: host=%s", host)
         else:
             hs, ck, civ, sk, siv, c_hts, s_hts = PureCryptoEngine.derive_tls13_keys(
                 shared, t_hash, state["key_len"], hash_alg=hash_func
@@ -1035,10 +1035,10 @@ class TLSAdapter:
             state["hs_buffered"] = bool(handshake_buffer)
             msg, m_type = esock.recv_record()
             if m_type == 21:
-                raise TLSProtocolError(f"Sunucudan Şifreli TLS Alert: {msg.hex()}")
+                raise TLSProtocolError(f"Encrypted TLS alert from the server: {describe_alert(bytes(msg))}")
             if m_type != 22:
                 raise _unexpected(
-                    f"handshake tamamlanmadan content_type={m_type} record'u alındı."
+                    f"record with content_type={m_type} received before the end of the handshake."
                 )
 
             handshake_buffer += msg
@@ -1082,8 +1082,8 @@ class TLSAdapter:
                 elif hs_type in (_HS_CERTIFICATE, _HS_COMPRESSED_CERTIFICATE, _HS_CERTIFICATE_VERIFY) \
                         and psk_accepted:
                     raise TLSProtocolError(
-                        "PSK ile devam edilen oturumda sunucu Certificate/CertificateVerify "
-                        "gönderdi — protokol ihlali (RFC 8446 §4.4.2)."
+                        "Server sent Certificate/CertificateVerify in a session resumed with a PSK, "
+                        "protocol violation (RFC 8446 §4.4.2)."
                     )
 
                 elif hs_type in (_HS_CERTIFICATE, _HS_COMPRESSED_CERTIFICATE):
@@ -1096,8 +1096,8 @@ class TLSAdapter:
                                 esock.send_record(bytes((2, e.alert)), content_type=0x15,
                                                   use_app_keys=False)
                             except OSError as se:     # best-effort; asıl hata maskelenmez
-                                logger.debug("Sertifika açma alert'i gönderilemedi: %s", se)
-                            raise TLSProtocolError(f"Sıkıştırılmış sertifika açılamadı: {e}") from e
+                                logger.debug("Could not send the certificate decompression alert: %s", se)
+                            raise TLSProtocolError(f"Could not decompress the compressed certificate: {e}") from e
                     else:
                         effective_payload = hs_payload
 
@@ -1105,8 +1105,8 @@ class TLSAdapter:
                         leaf_cert = validate_server_certificate(effective_payload, host, ca_path=ca_path)
                     except CertificateValidationError as e:
                         raise TLSProtocolError(
-                            f"TLS sertifika doğrulaması başarısız — bağlantı güvenli değil, "
-                            f"olası MITM saldırısı: {e}"
+                            f"TLS certificate verification failed, the connection is not secure, "
+                            f"possible MITM attack: {e}"
                         ) from e
                     state["peer_certificate"] = leaf_cert
 
@@ -1116,8 +1116,8 @@ class TLSAdapter:
                             hs_payload, leaf_cert, transcript_before,
                             offered_schemes=impersonator.profile.get("signature_algorithms"))
                     except CertificateValidationError as e:
-                        raise TLSProtocolError(f"TLS kimlik doğrulaması başarısız: {e}") from e
-                    logger.debug("CertificateVerify doğrulandı (scheme=0x%04x)", scheme)
+                        raise TLSProtocolError(f"TLS authentication failed: {e}") from e
+                    logger.debug("CertificateVerify verified (scheme=0x%04x)", scheme)
 
                 elif hs_type == _HS_FINISHED:
                     # RFC 8446 §4.4.4 — server Finished doğrulaması
@@ -1128,15 +1128,15 @@ class TLSAdapter:
                     expected = hmac.new(s_fin_key, transcript_before, hash_func).digest()
                     if not hmac.compare_digest(expected, hs_payload[4:]):
                         raise TLSProtocolError(
-                            "Sunucunun Finished MAC'i uyuşmuyor — handshake transcript'i üzerinde "
-                            "anlaşamadık. Bu, araya girme veya veri değiştirme göstergesidir; "
-                            "bağlantı reddedildi."
+                            "The server's Finished MAC does not match: we do not agree on the handshake "
+                            "transcript. This is a sign of interception or modified data; "
+                            "connection refused."
                         )
-                    logger.debug("Server Finished doğrulandı")
+                    logger.debug("Server Finished verified")
 
             if order.done and handshake_buffer:
                 # Finished anahtar değişiminden önce record sınırında bitmeli (§5.1).
-                raise _unexpected("Finished sonrasında aynı record'da ek handshake verisi.")
+                raise _unexpected("extra handshake data after Finished in the same record.")
 
         # ---- Client EncryptedExtensions (ALPS) + Client Finished ----------------
         hash_len = hash_func().digest_size
@@ -1189,7 +1189,7 @@ class TLSAdapter:
         })
 
         logger.debug(
-            "TLS 1.3 handshake tamam: host=%s suite=0x%04x alpn=%r",
+            "TLS 1.3 handshake complete: host=%s suite=0x%04x alpn=%r",
             host, cipher_suite, state["alpn"],
         )
         return esock

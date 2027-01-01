@@ -171,10 +171,9 @@ def _has(headers: "dict[str, Any]", name: str) -> bool:
 Body: TypeAlias = Union[bytes, StreamingBody]
 
 _ACCEPTED_DATA = (
-    "Kabul edilenler: bytes/bytearray/memoryview (olduğu gibi), str (UTF-8), dict ya da "
-    "(anahtar, değer) çiftlerinden oluşan list/tuple (form, urlencoded), dosya benzeri nesne "
-    "(.read(); akıtılır) ve bytes/str üreten iterable/üreteç (akıtılır; AsyncSession'da "
-    "async iterable da).")
+    "Accepted: bytes/bytearray/memoryview (as is), str (UTF-8), dict or a list/tuple of "
+    "(key, value) pairs (form, urlencoded), a file-like object (.read(); streamed) and "
+    "an iterable/generator of bytes/str (streamed; with AsyncSession also an async iterable).")
 
 
 def _header(headers: "dict[str, Any]", name: str) -> Optional[str]:
@@ -191,10 +190,10 @@ def _form_pairs(data: "list[Any] | tuple[Any, ...]", what: str) -> "list[tuple[A
         if (isinstance(item, (str, bytes, bytearray, memoryview))
                 or not isinstance(item, (tuple, list)) or len(item) != 2):
             raise TypeError(
-                f"{what} list/tuple olarak verildiğinde yalnızca (anahtar, değer) çiftleri "
-                f"içerebilir (form verisi; requests ile aynı), {type(item).__name__} öğesi geldi. "
-                "Bayt parçalarını akıtmak için bir üreteç ya da iter(liste), tek gövde için "
-                "b\"\".join(liste) verin.")
+                f"{what} given as a list/tuple may only contain (key, value) pairs "
+                f"(form data, as in requests), got a {type(item).__name__} item. "
+                "To stream byte chunks pass a generator or iter(list); for a single body "
+                "pass b\"\".join(list).")
         pairs.append((item[0], item[1]))
     return pairs
 
@@ -205,10 +204,10 @@ def _multipart_fields(data: Any) -> "Mapping[str, Any] | list[tuple[Any, Any]] |
     if isinstance(data, Mapping):
         return data
     if isinstance(data, (list, tuple)):
-        return _form_pairs(data, "files= ile birlikte data=")
+        return _form_pairs(data, "data= together with files=")
     raise TypeError(
-        "files= ile birlikte data= yalnızca dict ya da (anahtar, değer) çiftleri olabilir "
-        f"(multipart form alanları), {type(data).__name__} geldi.")
+        "data= together with files= must be a dict or (key, value) pairs "
+        f"(multipart form fields), got {type(data).__name__}.")
 
 
 def encode_body(data: Any, json: Any, files: Any, headers: "dict[str, Any]",
@@ -253,12 +252,12 @@ def encode_body(data: Any, json: Any, files: Any, headers: "dict[str, Any]",
         pass
     if hasattr(data, "__aiter__"):
         if not allow_async:
-            raise TypeError("data= async iterable yalnızca AsyncSession ile kullanılabilir; "
-                            "Session için senkron bir iterable/üreteç verin.")
+            raise TypeError("An async iterable data= works only with AsyncSession; "
+                            "pass a sync iterable/generator to Session.")
         return _stream_framing(StreamingBody.from_async_iterable(data), headers)
     if hasattr(data, "__iter__"):
         return _stream_framing(StreamingBody.from_iterable(data), headers)
-    raise TypeError(f"data= için desteklenmeyen tür: {type(data).__name__}. {_ACCEPTED_DATA}")
+    raise TypeError(f"Unsupported type for data=: {type(data).__name__}. {_ACCEPTED_DATA}")
 
 
 def _stream_framing(sb: StreamingBody, headers: "dict[str, Any]") -> StreamingBody:
@@ -268,7 +267,7 @@ def _stream_framing(sb: StreamingBody, headers: "dict[str, Any]") -> StreamingBo
         sb.length = None                          # kullanıcı chunked istedi
     elif sb.length is None and cl is not None:
         if not cl.strip().isdigit():
-            raise ValueError(f"Geçersiz Content-Length başlığı: {cl!r}")
+            raise ValueError(f"Invalid Content-Length header: {cl!r}")
         sb.length = int(cl)                       # bilinen toplam uzunluk (chunked'sız)
     return sb
 
@@ -287,18 +286,18 @@ def not_replayed(err: BaseException) -> None:
     """Yeniden denenmeyen hataya açıklama ekler (Python 3.11+ ``add_note``)."""
     add_note = getattr(err, "add_note", None)
     if add_note is not None:
-        add_note("fasthttpc: akış gövdesi (data= üreteç/iterator) başa sarılamadığından "
-                 "istek yeniden denenmedi.")
+        add_note("fasthttpc: the request was not retried because the streaming body "
+                 "(data= generator/iterator) cannot be rewound.")
 
 
 UNREWINDABLE_REDIRECT = (
-    "{status} yönlendirmesi gövdenin yeniden gönderilmesini gerektiriyor ama data= ile verilen "
-    "akış (üreteç/iterator ya da konumu bilinmeyen dosya) başa sarılamıyor. Seek edilebilir bir "
-    "dosya ya da bytes verin veya allow_redirects=False ile yönlendirmeyi kendiniz izleyin.")
+    "The {status} redirect requires sending the body again, but the stream given as data= "
+    "(generator/iterator or a file without a known position) cannot be rewound. Pass a "
+    "seekable file or bytes, or use allow_redirects=False and follow the redirect yourself.")
 UNREWINDABLE_AUTH = (
-    "Kimlik doğrulama challenge'ı (ör. Digest 401) isteğin gövdeyle yeniden gönderilmesini "
-    "gerektiriyor ama data= ile verilen akış (üreteç/iterator) başa sarılamıyor. Seek edilebilir "
-    "bir dosya ya da bytes verin ya da önce gövdesiz bir istekle challenge'ı alın.")
+    "The authentication challenge (e.g. Digest 401) requires sending the request with its body "
+    "again, but the stream given as data= (generator/iterator) cannot be rewound. Pass a "
+    "seekable file or bytes, or get the challenge first with a request without a body.")
 
 
 # --- çerezler -------------------------------------------------------------------
@@ -342,7 +341,7 @@ def resolve_timeout(value: Any, session_timeout: Timeout) -> Optional[Timeout]:
     if value is USE_CLIENT_DEFAULT:
         return None
     if isinstance(value, bool):
-        raise TypeError("timeout bool olamaz; saniye, (connect, read) ikilisi veya Timeout verin.")
+        raise TypeError("timeout cannot be a bool; pass seconds, a (connect, read) pair or a Timeout.")
     if isinstance(value, Timeout):
         return value
     if value is None:
@@ -352,7 +351,7 @@ def resolve_timeout(value: Any, session_timeout: Timeout) -> Optional[Timeout]:
     if isinstance(value, (tuple, list)) and len(value) == 2:
         c, r = value
         return Timeout(session_timeout, connect=c, read=r)
-    raise TypeError(f"Geçersiz timeout değeri: {value!r}")
+    raise TypeError(f"Invalid timeout value: {value!r}")
 
 
 _TIMEOUT_OVERRIDE: "contextvars.ContextVar[Optional[tuple[object, Timeout]]]" = contextvars.ContextVar(
@@ -424,7 +423,7 @@ def normalize_hooks(hooks: "dict[str, Any] | None",
     out: HookMap = {k: [] for k in allowed}
     for k, v in (hooks or {}).items():
         if k not in allowed:
-            raise ValueError(f"{label}: bilinmeyen olay {k!r}; geçerli: {', '.join(allowed)}")
+            raise ValueError(f"{label}: unknown event {k!r}; valid: {', '.join(allowed)}")
         out[k] = _as_list(v)
     return out
 

@@ -63,7 +63,7 @@ DEFAULT_IDLE_TIMEOUT = 30.0
 # (bu bağlantılar proxy'lilerden ayrı havuzlanır).
 DIRECT = "direct"
 
-POOL_CLOSED_MESSAGE = "Session kapatıldı (close()); yeni istek gönderilemez."
+POOL_CLOSED_MESSAGE = "Session is closed (close()); no new requests can be sent."
 
 
 # Opsiyonel DNS-over-HTTPS çözücü. ConnectionPool(resolver=...) ile verilir;
@@ -132,7 +132,7 @@ class HTTPConnection:
                     logger.debug("DoH: %s -> %s", host, ip)
                     host = ip
             except Exception as e:
-                logger.debug("DoH çözümlemesi başarısız (%s), OS çözücüsüne dönülüyor: %s",
+                logger.debug("DoH lookup failed (%s), falling back to the OS resolver: %s",
                              host, e)
 
         # getaddrinfo, IPv6-only ağlarda ve AAAA kaydı olan hostlarda çalışmak
@@ -141,7 +141,7 @@ class HTTPConnection:
         try:
             infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
         except socket.gaierror as e:
-            raise ConnectError(f"'{host}' adresi çözümlenemedi: {e}") from e
+            raise ConnectError(f"Could not resolve '{host}': {e}") from e
 
         # Happy Eyeballs (RFC 8305): adresler (AAAA + A) sırayla değil yarıştırılır;
         # ör. Windows'ta "localhost" -> ::1 reddi ~2 sn sürer, IPv4 250 ms'de kazanır.
@@ -149,15 +149,15 @@ class HTTPConnection:
             raw = connect_infos(infos, timeout, prepare=self._apply_socket_options)
         except PermissionError as e:
             raise ConnectError(
-                f"'{host}:{port}' adresine bağlanılamadı (İzin reddedildi / Errno 13). "
-                f"Bu genellikle şunlardan kaynaklanır: (1) ağın/güvenlik duvarının giden "
-                f"bağlantıyı engellemesi, (2) sandbox/container ortamının ham soket açmaya "
-                f"izin vermemesi, (3) zorunlu bir proxy üzerinden geçilmesi gerektiği halde "
-                f"doğrudan bağlanılmaya çalışılması. Orijinal hata: {e}"
+                f"Could not connect to '{host}:{port}' (permission denied / Errno 13). "
+                f"The usual causes: (1) the network/firewall blocks the outgoing connection, "
+                f"(2) the sandbox/container does not allow opening raw sockets, "
+                f"(3) a mandatory proxy has to be used but a direct connection was "
+                f"attempted. Original error: {e}"
             ) from e
         except OSError as e:
             cls = ConnectTimeout if isinstance(e, TimeoutError) else ConnectError
-            raise cls(f"'{host}:{port}' adresine bağlanılamadı: {e}") from e
+            raise cls(f"Could not connect to '{host}:{port}': {e}") from e
         self.socket = raw
         self.is_closed = False
 
@@ -289,7 +289,7 @@ class ConnectionPool:
         else:
             acquired = sem.acquire(blocking=False)
         if not acquired:
-            raise PoolTimeout(f"Bağlantı havuzu dolu ({self.max_connections}), zaman aşımı.")
+            raise PoolTimeout(f"Connection pool is full ({self.max_connections}), timed out.")
 
         now = time.monotonic()
         stale: list[HTTPConnection] = []
@@ -320,7 +320,7 @@ class ConnectionPool:
             conn.leased = True
             self._in_use.add(conn)
         for c in stale:
-            logger.debug("Boşta kalma süresi aşıldı, bağlantı atılıyor: %s", origin)
+            logger.debug("Idle time exceeded, dropping the connection: %s", origin)
             c.close()
         if not fresh:
             return conn
@@ -423,7 +423,7 @@ class ConnectionPool:
                     return host, False
                 return host, True
             except Exception as e:
-                logger.debug("Ön ısıtma başarısız (%s): %s", host, e)
+                logger.debug("Pre-warm failed (%s): %s", host, e)
                 conn.close()
                 return host, False
 

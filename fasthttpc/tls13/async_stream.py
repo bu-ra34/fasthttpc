@@ -71,7 +71,7 @@ class AsyncTLSStream:
             while not conn.handshake_complete:
                 data = await reader.read(65536)
                 if not data:
-                    raise ConnectionResetError("TLS handshake sırasında sunucu bağlantıyı kapattı.")
+                    raise ConnectionResetError("Server closed the connection during the TLS handshake.")
                 events = conn.receive_data(data)
                 out = conn.data_to_send()
                 if out:
@@ -103,10 +103,10 @@ class AsyncTLSStream:
             if rec is not None:
                 return rec
             if self.conn.closed:
-                raise ConnectionResetError("TLS bağlantısı kapandı.")
+                raise ConnectionResetError("TLS connection is closed.")
             data = await self.reader.read(65536)
             if not data:
-                raise ConnectionResetError("TLS şifreli paket beklenirken bağlantı koptu!")
+                raise ConnectionResetError("Connection lost while waiting for an encrypted TLS record!")
             try:
                 self._records.extend(self.conn.receive_data(data))
             except Exception:
@@ -134,7 +134,7 @@ class AsyncTLSStream:
             elif ctype == 21:
                 self._eof = True
                 if content[1:2] != b"\x00":
-                    raise ConnectionError(f"Sunucudan TLS alert: {content.hex()}")
+                    raise ConnectionError(f"TLS alert from the server: {describe_alert(bytes(content))}")
         # Çekirdeğin zaten çözdüğü sıradaki uygulama verisi record'larını da (await
         # etmeden) ekle: tek read() çağrısı record başına bir tur yerine elde ne
         # varsa (en çok n bayt) döner. Alert/kapanış kuyrukta bırakılır.

@@ -99,38 +99,38 @@ def parse_new_session_ticket(msg: bytes) -> NewSessionTicket:
         Extension extensions<0..2^16-2>;
     """
     if len(msg) < 4 or msg[0] != 4:
-        raise TicketError("NewSessionTicket değil (hs_type != 4).")
+        raise TicketError("Not a NewSessionTicket (hs_type != 4).")
     body_len = int.from_bytes(msg[1:4], "big")
     body = msg[4:4 + body_len]
     if len(body) != body_len:
-        raise TicketError("NewSessionTicket kesilmiş.")
+        raise TicketError("Truncated NewSessionTicket.")
     try:
         lifetime, age_add = struct.unpack_from("!II", body, 0)
         pos = 8
         nlen = body[pos]; pos += 1
         nonce = bytes(body[pos:pos + nlen]); pos += nlen
         if len(nonce) != nlen:
-            raise TicketError("ticket_nonce kesilmiş.")
+            raise TicketError("Truncated ticket_nonce.")
         tlen = struct.unpack_from("!H", body, pos)[0]; pos += 2
         ticket = bytes(body[pos:pos + tlen]); pos += tlen
         if tlen == 0 or len(ticket) != tlen:
-            raise TicketError("ticket alanı boş veya kesilmiş.")
+            raise TicketError("Empty or truncated ticket field.")
         elen = struct.unpack_from("!H", body, pos)[0]; pos += 2
         ext_end = pos + elen
         if ext_end != len(body):
-            raise TicketError("NewSessionTicket uzantı uzunluğu tutarsız.")
+            raise TicketError("Inconsistent NewSessionTicket extension length.")
         max_early = 0
         while pos + 4 <= ext_end:
             etype, el = struct.unpack_from("!HH", body, pos); pos += 4
             if pos + el > ext_end:
-                raise TicketError("NewSessionTicket uzantısı kesilmiş.")
+                raise TicketError("Truncated NewSessionTicket extension.")
             if etype == EXT_EARLY_DATA and el == 4:
                 max_early = struct.unpack_from("!I", body, pos)[0]
             pos += el
         if pos != ext_end:
-            raise TicketError("NewSessionTicket uzantıları bozuk.")
+            raise TicketError("Malformed NewSessionTicket extensions.")
     except (struct.error, IndexError) as e:
-        raise TicketError(f"NewSessionTicket bozuk: {e}") from e
+        raise TicketError(f"Malformed NewSessionTicket: {e}") from e
     return NewSessionTicket(lifetime, age_add, nonce, ticket, max_early)
 
 
@@ -327,7 +327,7 @@ def _locate_extensions(hello_msg: bytes) -> tuple[int, int]:
     """ClientHello handshake mesajında (hs başlığı dahil) uzantı bloğunun
     (ext_len alanının ofseti, uzantıların bitiş ofseti) değerini döner."""
     if len(hello_msg) < 4 or hello_msg[0] != 1:
-        raise TicketError("ClientHello değil.")
+        raise TicketError("Not a ClientHello.")
     try:
         pos = 4 + 2 + 32
         pos += 1 + hello_msg[pos]
@@ -335,9 +335,9 @@ def _locate_extensions(hello_msg: bytes) -> tuple[int, int]:
         pos += 1 + hello_msg[pos]
         ext_len = struct.unpack_from("!H", hello_msg, pos)[0]
     except (struct.error, IndexError) as e:
-        raise TicketError(f"ClientHello bozuk: {e}") from e
+        raise TicketError(f"Malformed ClientHello: {e}") from e
     if pos + 2 + ext_len != len(hello_msg):
-        raise TicketError("ClientHello uzantı uzunluğu tutarsız.")
+        raise TicketError("Inconsistent ClientHello extension length.")
     return pos, pos + 2 + ext_len
 
 
@@ -370,7 +370,7 @@ def finalize_binder(record: bytes, psk: bytes, hash_alg=hashlib.sha256, prior_tr
     tail = 2 + 1 + hl  # binders_len + binder_len + binder
     msg = record[5:]
     if client_hello_extension_types(msg)[-1:] != [EXT_PRE_SHARED_KEY]:
-        raise TicketError("pre_shared_key ClientHello'nun son uzantısı değil.")
+        raise TicketError("pre_shared_key is not the last extension of the ClientHello.")
     truncated = msg[:-tail]
     binder = compute_binder(psk, hash_alg(prior_transcript + truncated).digest(), hash_alg)
     return record[:-hl] + binder
@@ -435,11 +435,11 @@ def check_psk_selection(ticket: Optional[SessionTicket], selected_identity: Opti
     if selected_identity is None:
         return False
     if hello_retry:
-        raise PskViolation("Sunucu HRR sonrası teklif edilmemiş bir PSK'yı seçti — protokol ihlali.")
+        raise PskViolation("Server selected a PSK that was not offered after HRR, protocol violation.")
     if ticket is None or selected_identity != 0:
-        raise PskViolation("Sunucu teklif etmediğimiz bir PSK kimliğini seçti — protokol ihlali.")
+        raise PskViolation("Server selected a PSK identity that we did not offer, protocol violation.")
     if _SUITE_HASH.get(cipher_suite) is not ticket.hash_alg:
-        raise PskViolation("Sunucu PSK'yı kabul etti ama biletin hash'iyle uyumsuz bir cipher suite seçti.")
+        raise PskViolation("Server accepted the PSK but selected a cipher suite incompatible with the ticket's hash.")
     return True
 
 

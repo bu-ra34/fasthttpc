@@ -93,7 +93,7 @@ def test_keepalive_siniri_release_de_uygulanir():
 # --- verify --------------------------------------------------------------
 
 def test_verify_false_desteklenmez():
-    with pytest.raises(ValueError, match="desteklenmez"):
+    with pytest.raises(ValueError, match="not supported"):
         Session(verify=False)
 
 

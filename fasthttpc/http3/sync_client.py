@@ -37,7 +37,7 @@ class SyncH3Connection:
             except (BlockingIOError, InterruptedError):
                 pass    # QUIC kaybı kendi kurtarır
             except OSError as e:
-                raise Http3Error(f"UDP gönderim hatası: {e}") from e
+                raise Http3Error(f"UDP send error: {e}") from e
 
     def _run(self, done, deadline: float, what: str) -> None:
         core = self.core
@@ -47,7 +47,7 @@ class SyncH3Connection:
                 break
             now = time.monotonic()
             if now >= deadline:
-                raise TimeoutError(f"HTTP/3 {what} zaman aşımı")
+                raise TimeoutError(f"HTTP/3 {what} timed out")
             t = core.timer()
             wait = deadline - now if t is None else min(deadline, t) - now
             r, _, _ = select.select([self._sock], [], [], max(0.0, min(wait, 1.0)))
@@ -61,7 +61,7 @@ class SyncH3Connection:
                         # Linux: ECONNREFUSED. Windows: önceki gönderime ICMP port unreachable
                         # gelince SONRAKİ recv WSAECONNRESET (10054, ConnectionResetError) verir
                         # (SIO_UDP_CONNRESET). İkisi de aynı: eş bu porta dinlemiyor.
-                        raise Http3Error("UDP: bağlantı reddedildi (ICMP port unreachable)") from None
+                        raise Http3Error("UDP: connection refused (ICMP port unreachable)") from None
                     core.receive(data, self._target)
             core.handle_timer()
         self._flush()
@@ -75,14 +75,14 @@ class SyncH3Connection:
         try:
             infos = socket.getaddrinfo(self._target[0], self._target[1], type=socket.SOCK_DGRAM)
         except OSError as e:
-            raise Http3ConnectError(f"DNS çözümlenemedi: {e}", e) from e
+            raise Http3ConnectError(f"DNS lookup failed: {e}", e) from e
         addrs, seen = [], set()
         for family, _, _, _, addr in infos:
             if addr not in seen:
                 seen.add(addr)
                 addrs.append((family, addr))
         if not addrs:
-            raise Http3ConnectError("UDP için adres bulunamadı")
+            raise Http3ConnectError("no address found for UDP")
         deadline = time.monotonic() + o.connect_timeout
         last: "Exception | None" = None
         for i, (family, addr) in enumerate(addrs):
@@ -96,7 +96,7 @@ class SyncH3Connection:
                 last = e
                 if isinstance(getattr(e, "cause", None), CertificateValidationError):
                     raise
-        raise last or Http3ConnectError("QUIC el sıkışması zaman aşımı")
+        raise last or Http3ConnectError("QUIC handshake timed out")
 
     def _attempt(self, family, addr, deadline: float, probe: "Optional[float]") -> None:
         o = self._opts
@@ -109,7 +109,7 @@ class SyncH3Connection:
             if self._sock is not None:
                 self._sock.close()
                 self._sock = None
-            raise Http3ConnectError(f"UDP soketi açılamadı: {e}", e) from e
+            raise Http3ConnectError(f"Could not open a UDP socket: {e}", e) from e
         ok = False
         try:
             self._handshake_on(addr, host, port, o, deadline, probe)
@@ -128,20 +128,20 @@ class SyncH3Connection:
             if probe is not None:
                 try:
                     self._run(lambda: core.handshake_done or core.closed or core.datagrams_received > 0,
-                              min(deadline, time.monotonic() + probe), "el sıkışma")
+                              min(deadline, time.monotonic() + probe), "handshake")
                 except TimeoutError:
                     if core.datagrams_received == 0:
-                        raise TimeoutError(f"HTTP/3 el sıkışma: {probe:.2f} sn içinde yanıt yok") from None
-            self._run(lambda: core.handshake_done or core.closed, deadline, "el sıkışma")
+                        raise TimeoutError(f"HTTP/3 handshake: no answer within {probe:.2f} s") from None
+            self._run(lambda: core.handshake_done or core.closed, deadline, "handshake")
         except (TimeoutError, Http3Error) as e:
             err = self.core.error
             self.close()
             raise (err if isinstance(err, Http3ConnectError) else
-                   Http3ConnectError(f"QUIC el sıkışması başarısız: {e}", e)) from e
+                   Http3ConnectError(f"QUIC handshake failed: {e}", e)) from e
         if not self.core.handshake_done:
             err = self.core.error
             self.close()
-            raise err or Http3ConnectError("QUIC el sıkışması başarısız")
+            raise err or Http3ConnectError("QUIC handshake failed")
 
     @property
     def usable(self) -> bool:
@@ -165,7 +165,7 @@ class SyncH3Connection:
                     streams.append(e)
             live = [s for s in streams if not isinstance(s, Exception)]
             try:
-                self._run(lambda: all(s.ended for s in live) or core.closed, deadline, "istek")
+                self._run(lambda: all(s.ended for s in live) or core.closed, deadline, "request")
             except TimeoutError as e:
                 for s in live:
                     if not s.ended:

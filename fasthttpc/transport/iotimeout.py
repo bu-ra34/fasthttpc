@@ -29,7 +29,7 @@ __all__ = ["IOTimeouts", "SEND_CHUNK", "TOTAL_TIMEOUT_MESSAGE", "is_attributed",
 # zaman aşımı toplam süredir); parça başına süre TLS'teki record başına süreyle aynı anlamı verir.
 SEND_CHUNK = 65536
 
-TOTAL_TIMEOUT_MESSAGE = "İstek toplam süre sınırını (Timeout.total) aştı."
+TOTAL_TIMEOUT_MESSAGE = "The request exceeded the total time limit (Timeout.total)."
 
 _Data = Union[bytes, bytearray, memoryview]
 
@@ -44,10 +44,10 @@ def total_timeout_error() -> TotalTimeout:
     return TotalTimeout(TOTAL_TIMEOUT_MESSAGE)
 
 
-def write_timeout_error(write: Optional[float], what: str = "veri") -> WriteTimeout:
+def write_timeout_error(write: Optional[float], what: str = "the data") -> WriteTimeout:
     """``Timeout.write`` aşıldığında yükseltilen hata (async tarafla aynı)."""
     return WriteTimeout(
-        f"Yazma zaman aşımı: {what} Timeout.write={write} sn içinde gönderilemedi.")
+        f"Write timed out: could not send {what} within Timeout.write={write} s.")
 
 
 class IOTimeouts:
@@ -92,7 +92,7 @@ class IOTimeouts:
         Toplam süre dolmuşsa ``TimeoutError`` (``Timeout.total`` mesajıyla)."""
         return self.limit(base)[0]
 
-    def timeout_error(self, by_total: bool, what: str = "veri") -> TimeoutError:
+    def timeout_error(self, by_total: bool, what: str = "the data") -> TimeoutError:
         """Kurulan süre doldu: :meth:`limit`'in döndürdüğü ``total_mi``'ye göre hata."""
         return total_timeout_error() if by_total else write_timeout_error(self.write, what)
 

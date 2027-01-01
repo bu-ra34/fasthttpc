@@ -75,7 +75,7 @@ class DoHResolver:
         fallback:   bool  = True,                               
     ):
         if provider not in self.PROVIDERS:
-            raise ValueError(f"Bilinmeyen DoH sağlayıcı: {provider}. Seçenekler: {list(self.PROVIDERS)}")
+            raise ValueError(f"Unknown DoH provider: {provider}. Options: {list(self.PROVIDERS)}")
         self._host, self._path = self.PROVIDERS[provider]
         self._timeout  = timeout
         self._cache    = DoHCache() if cache else None

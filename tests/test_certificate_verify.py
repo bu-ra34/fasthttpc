@@ -100,7 +100,7 @@ def test_baska_anahtarla_imzalanmis_mesaj_reddedilir():
     content = build_certificate_verify_content(TRANSCRIPT_HASH)
     sahte_sig = saldirgan_key.sign(content, ec.ECDSA(hashes.SHA256()))
 
-    with pytest.raises(CertificateValidationError, match="GEÇERSİZ"):
+    with pytest.raises(CertificateValidationError, match="INVALID"):
         verify_certificate_verify(_wrap(0x0403, sahte_sig), gercek_cert, TRANSCRIPT_HASH)
 
 
@@ -114,7 +114,7 @@ def test_farkli_transcript_uzerine_imza_reddedilir():
         build_certificate_verify_content(eski_transcript), ec.ECDSA(hashes.SHA256())
     )
 
-    with pytest.raises(CertificateValidationError, match="GEÇERSİZ"):
+    with pytest.raises(CertificateValidationError, match="INVALID"):
         verify_certificate_verify(_wrap(0x0403, sig), cert, TRANSCRIPT_HASH)
 
 
@@ -138,7 +138,7 @@ def test_rsa_pkcs1_semasi_reddedilir():
         build_certificate_verify_content(TRANSCRIPT_HASH), padding.PKCS1v15(), hashes.SHA256()
     )
 
-    with pytest.raises(CertificateValidationError, match="yasak|Desteklenmeyen"):
+    with pytest.raises(CertificateValidationError, match="forbidden|unsupported"):
         verify_certificate_verify(_wrap(0x0401, sig), cert, TRANSCRIPT_HASH)
 
 
@@ -151,7 +151,7 @@ def test_anahtar_tipi_uyusmazligi_reddedilir():
         build_certificate_verify_content(TRANSCRIPT_HASH), ec.ECDSA(hashes.SHA256())
     )
 
-    with pytest.raises(CertificateValidationError, match="EC değil"):
+    with pytest.raises(CertificateValidationError, match="is not EC"):
         verify_certificate_verify(_wrap(0x0403, sig), cert, TRANSCRIPT_HASH)
 
 
@@ -161,7 +161,7 @@ def test_kesilmis_mesaj_reddedilir():
     # 500 byte imza vaat edip 4 byte gönder
     bozuk = b"\x0f\x00\x00\x08" + struct.pack("!HH", 0x0403, 500) + b"\x01\x02\x03\x04"
 
-    with pytest.raises(CertificateValidationError, match="kesilmiş"):
+    with pytest.raises(CertificateValidationError, match="truncated"):
         verify_certificate_verify(bozuk, cert, TRANSCRIPT_HASH)
 
 

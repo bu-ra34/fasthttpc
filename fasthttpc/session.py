@@ -114,7 +114,7 @@ def _resolve_location(base: URL, location: str) -> str:
 def _proxy_spec(proxy: "ProxySpec", proxies: "ProxySpec") -> "ProxySpec":
     """proxy= (tek URL) ve proxies= (sözlük) parametrelerini birleştirir/doğrular."""
     if proxy is not None and proxies is not None:
-        raise ValueError("proxy= ve proxies= birlikte verilemez.")
+        raise ValueError("proxy= and proxies= cannot be given together.")
     spec = proxy if proxy is not None else proxies
     for scheme in ("https", "http"):
         resolve_proxy(spec, scheme)  # hatalı URL'i erken (Session kurulurken) yakala
@@ -142,7 +142,7 @@ def _discard_stream(resp: Response) -> None:
             if n > _DISCARD_LIMIT:
                 break
     except Exception as e:  # noqa: BLE001 - yönlendirme gövdesi önemsiz
-        logger.debug("yönlendirme gövdesi okunamadı: %s", e)
+        logger.debug("could not read the redirect body: %s", e)
     resp.close()
 
 
@@ -246,7 +246,7 @@ class _H2BodyStream:
         except BaseException as e:
             self._finish()
             if isinstance(e, (Http2StreamError, Http2ConnectionError)):
-                raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+                raise ProtocolError(f"HTTP/2 request failed: {e}") from e
             raise_translated(e)
         if not chunk:
             self._finish()
@@ -285,8 +285,8 @@ def _no_await(out: Any) -> Any:
     if inspect.isawaitable(out):
         if hasattr(out, "close"):
             out.close()
-        raise TypeError("Hook coroutine döndürdü; senkron Session yalnızca düz fonksiyon "
-                        "hook'larını destekler (async hook için AsyncSession kullanın).")
+        raise TypeError("Hook returned a coroutine; the sync Session supports only plain function "
+                        "hooks (use AsyncSession for async hooks).")
     return out
 
 
@@ -479,7 +479,7 @@ class Session:
             # HTTP/3 yolu istemci sertifikası (mTLS) göndermez: cert= varken h3 KULLANILMAZ
             # (aksi halde istek sertifikasız bir QUIC bağlantısıyla gidebilirdi).
             if _h3opts.mode == "force":
-                raise ValueError("http3='force' ile cert= (mTLS) birlikte kullanılamaz.")
+                raise ValueError("http3='force' cannot be combined with cert= (mTLS).")
             _h3opts = None
         if _h3opts is not None:
             from .http3.manager import SyncHttp3
@@ -554,9 +554,9 @@ class Session:
                     body=h2_body,
                 )
         except Http2RefusedError as e:
-            raise _H2Refused(f"HTTP/2 isteği işlenmedi: {e}") from e
+            raise _H2Refused(f"HTTP/2 request was not processed: {e}") from e
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
 
         if metrics:
             if req.stream is not None:
@@ -614,7 +614,7 @@ class Session:
         if self._uses_proxy(req.url):
             # UDP bir HTTP proxy'sinden geçemez.
             if h3.state.force:
-                raise ProxyError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
+                raise ProxyError("http3='force' cannot be used with a proxy (UDP).")
             return None
         t = self._tmo()      # istek düzeyi timeout= dahil
         timeout = t.total if t.total is not None else t.read_timeout
@@ -714,7 +714,7 @@ class Session:
             elif m_type == 21:
                 if msg == b"\x01\x00":  # close_notify
                     return b""
-                raise TLSError(f"Sunucudan şifreli TLS alert: {describe_alert(bytes(msg))}")
+                raise TLSError(f"Encrypted TLS alert from the server: {describe_alert(bytes(msg))}")
             # m_type == 22 buraya artık gelmez (skip_post_handshake yuttu)
 
 
@@ -801,7 +801,7 @@ class Session:
                 chunk = self._read_app_data(conn)
                 if not chunk:
                     raise ConnectionResetError(
-                        f"Yanıt gövdesi eksik: {content_length - remaining}/{content_length} bayt alındı."
+                        f"Incomplete response body: received {content_length - remaining}/{content_length} bytes."
                     )
 
         if first_body_chunk:
@@ -826,7 +826,7 @@ class Session:
         def fill() -> None:
             more = self._read_app_data(conn)
             if not more:
-                raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                raise ConnectionResetError("Chunked body was cut off.")
             buf.extend(more)
 
         while True:
@@ -839,7 +839,7 @@ class Session:
             try:
                 chunk_size = parse_chunk_size(size_line)
             except ValueError:
-                raise ProtocolError(f"Geçersiz chunk boyutu: {size_line[:20]!r}") from None
+                raise ProtocolError(f"Invalid chunk size: {size_line[:20]!r}") from None
 
             if chunk_size == 0:
                 # Trailer satırlarını ve kapanış boş satırını TÜKET; aksi hâlde
@@ -865,7 +865,7 @@ class Session:
             while len(buf) < 2:       # chunk sonu CRLF
                 fill()
             if buf[:2] != b"\r\n":
-                raise ProtocolError("Chunked gövde bozuk: chunk verisinden sonra CRLF yok.")
+                raise ProtocolError("Malformed chunked body: no CRLF after the chunk data.")
             del buf[:2]
 
                                                                                
@@ -992,7 +992,7 @@ class Session:
                 conn = self.pool.acquire(req.url, timeout=self._tmo().pool, **acq)
                 is_new_conn = not conn.tls_established
                 new_h2: "Http2Connection | None" = None
-                logger.debug("conn id=%s yeni=%s tls=%s h2=%s",
+                logger.debug("conn id=%s new=%s tls=%s h2=%s",
                              id(conn), is_new_conn, conn.tls_established,
                              conn.h2_conn is not None)
 
@@ -1003,7 +1003,7 @@ class Session:
                         and not req.stream.rewindable and _idle_conn_dead(conn)):
                     # Başa sarılamayan gövde, sunucunun kapattığı bağlantıda harcanmasın:
                     # gövdeye dokunmadan taze bağlantıyla yeniden dene (aşağıdaki dal).
-                    raise ConnectionResetError("Boştaki bağlantı sunucu tarafından kapatılmış.")
+                    raise ConnectionResetError("Idle connection was closed by the server.")
 
                      
                 if is_new_conn and req.url.scheme == "http":
@@ -1013,7 +1013,7 @@ class Session:
                     conn.tls_established = True
                 elif is_new_conn:
                     if metrics: metrics.tls_start = time.perf_counter()
-                    logger.debug("%s profili ile TLS el sıkışması başlıyor (%s)",
+                    logger.debug("starting a TLS handshake with profile %s (%s)",
                                  self.impersonate, req.url.host)
                     conn.socket = TLSAdapter.negotiate(
                         conn.socket, req.url.host, self.impersonate,
@@ -1026,11 +1026,11 @@ class Session:
                     if metrics: metrics.tls_end = time.perf_counter()
                     alpn = conn.socket.state.get("alpn", "")
                     if alpn == "h2":
-                        logger.debug("TLS 1.3 kuruldu (ALPN: h2)")
+                        logger.debug("TLS 1.3 established (ALPN: h2)")
                         new_h2 = Http2Connection(conn.socket, profile=self.impersonate)
                         conn.h2_conn = new_h2
                     else:
-                        logger.debug("TLS 1.3 kuruldu (ALPN: http/1.1)")
+                        logger.debug("TLS 1.3 established (ALPN: http/1.1)")
 
                 # Yeni ya da yeniden kullanılan bağlantı: zaman aşımı HER istekte.
                 self._arm_timeouts(conn, attempt_start)
@@ -1103,16 +1103,16 @@ class Session:
                         break
                     if len(header_acc) > MAX_RESPONSE_HEADER_BYTES:
                         raise ProtocolError(
-                            f"Yanıt başlık bloğu {MAX_RESPONSE_HEADER_BYTES} baytı aşıyor (CRLFCRLF yok).")
+                            f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
                 header_buf = bytes(header_acc)
 
                 if not header_buf:
-                    raise ConnectionResetError("Sunucu yanıt vermeden bağlantıyı kesti.")
+                    raise ConnectionResetError("Server closed the connection without sending a response.")
                 if sep == -1:
                     # CRLF CRLF görülmeden kapanış: yarım başlık bloğu yanıt SAYILMAZ
                     # (eskiden sep=-1 dilimleri çöp başlık/gövde üretip 200 dönüyordu).
                     raise ConnectionResetError(
-                        "Sunucu yanıt başlıkları tamamlanmadan bağlantıyı kesti.")
+                        "Server closed the connection before the response headers were complete.")
 
                 headers_raw      = header_buf[:sep]
                 first_body_chunk = header_buf[sep + 4:]
@@ -1129,7 +1129,7 @@ class Session:
                         v_str = hv.strip().decode("latin-1")
                         resp_headers.add(k_str, v_str)
                     except (UnicodeDecodeError, ValueError) as e:
-                        logger.debug("Geçersiz yanıt header'ı atlandı %r: %s", line[:80], e)
+                        logger.debug("Invalid response header skipped %r: %s", line[:80], e)
 
                              
                 status_code = 0
@@ -1235,7 +1235,7 @@ class Session:
                         # yalnızca başa sarılabiliyorsa (boş/yarım gövde gitmez).
                         if _api.body_replayable(req.stream):
                             retry_count += 1
-                            logger.debug("Bayat bağlantı, yeniden deneniyor (%s)", e)
+                            logger.debug("Stale connection, retrying (%s)", e)
                             continue
                         _api.not_replayed(e)
                 raise_translated(e, connecting)
@@ -1248,7 +1248,7 @@ class Session:
                     conn = None
                 raise
 
-        raise NetworkError("Tüm bağlantı denemeleri başarısız oldu.")
+        raise NetworkError("All connection attempts failed.")
 
                                                                                 
 
@@ -1327,18 +1327,18 @@ class Session:
                     raise
                 attempt += 1
                 delay = retry.get_delay(attempt)
-                logger.debug("Ağ hatası (%s), %d. yeniden deneme %.2fs sonra", e, attempt, delay)
+                logger.debug("Network error (%s), retry %d in %.2fs", e, attempt, delay)
             else:
                 if not retry.should_retry_status(method, resp.status_code, attempt):
                     return resp
                 if not _api.body_replayable(body):
-                    logger.debug("HTTP %s: akış gövdesi başa sarılamıyor, yeniden denenmiyor",
+                    logger.debug("HTTP %s: the streaming body cannot be rewound, not retrying",
                                  resp.status_code)
                     return resp
                 attempt += 1
                 delay = retry.get_delay(attempt, resp)
                 resp.close()      # akış yanıtıysa bağlantıyı bırak
-                logger.debug("HTTP %s, %d. yeniden deneme %.2fs sonra",
+                logger.debug("HTTP %s, retry %d in %.2fs",
                              resp.status_code, attempt, delay)
             if delay:
                 time.sleep(delay)
@@ -1508,7 +1508,7 @@ class Session:
                     return resp
 
                 if redirect_count >= self.max_redirects:
-                    raise TooManyRedirects(f"Maksimum yönlendirme sayısına ulaşıldı ({self.max_redirects}).")
+                    raise TooManyRedirects(f"Too many redirects (max_redirects={self.max_redirects}).")
 
                 location = resp.headers.get("location", "")
                 if not location:
@@ -1543,7 +1543,7 @@ class Session:
                         _api.UNREWINDABLE_REDIRECT.format(status=resp.status_code))
 
                 redirect_count += 1
-                logger.debug("Yönlendirme (%s) -> %s", resp.status_code, current_url)
+                logger.debug("Redirect (%s) -> %s", resp.status_code, current_url)
         finally:
             _api.reset_timeout_override(token)
             _api.reset_proxy_override(proxy_token)

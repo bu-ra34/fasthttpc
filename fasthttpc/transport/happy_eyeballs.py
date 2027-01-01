@@ -55,7 +55,7 @@ def connect_infos(infos: Sequence[AddrInfo], timeout: Optional[float], *,
     ``PermissionError`` (güvenlik duvarı/sandbox) beklemeden yükselir.
     """
     if not infos:
-        raise OSError("bağlanılacak adres yok")
+        raise OSError("no address to connect to")
     todo = interleave(infos)
     deadline = None if timeout is None else time.perf_counter() + timeout
     sel = selectors.DefaultSelector()

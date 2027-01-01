@@ -59,7 +59,7 @@ def parse_chunk_size(line: "bytes | bytearray") -> int:
     """
     size = bytes(line).split(b";", 1)[0].rstrip(b" \t")
     if not size or len(size) > 16 or any(c not in _HEX_DIGITS for c in size):
-        raise ValueError(f"Geçersiz chunk boyutu: {bytes(line)[:20]!r}")
+        raise ValueError(f"Invalid chunk size: {bytes(line)[:20]!r}")
     return int(size, 16)
 
 
@@ -83,7 +83,7 @@ class BodyFraming(NamedTuple):
 
 
 def _framing_error(msg: str) -> ProtocolError:
-    return ProtocolError(f"Yanıt çerçevelemesi geçersiz: {msg}")
+    return ProtocolError(f"Invalid response framing: {msg}")
 
 
 def response_framing(method: str, status: int, headers: Headers,
@@ -116,14 +116,14 @@ def response_framing(method: str, status: int, headers: Headers,
         codings = [c for c in codings if c and c != "identity"]   # identity: eski no-op
         for c in codings:
             if c != "chunked" and c not in _TRANSFER_CODINGS:
-                raise _framing_error(f"desteklenmeyen Transfer-Encoding {c!r}.")
+                raise _framing_error(f"unsupported Transfer-Encoding {c!r}.")
         chunked = "chunked" in codings
         if chunked:
             first = codings.index("chunked")
             # Yinelenen "chunked" (aynı başlığın iki satırı) tek sayılır; chunked'dan
             # sonra uygulanmış başka bir kodlama çerçevelemeyi anlamsız kılar (curl de reddeder).
             if any(c != "chunked" for c in codings[first:]):
-                raise _framing_error("'chunked' son aktarım kodlaması değil.")
+                raise _framing_error("'chunked' is not the final transfer coding.")
         others = tuple(c for c in codings if c != "chunked")
         return BodyFraming("chunked" if chunked else "eof", codings=others,
                            close=bool(cl_values) or not chunked)
@@ -136,11 +136,11 @@ def response_framing(method: str, status: int, headers: Headers,
             if not item:
                 continue
             if not set(item) <= _DIGITS or len(item) > 19:
-                raise _framing_error(f"geçersiz Content-Length {v!r}.")
+                raise _framing_error(f"invalid Content-Length {v!r}.")
             lengths.add(int(item))
     if len(lengths) != 1:
         raise _framing_error(
-            f"birbiriyle çelişen ya da boş Content-Length değerleri {cl_values!r}.")
+            f"conflicting or empty Content-Length values {cl_values!r}.")
     return BodyFraming("length", length=lengths.pop())
 
 
@@ -231,7 +231,7 @@ class HTTP1Parser:
         except (DecompressedSizeError, MissingDecoderError):
             raise
         except DecodeError as e:
-            logger.warning("%s açılamadı, ham gövde döndürülüyor: %s",
+            logger.warning("could not decode %s, returning the raw body: %s",
                            HTTP1Parser._DECODER_NAMES[enc], e)
             return data
 

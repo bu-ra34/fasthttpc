@@ -85,11 +85,11 @@ CCS_REC = b"\x14\x03\x03\x00\x01\x01"
 
 
 @pytest.mark.parametrize("extra,payload,match", [
-    ({"ccs_seen": True}, b"\x01", "ikinci change_cipher_spec"),
-    ({"using_app_keys": True}, b"\x01", "el sıkışma bittikten sonra"),
-    ({"hs_buffered": True}, b"\x01", "change_cipher_spec, bölünmüş bir handshake"),
-    ({}, b"\x02", "geçersiz change_cipher_spec içeriği"),
-    ({}, b"\x01\x01", "geçersiz change_cipher_spec içeriği"),
+    ({"ccs_seen": True}, b"\x01", "second change_cipher_spec"),
+    ({"using_app_keys": True}, b"\x01", "change_cipher_spec record after the end of the handshake"),
+    ({"hs_buffered": True}, b"\x01", "change_cipher_spec between the fragments"),
+    ({}, b"\x02", "invalid change_cipher_spec content"),
+    ({}, b"\x01\x01", "invalid change_cipher_spec content"),
 ])
 def test_uyumluluk_ccs_kurallari(extra, payload, match):
     st = _hs_state()

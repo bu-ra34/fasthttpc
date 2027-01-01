@@ -43,7 +43,7 @@ class Auth:
     def __call__(self, request):
         """requests tarzı: isteği değiştirip döndürür (tek adımlı akışlar için)."""
         if type(self).auth_flow is Auth.auth_flow:
-            raise NotImplementedError("auth_flow ya da __call__ uygulanmalı")
+            raise NotImplementedError("implement auth_flow or __call__")
         flow = self.auth_flow(request)
         try:
             return next(flow)
@@ -358,10 +358,10 @@ def resolve_auth(auth) -> "Optional[Auth]":
         return auth
     if isinstance(auth, (tuple, list)):
         if len(auth) != 2:
-            raise TypeError("auth=(kullanici, parola) ikilisi olmalı")
+            raise TypeError("auth= must be a (user, password) pair")
         return BasicAuth(auth[0], auth[1])
     if hasattr(auth, "auth_flow"):
         return auth                                   # httpx.Auth ve benzerleri
     if callable(auth):
         return FunctionAuth(auth)
-    raise TypeError(f"Geçersiz auth değeri: {type(auth).__name__}")
+    raise TypeError(f"Invalid auth value: {type(auth).__name__}")

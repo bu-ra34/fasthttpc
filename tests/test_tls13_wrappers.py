@@ -75,7 +75,7 @@ def test_sync_post_handshake_mesajlari_skip_false_ise_doner(pki, trust):
 def test_sync_sertifika_hatasi(pki, trust):
     a, server, t = _sync_pair(PKI(HOST))       # güvenilmeyen CA
     a.settimeout(5)
-    with pytest.raises(ConnectionError, match="sertifika"):
+    with pytest.raises(ConnectionError, match="certificate"):
         SyncTLSSocket.negotiate(a, HOST, "chrome_131", **trust)
     a.close()
 
@@ -164,7 +164,7 @@ def test_async_mitm_reddedilir(pki, trust):
     async def main():
         srv, port, _ = await _start(pki, tamper={"bad_cv_sig"})
         async with srv:
-            with pytest.raises(TLSError, match="kimlik doğrulaması"):
+            with pytest.raises(TLSError, match="authentication failed"):
                 await AsyncTLSStream.connect("127.0.0.1", port, "chrome_131",
                                              server_hostname=HOST, **trust)
     asyncio.run(asyncio.wait_for(main(), 10))

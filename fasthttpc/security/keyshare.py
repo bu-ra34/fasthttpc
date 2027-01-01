@@ -246,43 +246,43 @@ def generate_key_share(group: int):
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
         return (kem, xpriv), kem.public_key().public_bytes_raw() + xpub
-    raise ValueError(f"key_share grubu desteklenmiyor: {group_name(group)}")
+    raise ValueError(f"Unsupported key_share group: {group_name(group)}")
 
 
 def compute_shared_secret(group: int, private_key, peer_public: bytes) -> bytes:
     """(EC)DHE paylaşılan sırrı. Geçersiz/bozuk karşı anahtarda ValueError."""
     if group == GROUP_X25519:
         if len(peer_public) != 32:
-            raise ValueError("x25519 public key 32 byte olmalı.")
+            raise ValueError("x25519 public key must be 32 bytes.")
         if isinstance(private_key, (bytes, bytearray)):
             private_key = x25519.X25519PrivateKey.from_private_bytes(bytes(private_key))
         shared = private_key.exchange(x25519.X25519PublicKey.from_public_bytes(peer_public))
         # RFC 8446 §7.4.2: tamamen sıfır sonuç (küçük-alt-grup noktası) reddedilmeli.
         if shared == b"\x00" * 32:
-            raise ValueError("x25519 paylaşılan sırrı sıfır — geçersiz karşı anahtar.")
+            raise ValueError("x25519 shared secret is zero, invalid peer key.")
         return shared
     if group in _EC_CURVES:
         curve_cls, size = _EC_CURVES[group]
         # RFC 8446 §4.2.8.2: yalnızca uncompressed (0x04) format geçerlidir.
         if len(peer_public) != size or peer_public[0] != 0x04:
             raise ValueError(
-                f"{group_name(group)} public key {size} byte uncompressed nokta olmalı."
+                f"{group_name(group)} public key must be a {size} byte uncompressed point."
             )
         try:
             peer = ec.EllipticCurvePublicKey.from_encoded_point(curve_cls(), peer_public)
         except ValueError as e:
-            raise ValueError(f"{group_name(group)} noktası eğri üzerinde değil: {e}") from e
+            raise ValueError(f"{group_name(group)} point is not on the curve: {e}") from e
         return private_key.exchange(ec.ECDH(), peer)
     if group == GROUP_X448 and HAVE_X448:
         if len(peer_public) != 56:
-            raise ValueError("x448 public key 56 byte olmalı.")
+            raise ValueError("x448 public key must be 56 bytes.")
         try:
             shared = private_key.exchange(_x448.X448PublicKey.from_public_bytes(bytes(peer_public)))
         except ValueError as e:      # OpenSSL küçük-alt-grup sonucunu kendisi de reddedebilir
-            raise ValueError(f"x448 paylaşılan sırrı hesaplanamadı — geçersiz karşı anahtar: {e}") from e
+            raise ValueError(f"could not compute the x448 shared secret, invalid peer key: {e}") from e
         # RFC 8422 §5.11 / RFC 8446 §7.4.2: tamamen sıfır sonuç reddedilmeli.
         if shared == b"\x00" * 56:
-            raise ValueError("x448 paylaşılan sırrı sıfır — geçersiz karşı anahtar.")
+            raise ValueError("x448 shared secret is zero, invalid peer key.")
         return shared
     if group in _FFDHE_PARAMS:
         p = FFDHE_PRIMES[group]
@@ -290,32 +290,32 @@ def compute_shared_secret(group: int, private_key, peer_public: bytes) -> bytes:
         # RFC 8446 §4.2.8.1: Y, p uzunluğuna soldan sıfırla doldurulmuş big-endian tamsayıdır.
         if len(peer_public) != plen:
             raise ValueError(
-                f"{group_name(group)} public değeri {plen} byte olmalı (gelen: {len(peer_public)})."
+                f"{group_name(group)} public value must be {plen} bytes (got {len(peer_public)})."
             )
         y = int.from_bytes(peer_public, "big")
         # RFC 7919 §5.1 / RFC 8446 §4.2.8.1: 1 < Y < p-1. p güvenli asal olduğundan
         # bu kontrol yeterlidir (Y = 1 / p-1 karşıyı 2 elemanlı alt gruba zorlar).
         if not 1 < y < p - 1:
-            raise ValueError(f"{group_name(group)} public değeri aralık dışında (1 < Y < p-1 olmalı).")
+            raise ValueError(f"{group_name(group)} public value is out of range (must be 1 < Y < p-1).")
         _ffdh_uyarisini_sustur()
         try:
             z = private_key.exchange(_dh.DHPublicNumbers(y, _FFDHE_PARAMS[group]).public_key())
         except ValueError as e:
-            raise ValueError(f"{group_name(group)} paylaşılan sırrı hesaplanamadı: {e}") from e
+            raise ValueError(f"could not compute the {group_name(group)} shared secret: {e}") from e
         if not z or len(z) > plen:
-            raise ValueError(f"{group_name(group)} paylaşılan sırrı beklenmeyen uzunlukta.")
+            raise ValueError(f"{group_name(group)} shared secret has an unexpected length.")
         # RFC 8446 §7.4.1: Z big-endian, p uzunluğuna soldan sıfırla doldurulur.
         return bytes(z).rjust(plen, b"\x00")
     if group == GROUP_X25519MLKEM768 and HAVE_MLKEM:
         # Sunucu payı: ML-KEM ciphertext (1088) || x25519 public (32);
         # sır = mlkem_ss (32) || x25519_ss (32) (bu sırayla).
         if len(peer_public) != _MLKEM768_CT + 32:
-            raise ValueError("X25519MLKEM768 sunucu payı 1120 byte olmalı.")
+            raise ValueError("X25519MLKEM768 server share must be 1120 bytes.")
         kem, xpriv = private_key
         mlkem_ss = kem.decapsulate(bytes(peer_public[:_MLKEM768_CT]))
         x_ss = compute_shared_secret(GROUP_X25519, xpriv, peer_public[_MLKEM768_CT:])
         return bytes(mlkem_ss) + x_ss
-    raise ValueError(f"key_share grubu desteklenmiyor: {group_name(group)}")
+    raise ValueError(f"Unsupported key_share group: {group_name(group)}")
 
 
 def encode_key_share_entry(group: int, public: bytes) -> bytes:
@@ -352,8 +352,8 @@ class KeyShareSet:
     def shared_secret(self, group: int, peer_public: bytes) -> bytes:
         if group not in self._keys:
             raise ValueError(
-                f"Sunucu {group_name(group)} grubunu seçti ama bu grup için key_share "
-                f"göndermedik (gönderilenler: {', '.join(group_name(g) for g in self._keys)})."
+                f"Server selected group {group_name(group)} but we did not send a key_share "
+                f"for it (sent: {', '.join(group_name(g) for g in self._keys)})."
             )
         return compute_shared_secret(group, self._keys[group][0], peer_public)
 
@@ -378,51 +378,51 @@ def parse_hrr(sh_body: bytes) -> HRRInfo:
     2 byte'lık ``selected_group`` içerir (RFC 8446 §4.2.8).
     """
     if len(sh_body) < 38:
-        raise ValueError("HelloRetryRequest çok kısa.")
+        raise ValueError("HelloRetryRequest is too short.")
     if sh_body[2:34] != HRR_RANDOM:
-        raise ValueError("Mesaj bir HelloRetryRequest değil.")
+        raise ValueError("The message is not a HelloRetryRequest.")
     sid_len = sh_body[34]
     off = 35 + sid_len
     if len(sh_body) < off + 5:
-        raise ValueError("HelloRetryRequest bozuk (session_id/cipher).")
+        raise ValueError("Malformed HelloRetryRequest (session_id/cipher).")
     session_id = sh_body[35:off]
     cipher_suite = struct.unpack("!H", sh_body[off:off + 2])[0]
     if sh_body[off + 2] != 0:
-        raise ValueError("HelloRetryRequest legacy_compression_method 0 değil.")
+        raise ValueError("HelloRetryRequest legacy_compression_method is not 0.")
     ext_len = struct.unpack("!H", sh_body[off + 3:off + 5])[0]
     cur = off + 5
     end = cur + ext_len
     if end != len(sh_body):
-        raise ValueError("HelloRetryRequest extension uzunluğu tutarsız.")
+        raise ValueError("Inconsistent HelloRetryRequest extension length.")
 
     selected_group = cookie = selected_version = None
     seen = set()
     while cur < end:
         if cur + 4 > end:
-            raise ValueError("HelloRetryRequest extension başlığı kesik.")
+            raise ValueError("Truncated HelloRetryRequest extension header.")
         etype, elen = struct.unpack("!HH", sh_body[cur:cur + 4])
         cur += 4
         data = sh_body[cur:cur + elen]
         if len(data) != elen:
-            raise ValueError("HelloRetryRequest extension gövdesi kesik.")
+            raise ValueError("Truncated HelloRetryRequest extension body.")
         cur += elen
         if etype in seen:
-            raise ValueError(f"HelloRetryRequest'te tekrarlanan extension: {etype}")
+            raise ValueError(f"Repeated extension in HelloRetryRequest: {etype}")
         seen.add(etype)
         if etype == EXT_KEY_SHARE:
             if elen != 2:
-                raise ValueError("HRR key_share yalnızca 2 byte selected_group içermeli.")
+                raise ValueError("HRR key_share must contain only a 2 byte selected_group.")
             selected_group = struct.unpack("!H", data)[0]
         elif etype == EXT_COOKIE:
             if elen < 3:
-                raise ValueError("HRR cookie extension'ı boş/bozuk.")
+                raise ValueError("Empty/malformed HRR cookie extension.")
             clen = struct.unpack("!H", data[:2])[0]
             if clen == 0 or clen != elen - 2:
-                raise ValueError("HRR cookie uzunluğu tutarsız.")
+                raise ValueError("Inconsistent HRR cookie length.")
             cookie = data[2:]
         elif etype == EXT_SUPPORTED_VERSIONS:
             if elen != 2:
-                raise ValueError("HRR supported_versions 2 byte olmalı.")
+                raise ValueError("HRR supported_versions must be 2 bytes.")
             selected_version = struct.unpack("!H", data)[0]
     return HRRInfo(cipher_suite, selected_group, cookie, session_id, selected_version)
 

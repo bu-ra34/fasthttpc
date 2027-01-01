@@ -276,7 +276,7 @@ def test_yeniden_deneme_ag_hatasi_uretec(srv):
     _check(srv.kind, srv.requests[0], b"yalnizbir-kez", known=False)
     notes = getattr(ei.value, "__notes__", None)
     if notes is not None:                                   # Python 3.11+
-        assert any("yeniden denenmedi" in n for n in notes)
+        assert any("was not retried" in n for n in notes)
 
 
 def test_yeniden_deneme_ag_hatasi_dosya(srv):
@@ -307,9 +307,9 @@ def test_kullanici_content_length_uretec(srv):
     with _session(srv) as s:
         s.put(f"{srv.base}/echo", data=_gen(b"abc", b"de"), headers={"Content-Length": "5"})
         _check(srv.kind, srv.requests[0], b"abcde", known=True)
-        with pytest.raises(ValueError, match="kısa"):
+        with pytest.raises(ValueError, match="shorter"):
             s.put(f"{srv.base}/echo", data=_gen(b"abc"), headers={"Content-Length": "5"})
-        with pytest.raises(ValueError, match="uzun"):
+        with pytest.raises(ValueError, match="longer"):
             s.put(f"{srv.base}/echo", data=_gen(b"abcdef"), headers={"Content-Length": "5"})
         # Sonraki istek temiz bir bağlantıda doğru gider (yarım istek bağlantısı atıldı).
         r = s.post(f"{srv.base}/echo", data=b"sonra")
@@ -319,7 +319,7 @@ def test_kullanici_content_length_uretec(srv):
 def test_desteklenmeyen_tur_typeerror(srv):
     with _session(srv) as s:
         for bad in (object(), 12345, 1.5):
-            with pytest.raises(TypeError, match="desteklenmeyen tür"):
+            with pytest.raises(TypeError, match="Unsupported type"):
                 s.post(f"{srv.base}/echo", data=bad)
         with pytest.raises(TypeError, match="AsyncSession"):
             s.post(f"{srv.base}/echo", data=_agen(b"x"))
@@ -328,9 +328,9 @@ def test_desteklenmeyen_tur_typeerror(srv):
 
 def test_bayt_listesi_form_degil_acik_hata(srv):
     with _session(srv) as s:
-        with pytest.raises(TypeError, match=r"\(anahtar, değer\) çiftleri"):
+        with pytest.raises(TypeError, match=r"\(key, value\) pairs"):
             s.post(f"{srv.base}/echo", data=[b"ab", b"cd"])
-        with pytest.raises(TypeError, match=r"\(anahtar, değer\) çiftleri"):
+        with pytest.raises(TypeError, match=r"\(key, value\) pairs"):
             s.post(f"{srv.base}/echo", data=(b"ab",))
         s.post(f"{srv.base}/echo", data=[("a", "1"), ("b", "x y")])
         s.post(f"{srv.base}/echo", data=iter([b"ab", b"cd"]))      # belgelenen akış yolu
@@ -437,9 +437,9 @@ def test_async_turler(srv, tmp_path):
             await s.post(f"{srv.base}/echo", data=_gen(b"", b"sync", b"", b"-gen"))
             await s.post(f"{srv.base}/echo", data=_agen(b"", b"async", "-ç", b""))
             await s.post(f"{srv.base}/echo", data=memoryview(b"mv"))
-            with pytest.raises(TypeError, match="desteklenmeyen tür"):
+            with pytest.raises(TypeError, match="Unsupported type"):
                 await s.post(f"{srv.base}/echo", data=object())
-            with pytest.raises(TypeError, match="çiftleri"):
+            with pytest.raises(TypeError, match="pairs"):
                 await s.post(f"{srv.base}/echo", data=[b"ab"])
     _run(go())
     g = srv.requests

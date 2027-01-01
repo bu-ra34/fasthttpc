@@ -21,10 +21,10 @@ try:
     from cryptography.exceptions import InvalidTag as _InvalidTag
 except ImportError as _import_err:
     raise ImportError(
-        "fasthttpc 'cryptography' paketini ZORUNLU olarak gerektirir (AEAD, X25519 ve "
-        "sertifika imza doğrulaması için). Saf Python şifreleme yedeği kaldırıldı. "
-        "Kurulum: `pip install --upgrade cryptography`. "
-        f"Asıl hata: {_import_err!r}"
+        "fasthttpc REQUIRES the 'cryptography' package (for AEAD, X25519 and certificate "
+        "signature verification). The pure Python fallback was removed. "
+        "Install: `pip install --upgrade cryptography`. "
+        f"Original error: {_import_err!r}"
     ) from _import_err
 
 
@@ -42,7 +42,7 @@ class FastAESGCM:
             return self._aead.decrypt(iv, ciphertext + auth_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "GCM authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "GCM authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
     # Record katmanının sıcak yolu: ct||tag tek parça (bölüp yeniden birleştirmek iki
@@ -57,7 +57,7 @@ class FastAESGCM:
             return self._aead.decrypt(iv, ciphertext_and_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "GCM authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "GCM authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
 
@@ -75,7 +75,7 @@ class FastChaCha20Poly1305:
             return self._aead.decrypt(nonce, ciphertext + auth_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "Poly1305 authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "Poly1305 authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
     def seal(self, nonce: bytes, plaintext: bytes, aad: bytes = b'') -> bytes:
@@ -88,7 +88,7 @@ class FastChaCha20Poly1305:
             return self._aead.decrypt(nonce, ciphertext_and_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "Poly1305 authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "Poly1305 authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
 
@@ -127,7 +127,7 @@ class PureCryptoEngine:
     def hkdf_expand(cls, prk: bytes, info: bytes, length: int, hash_alg=hashlib.sha256) -> bytes:
         hash_len = hash_alg().digest_size
         if length > 255 * hash_len:
-            raise ValueError(f"HKDF-Expand en fazla {255 * hash_len} byte üretebilir.")
+            raise ValueError(f"HKDF-Expand can produce at most {255 * hash_len} bytes.")
         t = b""
         okm = b""
         i = 1

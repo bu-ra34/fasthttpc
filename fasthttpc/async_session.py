@@ -287,7 +287,7 @@ class _AsyncH2Stream:
             chunk: bytes = await self._h.read_chunk()
             return chunk
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
         except BaseException as e:
             self._h.close_nowait()
             raise_translated(e)
@@ -332,7 +332,7 @@ async def _discard_stream(resp: Response) -> None:
             if n > 65536:
                 break
     except Exception as e:  # noqa: BLE001
-        logger.debug("yönlendirme gövdesi okunamadı: %s", e)
+        logger.debug("could not read the redirect body: %s", e)
     await resp.aclose()
 
 
@@ -419,7 +419,7 @@ class AsyncSession:
         self._owns_cert    = self.client_cert is not None and not isinstance(cert, ClientCert)
         if self.client_cert is not None and impersonate is None:
             # impersonate=None yolu stdlib ssl kullanır; sertifikayı SESSİZCE yok saymak yerine reddet.
-            raise ValueError("cert= (mTLS) için impersonate verilmelidir (impersonate=None desteklemez).")
+            raise ValueError("cert= (mTLS) requires impersonate (impersonate=None does not support it).")
         # Oturum düzeyi varsayılan başlıklar (mutable; Session ile aynı öncelik:
         # profil başlıkları < headers < istek başlıkları; None değer kaldırır).
         self.headers       = Headers(headers)
@@ -462,7 +462,7 @@ class AsyncSession:
             # HTTP/3 yolu istemci sertifikası (mTLS) göndermez: cert= varken h3 KULLANILMAZ
             # (aksi halde istek sertifikasız bir QUIC bağlantısıyla gidebilirdi).
             if _h3opts.mode == "force":
-                raise ValueError("http3='force' ile cert= (mTLS) birlikte kullanılamaz.")
+                raise ValueError("http3='force' cannot be combined with cert= (mTLS).")
             _h3opts = None
         if _h3opts is not None:
             from .http3.manager import AsyncHttp3
@@ -578,7 +578,7 @@ class AsyncSession:
                 proxy_cfg, _ = self._select_proxy(u)
                 reader, writer, alpn = await self._connect(u.host, u.port, proxy_cfg)
             except (OSError, asyncio.TimeoutError, ValueError) as e:  # ssl.SSLError ⊂ OSError
-                logger.debug("Ön ısıtma başarısız %s: %s", host, e)
+                logger.debug("Pre-warm failed for %s: %s", host, e)
                 return host, False
             o = _Opened(reader, writer, alpn, lambda: None, key=self._h1_key(u, proxy_cfg),
                         loop=B.current_token())
@@ -595,7 +595,7 @@ class AsyncSession:
                 await self._h1_finish(o, True)
                 return host, True
             except (OSError, asyncio.TimeoutError, ConnectionError) as e:
-                logger.debug("Ön ısıtma başarısız %s: %s", host, e)
+                logger.debug("Pre-warm failed for %s: %s", host, e)
                 return host, False
 
         tasks = [_warm_one(h) for h in hosts for _ in range(count)]
@@ -705,10 +705,9 @@ class AsyncSession:
             if proxy is not None and not progress.get("proxy_tcp"):
                 # Süre proxy'ye TCP bağlanırken doldu (iç zamanlayıcıyla yarışı dıştaki kazandı):
                 # senkron yol ve async_connect_via_proxy ile aynı anlam -> ProxyError.
-                raise ProxyError(f"Proxy'ye bağlanılamadı ({proxy.host}:{proxy.port}): "
-                                 f"zaman aşımı") from e
-            raise ConnectTimeout(f"'{sni}:{port}' adresine {connect_to} sn içinde "
-                                 "bağlanılamadı.") from e
+                raise ProxyError(f"Could not connect to the proxy ({proxy.host}:{proxy.port}): "
+                                 f"timed out") from e
+            raise ConnectTimeout(f"Could not connect to '{sni}:{port}' within {connect_to} s.") from e
         except Exception as e:
             raise_translated(e, connecting=True)
 
@@ -719,7 +718,7 @@ class AsyncSession:
         try:
             ip: Optional[str] = await B.run_in_thread(resolver.resolve_one, host)
         except Exception as e:
-            logger.debug("DoH çözümlemesi başarısız (%s), OS çözücüsüne dönülüyor: %s", host, e)
+            logger.debug("DoH lookup failed (%s), falling back to the OS resolver: %s", host, e)
             return host
         if ip:
             logger.debug("DoH: %s -> %s", host, ip)
@@ -758,7 +757,7 @@ class AsyncSession:
         try:
             o.writer.close()
         except (OSError, RuntimeError) as e:   # kapalı event loop vb.
-            logger.debug("boştaki bağlantı kapatılamadı: %s", e)
+            logger.debug("could not close an idle connection: %s", e)
             return
         self._closing_add(o)
 
@@ -824,7 +823,7 @@ class AsyncSession:
             await B.wait_for(self._sem.acquire(), self._tmo().pool)
         except asyncio.TimeoutError:
             raise PoolTimeout(
-                f"Bağlantı havuzu {self._tmo().pool} sn içinde boşalmadı "
+                f"No free connection in the pool within {self._tmo().pool} s "
                 f"(max_connections={self.limits.max_connections}).") from None
         release = self._slot_releaser()
         key = self._h1_key(u, proxy)
@@ -878,7 +877,7 @@ class AsyncSession:
             try:
                 await B.wait_closed(o.writer)
             except OSError as e:  # ssl kapanış hataları dahil
-                logger.debug("wait_closed hatası yok sayıldı: %s", e)
+                logger.debug("wait_closed error ignored: %s", e)
             except BaseException:
                 # İptal (ör. anyio iptal kapsamı her await'i yeniden iptal eder): kapanış
                 # yarım kaldı; session.close() bekler.
@@ -954,7 +953,7 @@ class AsyncSession:
             raise e.err from None        # içteki read/write zaman aşımı: mesajı korunur
         except asyncio.TimeoutError:
             raise TotalTimeout(
-                f"İstek toplam süre sınırını (Timeout.total={total} sn) aştı.") from None
+                f"The request exceeded the total time limit (Timeout.total={total} s).") from None
 
     async def _exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
                         req_headers: "dict[str, str]", raw_body: Body,
@@ -972,7 +971,7 @@ class AsyncSession:
                 and not isinstance(raw_body, StreamingBody)):  # akış: _raw_request belleğe aldı
             if proxy is not None or (self._rotator is not None and not self._direct()):
                 if self._h3.state.force:
-                    raise ProxyError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
+                    raise ProxyError("http3='force' cannot be used with a proxy (UDP).")
             else:
                 t = self._tmo()      # istek düzeyi timeout= dahil
                 r3 = await self._h3.exchange(
@@ -1015,9 +1014,9 @@ class AsyncSession:
                                                    stream=stream)
                 except H2StreamRefused as e:
                     if attempt == 0 and _api.body_replayable(raw_body):
-                        logger.debug("h2 stream işlenmedi, yeni bağlantıda yeniden: %s", e)
+                        logger.debug("h2 stream was not processed, retrying on a new connection: %s", e)
                         continue
-                    raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+                    raise ProtocolError(f"HTTP/2 request failed: {e}") from e
             assert opened is not None    # h2 bağlantısı yoksa HTTP/1.1 bağlantısı açıldı
             try:
                 return await self._h1_exchange(opened, method, u, req_headers, raw_body, metrics,
@@ -1029,15 +1028,15 @@ class AsyncSession:
                 if not _api.body_replayable(raw_body):
                     _api.not_replayed(st.cause)
                     raise st.cause from None
-                logger.debug("Bayat bağlantı, yeniden deneniyor (%s)", st.cause)
+                logger.debug("Stale connection, retrying (%s)", st.cause)
                 opened = await self._open(u, proxy, metrics, reuse=False)
                 if opened.alpn == "h2":     # pragma: no cover - h1 olarak bilinen kaynak
                     opened.release()
                     opened.writer.close()
-                    raise ProtocolError("Beklenmeyen ALPN h2 (kaynak h1 olarak biliniyordu).") from st
+                    raise ProtocolError("Unexpected ALPN h2 (the origin was known to speak h1).") from st
                 return await self._h1_exchange(opened, method, u, req_headers, raw_body, metrics,
                                                stream=stream)
-        raise NetworkError("Tüm bağlantı denemeleri başarısız oldu.")  # pragma: no cover
+        raise NetworkError("All connection attempts failed.")  # pragma: no cover
 
     # RFC 7540 §8.1.2.2: bağlantıya özgü başlıklar h2'de yasaktır; Host -> :authority.
     _H2_SKIP = frozenset({"host", "connection", "keep-alive", "proxy-connection",
@@ -1075,7 +1074,7 @@ class AsyncSession:
         except H2StreamRefused:
             raise
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
         if metrics:
             if isinstance(raw_body, StreamingBody):
                 metrics.bytes_sent += raw_body.sent
@@ -1155,7 +1154,7 @@ class AsyncSession:
                 while nl == -1:
                     c = await more()
                     if not c:
-                        raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                        raise ConnectionResetError("Chunked body was cut off.")
                     buf.extend(c)
                     nl = buf.find(b"\r\n")
                 return nl
@@ -1165,7 +1164,7 @@ class AsyncSession:
                 try:
                     sz = parse_chunk_size(buf[:nl])
                 except ValueError:
-                    raise ProtocolError("Geçersiz chunk boyutu.") from None
+                    raise ProtocolError("Invalid chunk size.") from None
                 del buf[:nl + 2]
                 if sz == 0:
                     # trailer'lar (varsa) boş satıra kadar tüketilir: bağlantı temiz kalsın
@@ -1181,7 +1180,7 @@ class AsyncSession:
                     if not buf:
                         c = await more()
                         if not c:
-                            raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                            raise ConnectionResetError("Chunked body was cut off.")
                         buf.extend(c)
                     take = min(remaining, len(buf))
                     yield bytes(buf[:take])
@@ -1190,10 +1189,10 @@ class AsyncSession:
                 while len(buf) < 2:         # chunk sonu CRLF
                     c = await more()
                     if not c:
-                        raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                        raise ConnectionResetError("Chunked body was cut off.")
                     buf.extend(c)
                 if buf[:2] != b"\r\n":
-                    raise ProtocolError("Chunked gövde bozuk: chunk verisinden sonra CRLF yok.")
+                    raise ProtocolError("Malformed chunked body: no CRLF after the chunk data.")
                 del buf[:2]
 
         if framing.kind == "length":
@@ -1212,7 +1211,7 @@ class AsyncSession:
                     return
                 c = await more()
                 if not c:
-                    raise ConnectionResetError(f"Yanıt gövdesi eksik: {got}/{n} bayt alındı.")
+                    raise ConnectionResetError(f"Incomplete response body: received {got}/{n} bytes.")
                 buf.extend(c)
 
         if buf:
@@ -1311,10 +1310,10 @@ class AsyncSession:
                     break
                 if len(hdr_acc) > MAX_RESPONSE_HEADER_BYTES:
                     raise ProtocolError(
-                        f"Yanıt başlık bloğu {MAX_RESPONSE_HEADER_BYTES} baytı aşıyor (CRLFCRLF yok).")
+                        f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
             hdr_buf = bytes(hdr_acc)
             if sep == -1:
-                raise ConnectionResetError("Sunucu yanıt başlıkları tamamlanmadan bağlantıyı kesti.")
+                raise ConnectionResetError("Server closed the connection before the response headers were complete.")
 
             headers_raw      = hdr_buf[:sep]
             first_body_chunk = hdr_buf[sep + 4:]
@@ -1324,7 +1323,7 @@ class AsyncSession:
             try:
                 status_code = int(lines[0].decode("ascii", errors="ignore").split(" ", 2)[1])
             except (IndexError, ValueError):
-                logger.debug("Status satırı ayrıştırılamadı: %r", lines[0][:80])
+                logger.debug("Could not parse the status line: %r", lines[0][:80])
 
             resp_headers = Headers()
             for line in lines[1:]:
@@ -1572,13 +1571,13 @@ class AsyncSession:
                 if not retry.should_retry_status(method, resp.status_code, attempt):
                     return resp
                 if not _api.body_replayable(body):
-                    logger.debug("HTTP %s: akış gövdesi başa sarılamıyor, yeniden denenmiyor",
+                    logger.debug("HTTP %s: the streaming body cannot be rewound, not retrying",
                                  resp.status_code)
                     return resp
                 attempt += 1
                 delay = retry.get_delay(attempt, resp)
                 await resp.aclose()      # akış yanıtıysa bağlantıyı bırak
-            logger.debug("%d. yeniden deneme %.2fs sonra", attempt, delay)
+            logger.debug("retry %d in %.2fs", attempt, delay)
             if delay:
                 await B.sleep(delay)
 
@@ -1740,7 +1739,7 @@ class AsyncSession:
                     return resp
 
                 if redirect_count >= self.max_redirects:
-                    raise TooManyRedirects(f"Maksimum yönlendirme sayısına ulaşıldı ({self.max_redirects}).")
+                    raise TooManyRedirects(f"Too many redirects (max_redirects={self.max_redirects}).")
 
                 location = resp.headers.get("location", "")
                 if not location:
@@ -1775,7 +1774,7 @@ class AsyncSession:
                         _api.UNREWINDABLE_REDIRECT.format(status=resp.status_code))
 
                 redirect_count += 1
-                logger.debug("Yönlendirme (%s) -> %s", resp.status_code, current_url)
+                logger.debug("Redirect (%s) -> %s", resp.status_code, current_url)
         finally:
             _api.reset_timeout_override(token)
             _api.reset_proxy_override(proxy_token)
@@ -2000,10 +1999,10 @@ class AsyncWebSocket:
                 chunk = await B.wait_for(reader.read(4096), session.timeout.read)
                 if not chunk:
                     raise ProtocolError(
-                        f"WebSocket Upgrade yanıtı tamamlanmadan bağlantı kapandı: {bytes(resp[:200])!r}")
+                        f"Connection closed before the WebSocket Upgrade response was complete: {bytes(resp[:200])!r}")
                 resp += chunk
                 if len(resp) > 65536:
-                    raise ProtocolError("WebSocket Upgrade yanıt başlığı çok büyük.")
+                    raise ProtocolError("WebSocket Upgrade response headers are too large.")
             head, _, leftover = bytes(resp).partition(b"\r\n\r\n")
             _validate_ws_handshake_response(head, expected)
         except BaseException:
@@ -2061,12 +2060,12 @@ class AsyncWebSocket:
                     WebSocketFrame.OP_CLOSE, (1000).to_bytes(2, "big")).serialize())
                 await B.wait_for(self._writer.drain(), 2.0)
             except (OSError, asyncio.TimeoutError, RuntimeError) as e:
-                logger.debug("WebSocket CLOSE frame'i gönderilemedi: %s", e)
+                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
         self._writer.close()
         try:
             await B.wait_closed(self._writer)
         except OSError as e:
-            logger.debug("WebSocket wait_closed hatası yok sayıldı: %s", e)
+            logger.debug("WebSocket wait_closed error ignored: %s", e)
 
     async def __aenter__(self) -> "AsyncWebSocket": return self
     async def __aexit__(self, *a: object) -> None: await self.close()
@@ -2087,7 +2086,7 @@ async def _start_tls_py310(reader: asyncio.StreamReader, writer: asyncio.StreamW
     new_transport = await loop.start_tls(
         writer.transport, protocol, ctx, server_hostname=host)
     if new_transport is None:     # pragma: no cover - typeshed: Transport | None
-        raise TLSError("TLS yükseltmesi başarısız (transport kapandı).")
+        raise TLSError("TLS upgrade failed (transport closed).")
     # StreamReaderProtocol yeni transport'u bilmeli (3.11: _replace_writer).
     protocol._transport = new_transport
     protocol._over_ssl = True

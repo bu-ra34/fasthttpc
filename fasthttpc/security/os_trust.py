@@ -45,8 +45,8 @@ def load_os_roots(platform: "str | None" = None) -> "list[bytes]":
         if platform == "darwin":
             return _macos_roots()
     except Exception as e:  # noqa: BLE001 - depo okunamıyorsa certifi ile devam
-        logger.warning("işletim sisteminin sertifika deposu okunamadı, yalnız certifi "
-                       "kullanılıyor: %s: %s", type(e).__name__, e)
+        logger.warning("could not read the operating system certificate store, using only certifi: "
+                       "%s: %s", type(e).__name__, e)
     return []
 
 

@@ -63,7 +63,7 @@ def test_baslik_blogu_tamamlanmadan_kapanis_hata_verir(sv, sess):
     Eskiden senkron yol bu yarım bloğu (sep=-1) yanıt sayıp ``200`` + çöp gövde dönüyordu
     (Windows CI'da openssl s_server dosyayı metin kipinde okuyup CRLF'leri LF yaptığında
     yakalandı). Async yol zaten hata veriyordu."""
-    with pytest.raises(ConnectionError, match="başlık"):
+    with pytest.raises(ConnectionError, match="headers"):
         sess.get(sv.url + "/hdrcut")
     assert sess.get(sv.url + "/id?i=x").content == b"x"
 
@@ -75,7 +75,7 @@ def test_baslik_blogu_tamamlanmadan_kapanis_hata_verir_async(sv):
 
     async def main():
         async with AsyncSession(verify=sv.ca_path, timeout=3) as s:
-            with pytest.raises(ConnectionError, match="başlık"):
+            with pytest.raises(ConnectionError, match="headers"):
                 await s.get(sv.url + "/hdrcut")
     asyncio.run(main())
 

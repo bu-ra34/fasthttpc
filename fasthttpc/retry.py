@@ -66,9 +66,9 @@ class Retry:
         retry_on_connection_errors: bool = True,
     ) -> None:
         if total < 0:
-            raise ValueError("Retry.total negatif olamaz.")
+            raise ValueError("Retry.total cannot be negative.")
         if backoff_factor < 0 or backoff_max < 0:
-            raise ValueError("Retry bekleme değerleri negatif olamaz.")
+            raise ValueError("Retry wait values cannot be negative.")
         self.total = int(total)
         self.backoff_factor = float(backoff_factor)
         self.backoff_max = float(backoff_max)
@@ -91,7 +91,7 @@ class Retry:
             return cls()
         if isinstance(value, int):
             return cls(value)
-        raise TypeError(f"Geçersiz retries değeri: {value!r} (int veya Retry bekleniyor)")
+        raise TypeError(f"Invalid retries value: {value!r} (expected an int or a Retry)")
 
     # --- kararlar --------------------------------------------------------
 

@@ -243,16 +243,16 @@ class Response:
         """Akış gövdesinin kalanını okuyup ``_body``'ye koyar (senkron)."""
         if self._astream is not None:
             raise ResponseNotRead(
-                "Akış yanıtı: gövdeyi okumak için 'await r.aread()' ya da aiter_* kullanın.")
+                "Streaming response: use 'await r.aread()' or aiter_* to read the body.")
         if self._consumed:
-            raise StreamConsumed("Gövde iter_* ile zaten tüketildi; content yok.")
+            raise StreamConsumed("Body was already consumed with iter_*; there is no content.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         self._body = b"".join(self._decoded())
 
     def _check_sync(self) -> None:
         if self._astream is not None:
-            raise RuntimeError("Async akış yanıtı: aiter_*/aread kullanın.")
+            raise RuntimeError("Async streaming response: use aiter_*/aread.")
 
     def _get_decoder(self) -> IncrementalDecoder:
         if self._decoder is None:
@@ -268,9 +268,9 @@ class Response:
                 yield self._body
             return
         if self._consumed:
-            raise StreamConsumed("Akış gövdesi zaten tüketildi.")
+            raise StreamConsumed("Streaming body was already consumed.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         st = self._stream
         assert st is not None   # _body None ise akış modundayız
         while True:
@@ -388,7 +388,7 @@ class Response:
     # -- async ---------------------------------------------------------
     def _acheck(self) -> None:
         if self._stream is not None:
-            raise RuntimeError("Senkron akış yanıtı: iter_* kullanın.")
+            raise RuntimeError("Sync streaming response: use iter_*.")
 
     async def _araw_chunks(self) -> AsyncGenerator[bytes, None]:
         self._acheck()
@@ -397,9 +397,9 @@ class Response:
                 yield self._body
             return
         if self._consumed:
-            raise StreamConsumed("Akış gövdesi zaten tüketildi.")
+            raise StreamConsumed("Streaming body was already consumed.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         st = self._astream
         while True:
             c = await st.read_chunk()
@@ -446,9 +446,9 @@ class Response:
         """Gövdenin kalanını okur (açılmış) ve ``content``'e koyar."""
         if self._body is None:
             if self._consumed:
-                raise StreamConsumed("Gövde aiter_* ile zaten tüketildi; content yok.")
+                raise StreamConsumed("Body was already consumed with aiter_*; there is no content.")
             if self._closed:
-                raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+                raise StreamClosed("Response was closed before the body was read.")
             parts = []
             async with aclosing(self._adecoded()) as dec:
                 async for c in dec:
@@ -609,7 +609,7 @@ class Response:
         """
         if self.is_client_error or self.is_server_error:
             raise HTTPStatusError(
-                f"HTTP {self.status_code} hatası: {self.url}",
+                f"HTTP {self.status_code} error: {self.url}",
                 response=self,
             )
         return self

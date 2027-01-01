@@ -306,7 +306,7 @@ def test_server_goaway_refusal_async(pki, h3):
 def test_server_goaway_with_invalid_id_closes_connection(pki, h3, goaway_id):
     from fasthttpc.http3.core import Http3Error
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3Error, match="kod=0x108"):     # H3_ID_ERROR ile kapatıldı
+        with pytest.raises(Http3Error, match="code=0x108"):     # H3_ID_ERROR ile kapatıldı
             s.get(url(h3, f"/goaway={goaway_id}"))
         conn = next(iter(s._h3._conns.values()))
         assert conn.core.closed and conn.core.goaway_id is None and not conn.usable
@@ -337,7 +337,7 @@ def test_server_goaway_id_must_not_increase(pki, h3):
         assert conn.core.goaway_id == 8 and not conn.core.closed
         assert not fut.done()                   # akış 0 < 8: istek reddedilmedi, sürüyor
         h3.send_goaway(path, 12)                # aynı bağlantıda ikinci GOAWAY
-        with pytest.raises(Http3Error, match="kod=0x108"):     # 8 -> 12: artış, H3_ID_ERROR
+        with pytest.raises(Http3Error, match="code=0x108"):     # 8 -> 12: artış, H3_ID_ERROR
             fut.result(10)
         assert conn.core.closed and next(iter(s._h3._conns.values())) is conn
 
@@ -435,7 +435,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
     attempts = MAX_REFUSED_RETRIES + 1
     path = f"/reject-always-sync-{id(pki)}"
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3RequestRefused, match=f"{attempts} denemede de .*H3_REQUEST_REJECTED"):
+        with pytest.raises(Http3RequestRefused, match=rf"{attempts} in \d+ attempts: .*H3_REQUEST_REJECTED"):
             s.get(url(h3, path))
     assert HITS[path] == attempts                        # sınırlı: sonsuz döngü yok
 
@@ -443,7 +443,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
 
     async def go():
         async with AsyncSession(http3="force", verify=pki["ca"]) as a:
-            with pytest.raises(Http3RequestRefused, match=f"{attempts} denemede de .*H3_REQUEST_REJECTED"):
+            with pytest.raises(Http3RequestRefused, match=rf"{attempts} in \d+ attempts: .*H3_REQUEST_REJECTED"):
                 await a.get(url(h3, apath))
     asyncio.run(go())
     assert HITS[apath] == attempts
@@ -459,13 +459,13 @@ def test_cancelled_or_processed_request_is_not_retried(pki, h3, kind):
         path = f"/{kind}-{mode}-{id(pki)}"
         if mode == "sync":
             with Session(http3="force", verify=pki["ca"]) as s:
-                with pytest.raises(Http3Error, match=f"sıfırlandı: {code}") as ei:
+                with pytest.raises(Http3Error, match=f"was reset: {code}") as ei:
                     s.get(url(h3, path))
         else:
             async def go():
                 async with AsyncSession(http3="force", verify=pki["ca"]) as a:
                     await a.get(url(h3, path))
-            with pytest.raises(Http3Error, match=f"sıfırlandı: {code}") as ei:
+            with pytest.raises(Http3Error, match=f"was reset: {code}") as ei:
                 asyncio.run(go())
         assert not isinstance(ei.value, Http3RequestRefused)
         assert HITS[path] == 1                             # yeniden denenmedi
@@ -687,7 +687,7 @@ def test_yanitsiz_adres_yoklama_penceresinde_birakilir(monkeypatch):
     try:
         c = SyncH3Connection("localhost", addr[1], "127.0.0.1", addr[1], **kw)
         t = time.monotonic()
-        with pytest.raises(Http3ConnectError, match="yanıt yok"):
+        with pytest.raises(Http3ConnectError, match="no answer"):
             c._attempt(socket.AF_INET, addr, time.monotonic() + 30.0, 0.3)
         assert time.monotonic() - t < 10.0          # 30 sn'lik toplam sürenin çok altında
 
@@ -695,7 +695,7 @@ def test_yanitsiz_adres_yoklama_penceresinde_birakilir(monkeypatch):
             a = AsyncH3Connection("localhost", addr[1], "127.0.0.1", addr[1], **kw)
             a.loop = asyncio.get_running_loop()
             t = time.monotonic()
-            with pytest.raises(Http3ConnectError, match="yanıt yok"):
+            with pytest.raises(Http3ConnectError, match="no answer"):
                 await a._attempt(socket.AF_INET, addr, time.monotonic() + 30.0, 0.3)
             assert time.monotonic() - t < 10.0
         asyncio.run(go())
@@ -876,7 +876,7 @@ def test_sync_udp_icmp_reddi_http3error_olur(exc):
     c = object.__new__(SyncH3Connection)
     c._sock, c.core, c._target = Sock(), Core(), ("::1", 1)
     try:
-        with pytest.raises(Http3Error, match="reddedildi"):
+        with pytest.raises(Http3Error, match="refused"):
             c._run(lambda: False, time.monotonic() + 5, "el sıkışma")
     finally:
         a.close(); b.close()

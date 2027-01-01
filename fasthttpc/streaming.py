@@ -90,9 +90,9 @@ class MissingDecoderError(DecodeError):
         self.package = package
         self.extra = extra
         super().__init__(
-            f"Yanıt gövdesi 'Content-Encoding: {encoding}' ile sıkıştırılmış ama açıcı paket "
-            f"'{package}' kurulu değil (ya da yüklenemedi). Kurmak için: "
-            f"pip install {package}  (veya: pip install 'fasthttpc[{extra}]')")
+            f"The response body is compressed with 'Content-Encoding: {encoding}' but the decoder "
+            f"package '{package}' is not installed (or could not be loaded). To install it: "
+            f"pip install {package}  (or: pip install 'fasthttpc[{extra}]')")
 
 
 class DecompressedSizeError(DecodeError):
@@ -110,9 +110,9 @@ class DecompressedSizeError(DecodeError):
         self.limit = limit
         self.encoding = encoding
         super().__init__(
-            f"Açılmış yanıt gövdesi {limit} bayt sınırını aşıyor ('{encoding}' kodlaması; olası "
-            f"sıkıştırma bombası). Büyük sıkıştırılmış gövde bekleniyorsa "
-            f"Limits(max_decompressed_size=...) ile sınırı artırın ya da None verin.")
+            f"Decompressed response body exceeds the limit of {limit} bytes ('{encoding}' coding; possible "
+            f"decompression bomb). If a large compressed body is expected, raise the limit with "
+            f"Limits(max_decompressed_size=...) or pass None.")
 
     def __reduce__(self) -> "tuple[type[DecompressedSizeError], tuple[int, str]]":
         return (DecompressedSizeError, (self.limit, self.encoding))
@@ -252,7 +252,7 @@ class _OneDecoder:
         except DecodeError:
             raise
         except _DECODE_ERRORS as e:
-            logger.warning("Akış flush hatası (%s): %s", self.enc, e)
+            logger.warning("Stream flush error (%s): %s", self.enc, e)
 
     def _take(self, n: int) -> bytes:
         b, p = self._buf, self._pos
@@ -306,13 +306,13 @@ class _OneDecoder:
                 self._buf, self._pos, self._tail, self._more = self._first, 0, b"", False
                 return
             if not self._strict:
-                logger.warning("Akış açılamadı (%s), ham veri döndürülüyor: %s", self.enc, e)
+                logger.warning("Could not decode the stream (%s), returning raw data: %s", self.enc, e)
                 self._passthrough = True
                 self._out.append(self._first)
                 self._buf, self._pos, self._tail, self._more = b"", 0, b"", False
                 self._first = b""
                 return
-        raise DecodeError(f"{self.enc} gövdesi açılamadı: {e}") from e
+        raise DecodeError(f"could not decode the {self.enc} body: {e}") from e
 
 
 class IncrementalDecoder:
@@ -363,7 +363,7 @@ class IncrementalDecoder:
         """``chunk``'ı açar; açılmış parçaları (boş parça yok) tembel üretir."""
         if chunk and self._too_many:
             raise DecodeError(
-                f"Content-Encoding zinciri {MAX_CONTENT_CODINGS} kodlamadan uzun; reddedildi.")
+                f"Content-Encoding chain is longer than {MAX_CONTENT_CODINGS} codings; refused.")
         if not self._chain:
             if chunk:
                 yield chunk

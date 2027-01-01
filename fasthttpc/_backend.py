@@ -33,7 +33,7 @@ from ._log import get_logger
 
 logger = get_logger("backend")
 
-_TRIO_HINT = ("trio altında fasthttpc için 'anyio' ve 'trio' gerekir: pip install 'fasthttpc[trio]'")
+_TRIO_HINT = ("fasthttpc needs 'anyio' and 'trio' to run under trio: pip install 'fasthttpc[trio]'")
 
 
 # --------------------------------------------------------------- arka uç tespiti
@@ -145,13 +145,13 @@ class TrioFuture:
 
     def set_result(self, value: Any) -> None:
         if self.done():
-            raise asyncio.InvalidStateError("Future zaten tamamlandı")
+            raise asyncio.InvalidStateError("Future is already done")
         self._result = value
         self._event.set()
 
     def set_exception(self, exc: BaseException) -> None:
         if self.done():
-            raise asyncio.InvalidStateError("Future zaten tamamlandı")
+            raise asyncio.InvalidStateError("Future is already done")
         self._exc = exc
         self._event.set()
 
@@ -164,7 +164,7 @@ class TrioFuture:
 
     def result(self) -> Any:
         if not self.done():
-            raise asyncio.InvalidStateError("Sonuç henüz hazır değil")
+            raise asyncio.InvalidStateError("Result is not ready yet")
         if self._cancelled:
             raise asyncio.CancelledError()
         if self._exc is not None:
@@ -173,7 +173,7 @@ class TrioFuture:
 
     def exception(self) -> Optional[BaseException]:
         if not self.done():
-            raise asyncio.InvalidStateError("İstisna henüz hazır değil")
+            raise asyncio.InvalidStateError("Exception is not ready yet")
         if self._cancelled:
             raise asyncio.CancelledError()
         return self._exc
@@ -284,7 +284,7 @@ def spawn(coro, name: Optional[str] = None):
             with t._scope:
                 await coro
         except Exception as e:  # noqa: BLE001
-            logger.debug("arka plan görevi hata verdi: %r", e)
+            logger.debug("background task failed: %r", e)
         finally:
             t._done.set()
             cbs, t._cbs = t._cbs, []
@@ -333,7 +333,7 @@ async def run_in_thread(func: Callable, *args) -> Any:
 
 def _retrieve(t: "asyncio.Future") -> None:
     if not t.cancelled() and t.exception() is not None:
-        logger.debug("wait_closed hatası yok sayıldı: %r", t.exception())
+        logger.debug("wait_closed error ignored: %r", t.exception())
 
 
 async def wait_closed(w) -> None:
@@ -380,14 +380,14 @@ async def close_streams(writers: list, timeout: float) -> None:
             if transport is not None:
                 transport.abort()       # TCP'yi şimdi bırak
         elif not t.cancelled() and t.exception() is not None:
-            logger.debug("wait_closed hatası yok sayıldı: %s", t.exception())
+            logger.debug("wait_closed error ignored: %s", t.exception())
 
 
 async def _quiet_wait_closed(w) -> None:
     try:
         await wait_closed(w)
     except Exception as e:  # noqa: BLE001
-        logger.debug("wait_closed hatası yok sayıldı: %s", e)
+        logger.debug("wait_closed error ignored: %s", e)
 
 
 # -------------------------------------------------------------------- bağlantılar
@@ -456,7 +456,7 @@ class AnyioStream:
             return False
         except anyio.BrokenResourceError as e:
             self._eof = True
-            raise ConnectionResetError(f"Bağlantı koptu: {e}") from e
+            raise ConnectionResetError(f"Connection lost: {e}") from e
         self._rbuf += data
         return True
 
@@ -492,12 +492,12 @@ class AnyioStream:
             if i != -1:
                 end = i + len(sep)
                 if end > self._LIMIT:
-                    raise asyncio.LimitOverrunError("Ayraç sınırdan sonra bulundu", end)
+                    raise asyncio.LimitOverrunError("Separator is found, but chunk is longer than limit", end)
                 out = bytes(self._rbuf[:end])
                 del self._rbuf[:end]
                 return out
             if len(self._rbuf) > self._LIMIT:
-                raise asyncio.LimitOverrunError("Ayraç sınır içinde bulunamadı", len(self._rbuf))
+                raise asyncio.LimitOverrunError("Separator is not found, and chunk exceed the limit", len(self._rbuf))
             start = max(0, len(self._rbuf) - len(sep) + 1)
             if not await self._fill():
                 partial = bytes(self._rbuf)
@@ -535,11 +535,11 @@ class AnyioStream:
                 self._wbuf.clear()
                 await self._s.send(data)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError) as e:
-            self._err = ConnectionResetError(f"Bağlantı koptu: {e}")
+            self._err = ConnectionResetError(f"Connection lost: {e}")
         except OSError as e:
             self._err = e
         except Exception as e:  # noqa: BLE001
-            self._err = ConnectionResetError(f"Gönderim hatası: {e!r}")
+            self._err = ConnectionResetError(f"Send failed: {e!r}")
         finally:
             self._flusher = None
 
@@ -574,7 +574,7 @@ class AnyioStream:
         try:
             await self._s.send_eof()
         except Exception as e:  # noqa: BLE001
-            logger.debug("send_eof hatası yok sayıldı: %s", e)
+            logger.debug("send_eof error ignored: %s", e)
 
     # ----------------------------------------------------------------- kapanış
     def is_closing(self) -> bool:
@@ -603,7 +603,7 @@ class AnyioStream:
                         await f.wait()
                 await self._s.aclose()
         except Exception as e:  # noqa: BLE001
-            logger.debug("akış kapatma hatası: %s", e)
+            logger.debug("stream close error: %s", e)
         finally:
             self._eof = True
             self._closed_evt.set()

@@ -519,7 +519,7 @@ def test_profillerin_hpack_politikalari_gecerli():
 
 
 def test_bilinmeyen_politika_anahtari_ve_degeri_hata():
-    with pytest.raises(ValueError, match="Bilinmeyen HPACK"):
+    with pytest.raises(ValueError, match="Unknown HPACK"):
         HpackEncoder({"hufman": "always"})
     with pytest.raises(ValueError, match="huffman"):
         HpackEncoder({"huffman": "bazen"})

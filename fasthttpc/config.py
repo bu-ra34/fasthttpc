@@ -58,7 +58,7 @@ class Timeout:
     ) -> None:
         if default is not _UNSET:  # eski timeout.Timeout(default=...) imzası
             if timeout is not None:
-                raise TypeError("timeout ve default aynı anda verilemez.")
+                raise TypeError("timeout and default cannot be given together.")
             timeout = default  # type: ignore[assignment]
         vals: dict[str, Optional[float]]
         total_val: Optional[float]
@@ -79,11 +79,11 @@ class Timeout:
                 vals[name] = None if given is None else float(given)  # type: ignore[arg-type]
             v = vals[name]
             if v is not None and v < 0:
-                raise ValueError(f"Timeout.{name} negatif olamaz: {v}")
+                raise ValueError(f"Timeout.{name} cannot be negative: {v}")
         if total is not _UNSET:
             total_val = None if total is None else float(total)  # type: ignore[arg-type]
         if total_val is not None and total_val <= 0:
-            raise ValueError(f"Timeout.total pozitif olmalı: {total_val}")
+            raise ValueError(f"Timeout.total must be positive: {total_val}")
         self.total: Optional[float] = total_val
         self.connect: Optional[float] = vals["connect"]
         self.read:    Optional[float] = vals["read"]
@@ -96,12 +96,12 @@ class Timeout:
         if isinstance(value, cls):
             return value
         if isinstance(value, bool):
-            raise TypeError("timeout bool olamaz; saniye (float) veya Timeout verin.")
+            raise TypeError("timeout cannot be a bool; pass seconds (float) or a Timeout.")
         if isinstance(value, (int, float)):
             return cls(float(value))
         if value is None:
             return cls(_DEFAULT_TIMEOUT)
-        raise TypeError(f"Geçersiz timeout değeri: {value!r}")
+        raise TypeError(f"Invalid timeout value: {value!r}")
 
     # Geriye dönük uyumluluk (timeout.py API'si) -------------------------
     @property
@@ -167,17 +167,17 @@ class Limits:
                         ("max_keepalive_connections", max_keepalive_connections),
                         ("keepalive_expiry", keepalive_expiry)):
             if v is not None and v < 0:
-                raise ValueError(f"Limits.{name} negatif olamaz: {v}")
+                raise ValueError(f"Limits.{name} cannot be negative: {v}")
         if not isinstance(max_connections, int) or max_connections < 1:
-            raise ValueError("Limits.max_connections en az 1 olmalı.")
+            raise ValueError("Limits.max_connections must be at least 1.")
         self.max_connections = max_connections
         self.max_keepalive_connections = max_keepalive_connections
         self.keepalive_expiry = keepalive_expiry
         if max_decompressed_size is not None and (
                 isinstance(max_decompressed_size, bool) or not isinstance(max_decompressed_size, int)
                 or max_decompressed_size < 1):
-            raise ValueError("Limits.max_decompressed_size pozitif bir tam sayı (bayt) ya da "
-                             f"None olmalı: {max_decompressed_size!r}")
+            raise ValueError("Limits.max_decompressed_size must be a positive integer (bytes) or "
+                             f"None: {max_decompressed_size!r}")
         self.max_decompressed_size = max_decompressed_size
 
     def apply_to_pool(self, pool: Any) -> None:
@@ -202,10 +202,10 @@ class Limits:
 
 
 VERIFY_FALSE_MESSAGE = (
-    "verify=False desteklenmez: fasthttpc sertifika doğrulamasını kapatmaya "
-    "bilinçli olarak izin vermez (MITM'e açık bağlantı kurmak yerine hata "
-    "vermeyi tercih eder). Kurumsal/özel bir CA kullanıyorsanız "
-    "verify=\"/yol/ca.pem\" ile o CA bundle'ını verin."
+    "verify=False is not supported: fasthttpc deliberately does not allow turning off "
+    "certificate verification (it raises an error rather than opening a connection "
+    "exposed to MITM). If you use a corporate/private CA, pass its CA bundle with "
+    "verify=\"/path/ca.pem\"."
 )
 
 
@@ -222,9 +222,9 @@ def resolve_verify(verify: "bool | str | os.PathLike[str]") -> Optional[str]:
     if isinstance(verify, (str, os.PathLike)):
         path = os.fspath(verify)
         if not os.path.isfile(path):
-            raise FileNotFoundError(f"verify için verilen CA bundle bulunamadı: {path!r}")
+            raise FileNotFoundError(f"CA bundle given to verify not found: {path!r}")
         return os.path.abspath(path)
-    raise TypeError(f"verify True veya bir PEM dosya yolu olmalı, {type(verify).__name__} verildi.")
+    raise TypeError(f"verify must be True or the path of a PEM file, got {type(verify).__name__}.")
 
 
 # requests: REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE; httpx/OpenSSL: SSL_CERT_FILE.
@@ -247,7 +247,7 @@ def environ_ca_bundle(environ: "Optional[Mapping[str, str]]" = None) -> Optional
             continue
         if not os.path.isfile(path):
             raise FileNotFoundError(
-                f"{name} ortam değişkenindeki CA bundle bulunamadı: {path!r} "
-                f"(düzeltin ya da trust_env=False / verify=\"yol\" verin).")
+                f"CA bundle in the {name} environment variable not found: {path!r} "
+                f"(fix it, or pass trust_env=False / verify=\"path\").")
         return os.path.abspath(path)
     return None

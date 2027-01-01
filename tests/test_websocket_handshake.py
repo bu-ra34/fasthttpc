@@ -42,7 +42,7 @@ def test_101_disi_status_reddedilir(status):
 
 
 def test_accept_yoksa_reddedilir():
-    with pytest.raises(ConnectionError, match="Sec-WebSocket-Accept yok"):
+    with pytest.raises(ConnectionError, match="no Sec-WebSocket-Accept"):
         _validate_ws_handshake_response(_head(accept=None), ACC)
 
 
@@ -123,7 +123,7 @@ def test_handshake_basarili_ve_ardindan_gelen_frame_kaybolmaz():
 def test_handshake_200_reddedilir_ve_baglanti_birakilir():
     sock = FakeSocket(on_send=_server(status=b"200 OK"))
     sess = _Session(sock)
-    with pytest.raises(ConnectionError, match="101 bekleniyordu"):
+    with pytest.raises(ConnectionError, match="expected 101"):
         WebSocketConnection.handshake(sess, "ws://example.com/")
     assert sess.pool.conn.closed and sess.pool.released
 
@@ -136,7 +136,7 @@ def test_handshake_hatali_accept_reddedilir():
 
 def test_handshake_yanit_yarida_kesilirse_hata():
     sock = FakeSocket(on_send=lambda d: b"HTTP/1.1 101 Switching")
-    with pytest.raises(ConnectionError, match="tamamlanmadan"):
+    with pytest.raises(ConnectionError, match="before the WebSocket Upgrade response was complete"):
         WebSocketConnection.handshake(_Session(sock), "ws://example.com/")
 
 

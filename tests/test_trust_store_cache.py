@@ -85,28 +85,28 @@ def test_custom_ca_accepted(ca_pem):
 def test_custom_ca_rejected_by_default_store(ca_pem):
     key, ca, _path = ca_pem
     leaf = _make_leaf(key, ca, "example.test")
-    with pytest.raises(CertificateValidationError, match="doğrulanamadı"):
+    with pytest.raises(CertificateValidationError, match="Could not verify"):
         validate_server_certificate(_cert_msg(leaf), "example.test")
 
 
 def test_hostname_mismatch(ca_pem):
     key, ca, path = ca_pem
     leaf = _make_leaf(key, ca, "example.test")
-    with pytest.raises(CertificateValidationError, match="doğrulanamadı"):
+    with pytest.raises(CertificateValidationError, match="Could not verify"):
         validate_server_certificate(_cert_msg(leaf), "other.test", ca_path=path)
 
 
 def test_expired_message_preserved(ca_pem):
     key, ca, path = ca_pem
     leaf = _make_leaf(key, ca, "example.test", not_before_days=-30, not_after_days=-1)
-    with pytest.raises(CertificateValidationError, match="süresi dolmuş"):
+    with pytest.raises(CertificateValidationError, match="has expired"):
         validate_server_certificate(_cert_msg(leaf), "example.test", ca_path=path)
 
 
 def test_not_yet_valid_message_preserved(ca_pem):
     key, ca, path = ca_pem
     leaf = _make_leaf(key, ca, "example.test", not_before_days=2, not_after_days=30)
-    with pytest.raises(CertificateValidationError, match="henüz geçerli değil"):
+    with pytest.raises(CertificateValidationError, match="not valid yet"):
         validate_server_certificate(_cert_msg(leaf), "example.test", ca_path=path)
 
 
@@ -138,7 +138,7 @@ def test_cache_invalidated_when_file_changes(ca_pem, tmp_path):
 
 
 def test_missing_ca_file():
-    with pytest.raises(CertificateValidationError, match="CA bundle yüklenemedi"):
+    with pytest.raises(CertificateValidationError, match="Could not load the CA bundle"):
         load_trust_store("/nonexistent/ca.pem")
 
 

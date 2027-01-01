@@ -148,7 +148,7 @@ def test_handshake_order_normal_akis():
     ([2, 11, 12, 12], "WAIT_SHD"),
     ([2, 11, 22], "AFTER_CERT"),                  # status_request kabul edilmemişti
     ([2, 11, 12, 14, 4], "NewSessionTicket"),     # session_ticket kabul edilmemişti
-    ([2, 11, 12, 14, 20], "ChangeCipherSpec olmadan"),
+    ([2, 11, 12, 14, 20], "without ChangeCipherSpec"),
     ([2, 11, 13], "CertificateRequest"),          # SKE'den önce
     ([2, 11, 12, 13, 13], "CertificateRequest"),  # tekrar
     ([2, 11, 12, 13, 14, 13], "CertificateRequest"),
@@ -185,7 +185,7 @@ def test_certificate_zinciri_katı_ayrıştırma():
     bad[4:7] = (3 + len(der) + 1).to_bytes(3, "big")     # liste uzunluğu uyuşmuyor
     with pytest.raises(tls12.TLS12Error, match="decode_error"):
         tls12.parse_certificate_chain(bytes(bad))
-    with pytest.raises(tls12.TLS12Error, match="hiç sertifika"):
+    with pytest.raises(tls12.TLS12Error, match="did not send a certificate"):
         tls12.parse_certificate_chain(b"\x0b\x00\x00\x03\x00\x00\x00")
 
 
@@ -329,7 +329,7 @@ def test_stdlib_sunucu_guvenilmeyen_ca_reddedilir(files, tmp_path):
     other_ca.write_bytes(other.ca_pem())
     srv = StdlibTLS12(cert, "ECDHE-ECDSA-AES128-GCM-SHA256")
     try:
-        with pytest.raises(ConnectionError, match="sertifika doğrulaması"):
+        with pytest.raises(ConnectionError, match="certificate verification"):
             _connect(srv.port, str(other_ca))
     finally:
         srv.close()
@@ -339,7 +339,7 @@ def test_stdlib_sunucu_yanlis_hostname_reddedilir(files):
     ca, cert = _cert_for(files, "ec")
     srv = StdlibTLS12(cert, "ECDHE-ECDSA-AES128-GCM-SHA256")
     try:
-        with pytest.raises(ConnectionError, match="sertifika doğrulaması"):
+        with pytest.raises(ConnectionError, match="certificate verification"):
             _connect(srv.port, ca, host="baska.example")
     finally:
         srv.close()
@@ -512,9 +512,9 @@ REJECT = [
     ("bad_reneg", "renegotiation_info", {}, True),
     ("downgrd", "DOWNGRD", {}, True),
     ("downgrd0", "DOWNGRD", {}, True),
-    ("bad_ske_sig", "ServerKeyExchange imzası GEÇERSİZ", {}, True),
+    ("bad_ske_sig", "INVALID ServerKeyExchange signature", {}, True),
     ("cbc_suite", "CBC", {}, True),
-    ("static_rsa", "statik RSA", {}, True),
+    ("static_rsa", "static RSA", {}, True),
     ("tls13_suite", "TLS 1.3 cipher suite", {}, True),
     ("out_of_order", "unexpected_message", {}, True),
     ("skip_cert", "unexpected_message", {}, True),
@@ -523,17 +523,17 @@ REJECT = [
     ("cert_request", "CertificateRequest", {}, True),
     ("sha1_sig", "SHA-1", {"suite": 0xC02F}, True),
     ("sha1_sig", "SHA-1", {"suite": 0xC02B}, True),
-    ("unoffered_sig", "ilan etmediğimiz imza", {"suite": 0xC02B}, True),
-    ("bad_curve", "desteklenmeyen eğri", {}, True),
-    ("unoffered_curve", "ilan etmediğimiz eğri|desteklenmeyen eğri", {}, True),
-    ("extra_ext", "izin verilmeyen extension", {}, True),
+    ("unoffered_sig", "signature algorithm .* did not announce", {"suite": 0xC02B}, True),
+    ("bad_curve", "unsupported curve", {}, True),
+    ("unoffered_curve", "did not announce|unsupported curve", {}, True),
+    ("extra_ext", "extension not allowed", {}, True),
     ("unoffered_alpn", "ALPN", {}, True),
-    ("null_cmp_not", "sıkıştırma", {}, True),
+    ("null_cmp_not", "compression", {}, True),
     ("tls11", "protocol_version", {}, True),
-    ("bad_cert_host", "sertifika doğrulaması", {}, True),
+    ("bad_cert_host", "certificate verification", {}, True),
     ("ske_curve_type_explicit", "named_curve", {}, True),
     ("alert_in_hs", "handshake_failure", {}, True),
-    ("close_after_hello", "aniden bağlantıyı kesti", {}, True),
+    ("close_after_hello", "closed the connection abruptly", {}, True),
     # istemci uçuşu gönderildikten SONRA yakalananlar
     ("bad_finished", "decrypt_error.*Finished", {}, False),
     # CCS'siz şifreli Finished: hem AES-GCM (8 bayt sıfır explicit nonce) hem ChaCha20-Poly1305
@@ -560,7 +560,7 @@ def test_fake_saldiri_ve_hatali_sunucular_reddedilir(pki, files, tamper, match, 
 def test_fake_ccs_olmadan_sifresiz_finished_reddedilir(pki, files):
     srv = Fake12Server(pki, tamper={"no_ccs", "plain_finished"})
     port, t, ls = serve_fake_in_thread(srv)
-    with pytest.raises(ConnectionError, match="ChangeCipherSpec olmadan"):
+    with pytest.raises(ConnectionError, match="without ChangeCipherSpec"):
         _connect(port, files[0])
     t.join(5)
 
@@ -582,7 +582,7 @@ NO_CCS_VARIANTS = [
 def test_fake_ccs_atlanirsa_alert_sifreli_metne_bagli_degil(pki, files, suite, ticket, extra):
     srv = Fake12Server(pki, suite=suite, ticket=ticket, tamper={"no_ccs", *extra})
     port, t, ls = serve_fake_in_thread(srv)
-    with pytest.raises(ConnectionError, match=r"unexpected_message: ChangeCipherSpec beklenirken handshake"):
+    with pytest.raises(ConnectionError, match=r"unexpected_message: A handshake record arrived while expecting ChangeCipherSpec"):
         _connect(port, files[0])
     t.join(5)
     ls.close()
@@ -592,17 +592,17 @@ def test_fake_ccs_atlanirsa_alert_sifreli_metne_bagli_degil(pki, files, suite, t
 
 @pytest.mark.parametrize("tamper,match,alert", [
     # session_ticket kabul edildi ama NST yok: CCS erken (RFC 5077 §3.3)
-    ("no_nst", r"unexpected_message: NewSessionTicket beklenirken ChangeCipherSpec",
+    ("no_nst", r"unexpected_message: ChangeCipherSpec received while expecting a NewSessionTicket",
      tls12.AL_UNEXPECTED_MESSAGE),
     # NST'den sonra CCS yerine HelloRequest: bu pencerede yok SAYILMAZ
-    ("hello_request_tail", r"unexpected_message: ChangeCipherSpec beklenirken handshake",
+    ("hello_request_tail", r"unexpected_message: A handshake record arrived while expecting ChangeCipherSpec",
      tls12.AL_UNEXPECTED_MESSAGE),
     # CCS'ten sonra, Finished'tan önce application_data: ŞİFRESİ ÇÖZÜLMEDEN reddedilir
     # (önceden rastgele gövde bad_record_mac'e düşüyordu)
-    ("garbage_appdata_before_fin", r"unexpected_message: handshake bitmeden",
+    ("garbage_appdata_before_fin", r"unexpected_message: application data received before the end of the handshake",
      tls12.AL_UNEXPECTED_MESSAGE),
     # doğru pencerede ama içeriği 0x01 olmayan CCS
-    ("ccs_payload_02", r"illegal_parameter: ChangeCipherSpec içeriği", tls12.AL_ILLEGAL_PARAMETER),
+    ("ccs_payload_02", r"illegal_parameter: ChangeCipherSpec content", tls12.AL_ILLEGAL_PARAMETER),
 ])
 def test_fake_sunucu_ucusu_kayit_tipi_durum_makinesi(pki, files, tamper, match, alert):
     srv = Fake12Server(pki, tamper={tamper})
@@ -618,7 +618,7 @@ def test_fake_erken_ccs_icerigi_bozuk_olsa_da_unexpected_message(pki, files):
     """Yanlış durumda gelen CCS, içeriği (0x02) ne olursa olsun önce DURUM yüzünden reddedilir."""
     srv = Fake12Server(pki, tamper={"early_ccs", "ccs_payload_02"})
     port, t, ls = serve_fake_in_thread(srv)
-    with pytest.raises(ConnectionError, match=r"unexpected_message: WAIT_CERT durumunda beklenmeyen"):
+    with pytest.raises(ConnectionError, match=r"unexpected_message: unexpected .* in state WAIT_CERT"):
         _connect(port, files[0])
     t.join(5)
     ls.close()
@@ -631,7 +631,7 @@ def test_tls12_server_hello_oncesi_ccs_reddedilir(pki, files):
     for use_async in (False, True):
         srv = Fake12Server(pki, tamper={"ccs_before_sh"})
         port, t, ls = serve_fake_in_thread(srv)
-        with pytest.raises(ConnectionError, match="unexpected_message: TLS 1.2 ServerHello'dan önce"):
+        with pytest.raises(ConnectionError, match="unexpected_message: ChangeCipherSpec received before a TLS 1.2 ServerHello"):
             if use_async:
                 async def main():
                     await _async_negotiate(port, files[0])
@@ -648,7 +648,7 @@ def test_wait_tail_kayit_tipi_birim():
     order = tls12.HandshakeOrder12(ticket_ok=True)
     order.state = "WAIT_TAIL"
     assert order.nst_pending and not order.awaiting_ccs
-    with pytest.raises(tls12.TLS12Error, match="NewSessionTicket beklenirken ChangeCipherSpec"):
+    with pytest.raises(tls12.TLS12Error, match="ChangeCipherSpec received while expecting a NewSessionTicket"):
         order.check_ccs()
     with pytest.raises(tls12.TLS12Error, match="HelloRequest"):
         order.check(tls12.HS_HELLO_REQUEST)
@@ -657,14 +657,14 @@ def test_wait_tail_kayit_tipi_birim():
     order.check_ccs()
     order.on_ccs()
     assert order.state == "WAIT_FIN"
-    with pytest.raises(tls12.TLS12Error, match="WAIT_FIN durumunda beklenmeyen ChangeCipherSpec"):
+    with pytest.raises(tls12.TLS12Error, match="unexpected ChangeCipherSpec in state WAIT_FIN"):
         order.check_ccs()
 
 
 def test_fake_wrong_key_type_rsa_suite_ec_cert(pki, files):
     srv = Fake12Server(pki, suite=0xC02F, tamper={"wrong_key_type"})
     port, t, ls = serve_fake_in_thread(srv)
-    with pytest.raises(ConnectionError, match="RSA sertifikası gerektirir"):
+    with pytest.raises(ConnectionError, match="requires an RSA certificate"):
         _connect(port, files[0])
     t.join(5)
 
@@ -672,7 +672,7 @@ def test_fake_wrong_key_type_rsa_suite_ec_cert(pki, files):
 def test_fake_wrong_key_type_ecdsa_suite_rsa_cert(pki, files):
     srv = Fake12Server(pki, suite=0xC02B, tamper={"wrong_key_type"})
     port, t, ls = serve_fake_in_thread(srv)
-    with pytest.raises(ConnectionError, match="ECDSA sertifikası gerektirir"):
+    with pytest.raises(ConnectionError, match="requires an ECDSA certificate"):
         _connect(port, files[0])
     t.join(5)
 
@@ -701,7 +701,7 @@ def test_fake_guvenilmeyen_ca(pki, files, tmp_path):
     port, t, ls = serve_fake_in_thread(srv)
     other = tmp_path / "other.pem"
     other.write_bytes(PKI12().ca_pem())
-    with pytest.raises(ConnectionError, match="olası MITM"):
+    with pytest.raises(ConnectionError, match="possible MITM"):
         _connect(port, str(other))
     t.join(5)
 
@@ -823,7 +823,7 @@ def test_async_session_http11_ve_h2(files):
     ("no_ems", "Extended Master Secret"),
     ("no_reneg", "renegotiation_info"),
     ("downgrd", "DOWNGRD"),
-    ("bad_ske_sig", "ServerKeyExchange imzası GEÇERSİZ"),
+    ("bad_ske_sig", "INVALID ServerKeyExchange signature"),
     ("bad_finished", "Finished"),
     ("cbc_suite", "CBC"),
     ("out_of_order", "unexpected_message"),
@@ -856,7 +856,7 @@ def test_async_ccs_atlanirsa_alert_sifreli_metne_bagli_degil(pki, files, suite, 
     async def main():
         await _async_negotiate(port, files[0])
 
-    with pytest.raises(TLSError, match=r"unexpected_message: ChangeCipherSpec beklenirken handshake"):
+    with pytest.raises(TLSError, match=r"unexpected_message: A handshake record arrived while expecting ChangeCipherSpec"):
         asyncio.run(asyncio.wait_for(main(), 15))
     t.join(5)
     ls.close()

@@ -205,7 +205,7 @@ def test_thread_dolu_havuz_bekleme_suresiyle_sinirli(h2):
         t.start()
         t.join(30)
         assert not t.is_alive()
-        assert len(err) == 1 and isinstance(err[0], TimeoutError) and "havuzu" in str(err[0])
+        assert len(err) == 1 and isinstance(err[0], TimeoutError) and "pool" in str(err[0])
         assert r.read() == b"akis"
         r.close()
         assert s.get(f"{h2.base}/id?i=y").content == b"y"
@@ -287,7 +287,7 @@ def test_thread_close_istek_ortasinda_belirlenimli(h2):
     assert h2.requests - req0 == 2
     assert all(c.is_closed for c in conns)            # kullanılan bağlantılar kapatıldı
     assert s.pool.stats() == {}                       # boşta ya da kirada bağlantı yok
-    with pytest.raises(RuntimeError, match="kapatıldı"):
+    with pytest.raises(RuntimeError, match="closed"):
         s.get(f"{h2.base}/id?i=sonra")
     s.close()                                         # idempotent
 

@@ -99,7 +99,7 @@ MISMATCH_WRONG_NAME = "fasthttpc-hostname-mismatch.invalid"
 
 # The exact refusal fasthttpc.security.tls12.parse_server_hello_12 raises for a
 # TLS 1.2 ServerHello without the extended_master_secret extension.
-_EMS_REFUSAL = "Extended Master Secret (RFC 7627) kabul etmedi"
+_EMS_REFUSAL = "did not accept Extended Master Secret (RFC 7627)"
 # cryptography's verifier error when the leaf's SAN does not cover the requested
 # name. It checks the leaf's SAN before building the chain, so this is reported for
 # a wrong name whether or not the chain itself would be trusted.

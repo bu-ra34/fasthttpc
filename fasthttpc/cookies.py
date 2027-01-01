@@ -334,4 +334,4 @@ class CookieJar:
         return len(self._cookies)
 
     def __repr__(self) -> str:
-        return f"<CookieJar {len(self._cookies)} çerez>"
+        return f"<CookieJar {len(self._cookies)} cookies>"

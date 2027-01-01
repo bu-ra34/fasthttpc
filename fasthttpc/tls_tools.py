@@ -100,7 +100,7 @@ class TLSDowngradeDetector:
         version  = "TLS 1.3" if is_tls13 else "< TLS 1.3"
         
         if not is_tls13:
-            reasons.append(f"Downgrade: TLS 1.2 veya altı müzakere edildi ({version})")
+            reasons.append(f"Downgrade: TLS 1.2 or below was negotiated ({version})")
 
                                
         cipher_name = crypto_state.get("cipher_name", "")
@@ -113,11 +113,11 @@ class TLSDowngradeDetector:
             selected_cipher = 0x1303
 
         if selected_cipher and selected_cipher not in TLSDowngradeDetector.TLS13_CIPHERS:
-            reasons.append(f"Zayıf cipher suite: {cipher_name}")
+            reasons.append(f"Weak cipher suite: {cipher_name}")
 
                                                                                    
         if not crypto_state.get("app_client_write_key"):
-            reasons.append("Uygulama anahtarları türetilemedi — el sıkışma eksik")
+            reasons.append("Could not derive the application keys, the handshake is incomplete")
 
         return TLSDowngradeDetector.DowngradeResult(
             is_suspicious       = len(reasons) > 0,
@@ -591,7 +591,7 @@ class TLSTimingAnalyzer:
                          if r.host == timing.host and r.server_hello_latency_ms > 0]
 
         if len(latencies) < 3:
-            return False, "Yeterli veri yok"
+            return False, "Not enough data"
 
         mean   = sum(latencies) / len(latencies)
         var    = sum((x - mean) ** 2 for x in latencies) / len(latencies)
@@ -600,8 +600,8 @@ class TLSTimingAnalyzer:
         current = timing.server_hello_latency_ms
         if stddev > 0 and abs(current - mean) > self._threshold * stddev:
             return True, (
-                f"Zamanlama anomalisi: {current:.1f}ms "
-                f"(ortalama={mean:.1f}ms, σ={stddev:.1f}ms) — olası MITM"
+                f"Timing anomaly: {current:.1f}ms "
+                f"(mean={mean:.1f}ms, stddev={stddev:.1f}ms), possible MITM"
             )
         return False, "Normal"
 

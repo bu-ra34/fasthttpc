@@ -239,7 +239,7 @@ class H3Core:
     def close(self) -> None:
         if not self.closed:
             self.quic.close(error_code=0x100)   # H3_NO_ERROR
-            self._fail_all(Http3Error("bağlantı kapatıldı"), mark_closed=True)
+            self._fail_all(Http3Error("connection closed"), mark_closed=True)
 
     # -- olaylar ----------------------------------------------------------------
     def _pump(self) -> None:
@@ -247,12 +247,12 @@ class H3Core:
             if isinstance(ev, qevents.HandshakeCompleted):
                 self._on_handshake(ev)
             elif isinstance(ev, qevents.ConnectionTerminated):
-                err = Http3Error(f"QUIC bağlantısı kapandı: kod={ev.error_code:#x} {ev.reason_phrase!r}")
+                err = Http3Error(f"QUIC connection closed: code={ev.error_code:#x} {ev.reason_phrase!r}")
                 if not self.handshake_done and self.error is None:
                     cause = None
                     if 0x12A <= ev.error_code <= 0x130:     # TLS alert: bad_certificate .. (aioquic'in kendi doğrulaması)
                         cause = CertificateValidationError(
-                            f"HTTP/3 sertifika doğrulaması başarısız (aioquic): {ev.reason_phrase}")
+                            f"HTTP/3 certificate verification failed (aioquic): {ev.reason_phrase}")
                         err = cause
                     self.error = Http3ConnectError(str(err), cause)
                 self._fail_all(err, mark_closed=True)
@@ -264,10 +264,10 @@ class H3Core:
                         # başlığı geldiyse sunucu isteği işlemiştir: REJECTED'a güvenilmez.
                         st.refused = True
                         st.error = Http3RequestRefused(
-                            "sunucu isteği işlemeden reddetti (H3_REQUEST_REJECTED)")
+                            "server rejected the request without processing it (H3_REQUEST_REJECTED)")
                         self.draining = True    # yeni istekler (yeniden deneme dahil) yeni bağlantıda
                     else:
-                        st.error = Http3Error(f"stream sıfırlandı: {ev.error_code:#x}")
+                        st.error = Http3Error(f"stream was reset: {ev.error_code:#x}")
                     st.ended = True
                     st.wake()
             else:
@@ -287,12 +287,12 @@ class H3Core:
             validate_peer_chain(chain, self.host, self.ca_path)
         except CertificateValidationError as e:
             # Hiçbir uygulama verisi gönderilmeden bağlantıyı kes.
-            self.error = Http3ConnectError(f"HTTP/3 sertifika doğrulaması başarısız: {e}", e)
+            self.error = Http3ConnectError(f"HTTP/3 certificate verification failed: {e}", e)
             self.quic.close(error_code=0x12A)   # TLS alert: bad_certificate (0x100+42)
             self._fail_all(self.error, mark_closed=True)
             return
         if ev.alpn_protocol != "h3":
-            self.error = Http3ConnectError(f"ALPN h3 değil: {ev.alpn_protocol!r}")
+            self.error = Http3ConnectError(f"ALPN is not h3: {ev.alpn_protocol!r}")
             self.quic.close(error_code=0x178)   # no_application_protocol
             self._fail_all(self.error, mark_closed=True)
             return
@@ -325,7 +325,7 @@ class H3Core:
                 for st in self.streams.values():
                     if st.stream_id >= ev.stream_id and not st.ended:
                         st.refused = True
-                        st.error = Http3RequestRefused("sunucu GOAWAY: istek işlenmedi")
+                        st.error = Http3RequestRefused("server sent GOAWAY: request was not processed")
                         st.ended = True
                         st.wake()
 
@@ -344,7 +344,7 @@ class H3Core:
     def send_request(self, method: str, authority: str, path: str,
                      headers: "list[tuple[str, str]]", body: bytes = b"") -> _Stream:
         if not self.usable:
-            raise Http3RequestRefused("bağlantı kullanılamıyor (kapalı/GOAWAY)")
+            raise Http3RequestRefused("connection is not usable (closed/GOAWAY)")
         sid = self.quic.get_next_available_stream_id()
         hdrs = [(b":method", method.encode()), (b":scheme", b"https"),
                 (b":authority", authority.encode("latin-1")), (b":path", path.encode("latin-1"))]
@@ -358,7 +358,7 @@ class H3Core:
             # bağlantı kapanıyor. İstek akışına hiçbir şey yazılmadan reddedilir, istek HİÇ
             # gönderilmedi: yeni bağlantıda yeniden denemek güvenli (aioquic'in istisnası sızmaz).
             self.draining = True
-            raise Http3RequestRefused(f"aioquic isteği başlatmadı: {e}") from e
+            raise Http3RequestRefused(f"aioquic did not start the request: {e}") from e
         self.streams[sid] = st
         if body:
             self.h3.send_data(sid, body, end_stream=True)

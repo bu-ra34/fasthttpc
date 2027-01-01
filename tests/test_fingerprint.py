@@ -24,7 +24,7 @@ def _client_hello(profile="chrome_131"):
 
 def test_bilinmeyen_profil_sessizce_dusmez():
     """Eski davranış default'a düşüp UA'yı 'fasthttpc' yapıyordu."""
-    with pytest.raises(ValueError, match="Bilinmeyen TLS profili"):
+    with pytest.raises(ValueError, match="Unknown TLS profile"):
         get_profile("opera_99")
 
 

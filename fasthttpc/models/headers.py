@@ -28,17 +28,17 @@ def check_header_field(name: "str | bytes", value: "str | bytes") -> None:
     n = name.decode(_HDR_ENCODING) if isinstance(name, bytes) else str(name)
     v = value.decode(_HDR_ENCODING) if isinstance(value, bytes) else str(value)
     if not _TOKEN_RE.match(n):
-        raise ValueError(f"Geçersiz HTTP başlık adı: {n!r}")
+        raise ValueError(f"Invalid HTTP header name: {n!r}")
     if _BAD_VALUE_RE.search(v):
-        raise ValueError(f"HTTP başlık değeri CR/LF/NUL içeremez ({n!r}): {v!r}")
+        raise ValueError(f"HTTP header value must not contain CR/LF/NUL ({n!r}): {v!r}")
 
 
 def check_request_line(method: str, target: str) -> None:
     """İstek satırının (metot + hedef) enjeksiyona açık olmadığını doğrular."""
     if not _TOKEN_RE.match(method) or method.startswith(":"):
-        raise ValueError(f"Geçersiz HTTP metodu: {method!r}")
+        raise ValueError(f"Invalid HTTP method: {method!r}")
     if not target or _BAD_TARGET_RE.search(target):
-        raise ValueError(f"İstek hedefi kontrol karakteri (CR/LF/NUL vb.) içeremez: {target!r}")
+        raise ValueError(f"Request target must not contain control characters (CR/LF/NUL etc.): {target!r}")
 
 
 class Headers(MutableMapping[str, str]):

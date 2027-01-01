@@ -28,8 +28,8 @@ class URL:
 
         if not parsed.hostname:
             raise InvalidURL(
-                f"URL bir host içermiyor: {url!r}. Şema dahil mutlak bir URL bekleniyor "
-                f"(örn. 'https://example.com/yol')."
+                f"URL has no host: {url!r}. An absolute URL with a scheme is expected "
+                f"(e.g. 'https://example.com/path')."
             )
 
         host = parsed.hostname.lower()
@@ -48,7 +48,7 @@ class URL:
         try:
             self.port = parsed.port or (443 if self.scheme in ("https", "wss") else 80)
         except ValueError as e:
-            raise InvalidURL(f"URL'de geçersiz port: {url!r}") from e
+            raise InvalidURL(f"Invalid port in URL: {url!r}") from e
 
         self.path = parsed.path or "/"
         # Ham query string SAKLANIR. parse_qs -> urlencode turundan geçirmek

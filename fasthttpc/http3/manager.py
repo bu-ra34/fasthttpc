@@ -25,10 +25,10 @@ def _replayable(body: object) -> bool:
 
 
 def _refused_after(e: BaseException, attempts: int) -> Http3RequestRefused:
-    return Http3RequestRefused(f"HTTP/3 isteği {attempts} denemede de sunucu tarafından işlenmedi: {e}")
+    return Http3RequestRefused(f"HTTP/3 request was not processed by the server in {attempts} attempts: {e}")
 
-_TRIO_UNSUPPORTED = ("HTTP/3 trio altında desteklenmiyor (aioquic yalnızca asyncio ile çalışır); "
-                     "http3='force' yerine http3=True (h2/h1'e düşer) ya da asyncio kullanın.")
+_TRIO_UNSUPPORTED = ("HTTP/3 is not supported under trio (aioquic works only with asyncio); "
+                     "use http3=True (falls back to h2/h1) instead of http3='force', or use asyncio.")
 
 
 def require_aioquic() -> None:
@@ -36,7 +36,7 @@ def require_aioquic() -> None:
         import aioquic  # noqa: F401
     except ImportError as e:
         raise ImportError(
-            "HTTP/3 için 'aioquic' gerekli: pip install 'fasthttpc[http3]'") from e
+            "HTTP/3 needs 'aioquic': pip install 'fasthttpc[http3]'") from e
 
 
 def convert_response(raw_headers, body: bytes):
@@ -121,7 +121,7 @@ class SyncHttp3:
         from .sync_client import SyncH3Connection
         with self._lock:
             if self._closed:
-                raise RuntimeError("Session kapatıldı (close()); yeni istek gönderilemez.")
+                raise RuntimeError("Session is closed (close()); no new requests can be sent.")
             c = self._conns.get(origin)
             if c is not None and not c.usable:
                 del self._conns[origin]
@@ -262,7 +262,7 @@ class AsyncHttp3:
                     continue     # işlenmedi: yeni bağlantıda yeniden dene
                 raise _refused_after(e, attempt + 1) from e
             except asyncio.TimeoutError as e:
-                raise TimeoutError("HTTP/3 istek zaman aşımı") from e
+                raise TimeoutError("HTTP/3 request timed out") from e
             return convert_response(raw_headers, data)
         return None  # pragma: no cover
 

@@ -43,7 +43,7 @@ class SyncTLSSocket:
         while not conn.handshake_complete:
             data = raw_socket.recv(65536)
             if not data:
-                raise ConnectionResetError("TLS handshake sırasında sunucu bağlantıyı kapattı.")
+                raise ConnectionResetError("Server closed the connection during the TLS handshake.")
             try:
                 events = conn.receive_data(data)
             except Exception:
@@ -80,10 +80,10 @@ class SyncTLSSocket:
             if rec is not None:
                 return rec
             if self.conn.closed:
-                raise ConnectionResetError("TLS bağlantısı kapandı.")
+                raise ConnectionResetError("TLS connection is closed.")
             data = self.raw_socket.recv(65536)
             if not data:
-                raise ConnectionResetError("TLS şifreli paket beklenirken bağlantı koptu!")
+                raise ConnectionResetError("Connection lost while waiting for an encrypted TLS record!")
             try:
                 self._records.extend(self.conn.receive_data(data))
             except Exception:

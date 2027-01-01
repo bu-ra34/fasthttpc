@@ -105,7 +105,7 @@ def parse_record_size_limit(ee_msg: bytes) -> int:
             cur += 4
             if et == 28:
                 if el != 2:
-                    raise TLSError("decode_error: bozuk record_size_limit uzantısı")
+                    raise TLSError("decode_error: malformed record_size_limit extension")
                 return struct.unpack("!H", ee_msg[cur:cur + 2])[0]
             cur += el
     except (struct.error, IndexError):
@@ -133,7 +133,7 @@ class _Direction:
 
     def seal(self, inner: bytes, header: bytes) -> bytes:
         if self.seq >= (1 << 64) - 1:
-            raise TLSError("Sequence number taştı; KeyUpdate gerekli.")
+            raise TLSError("Sequence number overflow; KeyUpdate is required.")
         n = self.nonce()
         out = self.aead.seal(n, inner, header)       # ct || tag, tek parça
         self.seq += 1
@@ -145,7 +145,7 @@ class _Direction:
             # payload = ct || tag; bölüp yeniden birleştirmeden doğrudan doğrulanır.
             pt = self.aead.open(n, payload, header)
         except ValueError as e:
-            raise TLSError(f"bad_record_mac: TLS record'u doğrulanamadı ({e})") from e
+            raise TLSError(f"bad_record_mac: could not authenticate the TLS record ({e})") from e
         self.seq += 1
         return pt
 
@@ -247,7 +247,7 @@ class TLSClientConnection:
     def initiate(self) -> bytes:
         """ClientHello record'unu üretir ve döner (ayrıca tampona koymaz)."""
         if self.state != ST_IDLE:
-            raise TLSError("initiate() yalnızca bir kez çağrılabilir.")
+            raise TLSError("initiate() can be called only once.")
         if self._cert_validator is None:
             self._ticket_key = _st.resumption_key(
                 self.host, self.port, self.ca_path,
@@ -274,7 +274,7 @@ class TLSClientConnection:
         çünkü yeni anahtarla şifrelenen record'lar ondan sonra gelmelidir.
         """
         if self.state != ST_CONNECTED:
-            raise TLSError("Handshake tamamlanmadan application data gönderilemez.")
+            raise TLSError("Application data cannot be sent before the handshake is complete.")
         self.send_record(data, CT_APPLICATION_DATA)
         return self.data_to_send()
 
@@ -287,9 +287,9 @@ class TLSClientConnection:
             self._t12_call(self._t12.send_record, data, content_type)
             return
         if self._write is None:
-            raise TLSError("Yazma anahtarı yok — handshake başlamadı.")
+            raise TLSError("No write key, the handshake has not started.")
         if self.state == ST_CLOSED:
-            raise TLSError("Bağlantı kapalı.")
+            raise TLSError("Connection is closed.")
         mp = self._send_limit
         if not data:
             self._seal(b"", content_type)
@@ -300,9 +300,9 @@ class TLSClientConnection:
     def update_keys(self, request_peer: bool = True) -> bytes:
         """İstemci kaynaklı KeyUpdate gönderir; yazma anahtarını döndürür."""
         if self.state != ST_CONNECTED:
-            raise TLSError("KeyUpdate yalnızca handshake sonrası gönderilebilir.")
+            raise TLSError("KeyUpdate can be sent only after the handshake.")
         if self._t12 is not None:
-            raise TLSError("TLS 1.2'de KeyUpdate yoktur.")
+            raise TLSError("There is no KeyUpdate in TLS 1.2.")
         self._seal(C.build_key_update(request_peer), CT_HANDSHAKE)
         self._rotate_write()
         return self.data_to_send()
@@ -341,7 +341,7 @@ class TLSClientConnection:
         hatasında TLSError fırlatılır ve bağlantı CLOSED olur.
         """
         if self.state == ST_IDLE:
-            raise TLSError("receive_data() initiate()'den önce çağrıldı.")
+            raise TLSError("receive_data() was called before initiate().")
         if self.state == ST_CLOSED:
             return []
         if self._t12 is not None:
@@ -353,9 +353,9 @@ class TLSClientConnection:
                 rtype = self._inbuf[0]
                 rlen = struct.unpack("!H", self._inbuf[3:5])[0]
                 if self.state != ST_CONNECTED and bytes(self._inbuf[:4]) == b"HTTP":
-                    raise TLSError("Sunucu TLS yerine düz HTTP ile yanıt verdi (bu port TLS konuşmuyor olabilir).")
+                    raise TLSError("Server answered with plain HTTP instead of TLS (this port may not speak TLS).")
                 if rlen > C.MAX_CIPHERTEXT:
-                    raise TLSError(f"record_overflow: record uzunluğu {rlen} > {C.MAX_CIPHERTEXT}")
+                    raise TLSError(f"record_overflow: record length {rlen} > {C.MAX_CIPHERTEXT}")
                 if len(self._inbuf) < 5 + rlen:
                     break
                 # memoryview ile tek kopya (bytearray dilimi + bytes() iki kopyaydı).
@@ -400,9 +400,9 @@ class TLSClientConnection:
             if rtype == CT_ALERT:
                 self._raise_alert(payload)
             if rtype != CT_HANDSHAKE:
-                raise TLSError(f"unexpected_message: ServerHello beklenirken beklenmeyen record tipi: {rtype}")
+                raise TLSError(f"unexpected_message: unexpected record type while expecting ServerHello: {rtype}")
             if len(payload) > C.MAX_PLAINTEXT:
-                raise TLSError("record_overflow: düz metin record'u çok büyük")
+                raise TLSError("record_overflow: plaintext record too large")
             self._feed_handshake(payload, events, epoch=self._epoch)
             return
 
@@ -410,32 +410,32 @@ class TLSClientConnection:
             # Bazı sunucular handshake ortasında şifresiz alert gönderebilir.
             self._raise_alert(payload)
         if rtype != CT_APPLICATION_DATA:
-            raise TLSError(f"unexpected_message: şifreli aşamada record tipi {rtype}")
+            raise TLSError(f"unexpected_message: record type {rtype} in the encrypted phase")
         if len(payload) < 17:
-            raise TLSError("TLS record'u AEAD tag'i için fazla kısa — bozuk veri.")
+            raise TLSError("TLS record is too short for the AEAD tag, corrupted data.")
 
         pt = self._read.open(payload, header)
         # Sondaki sıfır padding C hızında atılır (bayt bayt Python döngüsü yerine).
         stripped = pt.rstrip(b"\x00")
         if not stripped:
-            raise TLSError("unexpected_message: record yalnızca padding içeriyor, content_type yok")
+            raise TLSError("unexpected_message: record contains only padding and no content_type")
         inner, itype = stripped[:-1], stripped[-1]
         if len(inner) > C.MAX_PLAINTEXT:
-            raise TLSError("record_overflow: çözülmüş düz metin 2^14 byte'ı aşıyor")
+            raise TLSError("record_overflow: decrypted plaintext exceeds 2^14 bytes")
 
         if itype == CT_HANDSHAKE:
             if not inner:
-                raise TLSError("unexpected_message: boş handshake record'u")
+                raise TLSError("unexpected_message: empty handshake record")
             self._feed_handshake(inner, events, epoch=self._epoch)
         elif itype == CT_APPLICATION_DATA:
             if self.state != ST_CONNECTED:
-                raise TLSError("unexpected_message: handshake bitmeden application data")
+                raise TLSError("unexpected_message: application data before the end of the handshake")
             if self._hs_buf:
-                raise TLSError("unexpected_message: yarım handshake mesajı arasında application data")
+                raise TLSError("unexpected_message: application data in the middle of a partial handshake message")
             events.append(ApplicationData(inner))
         elif itype == CT_ALERT:
             if len(inner) != 2:
-                raise TLSError("decode_error: bozuk alert")
+                raise TLSError("decode_error: malformed alert")
             level, desc = inner[0], inner[1]
             was_connected = self.state == ST_CONNECTED
             self.state = ST_CLOSED
@@ -444,28 +444,28 @@ class TLSClientConnection:
             elif was_connected:
                 events.append(AlertReceived(level, desc))
             else:
-                raise TLSAlertError(level, desc, f"Sunucudan şifreli TLS alert: {describe_alert(bytes(inner))}")
+                raise TLSAlertError(level, desc, f"Encrypted TLS alert from the server: {describe_alert(bytes(inner))}")
         else:
-            raise TLSError(f"unexpected_message: bilinmeyen iç content type {itype}")
+            raise TLSError(f"unexpected_message: unknown inner content type {itype}")
 
     def _raise_alert(self, payload: bytes) -> None:
         level = payload[0] if len(payload) > 0 else 2
         desc = payload[1] if len(payload) > 1 else 0
-        raise TLSAlertError(level, desc, f"Sunucu el sıkışmayı reddetti: {describe_alert(bytes(payload))}")
+        raise TLSAlertError(level, desc, f"Server refused the handshake: {describe_alert(bytes(payload))}")
 
     def _feed_handshake(self, data: bytes, events: list, epoch) -> None:
         # Handshake mesajları anahtar değişimi sınırını aşamaz (RFC 8446 §5.1).
         if self._hs_buf and self._hs_buf_epoch != epoch:
-            raise TLSError("unexpected_message: handshake mesajı anahtar değişimi sınırını aştı")
+            raise TLSError("unexpected_message: handshake message crossed a key change boundary")
         self._hs_buf += data
         self._hs_buf_epoch = epoch
         while len(self._hs_buf) >= 4:
             if self.state == ST_WAIT_SH and self._hs_buf[0] != HS_SERVER_HELLO:
                 # Şifresiz aşamada tip, uzunluk alanına/gövdeye bakılmadan denetlenir.
-                raise TLSError(f"unexpected_message: ServerHello beklenirken hs_type={self._hs_buf[0]}")
+                raise TLSError(f"unexpected_message: hs_type={self._hs_buf[0]} while expecting ServerHello")
             hs_len = int.from_bytes(self._hs_buf[1:4], "big")
             if hs_len > MAX_HANDSHAKE_MESSAGE:
-                raise TLSError(f"Handshake mesajı çok büyük ({hs_len} byte)")
+                raise TLSError(f"Handshake message too large ({hs_len} bytes)")
             if len(self._hs_buf) < 4 + hs_len:
                 break
             msg = self._hs_buf[:4 + hs_len]
@@ -476,7 +476,7 @@ class TLSClientConnection:
             # ServerHello/Finished sonrası anahtar değişir; tamponda kalan veri
             # eski anahtarla gelmiş demektir -> protokol ihlali.
             if self._hs_buf and self._hs_buf_epoch != self._epoch:
-                raise TLSError("unexpected_message: handshake mesajı anahtar değişimi sınırını aştı")
+                raise TLSError("unexpected_message: handshake message crossed a key change boundary")
 
     def _handle_handshake(self, msg: bytes, events: list) -> None:
         hs_type = msg[0]
@@ -499,12 +499,12 @@ class TLSClientConnection:
         """
         from ..security import tls12 as _t12mod
         if self._hrr is not None:
-            raise TLSError("unexpected_message: HelloRetryRequest'ten sonra sunucu TLS 1.2 seçti — "
-                           "protokol ihlali / olası downgrade.")
+            raise TLSError("unexpected_message: server selected TLS 1.2 after a HelloRetryRequest, "
+                           "protocol violation / possible downgrade.")
         if self._ccs_seen:
             # Uyumluluk CCS'i yalnızca TLS 1.3'e özgü (RFC 8446 §D.4); TLS 1.2'de CCS ancak
             # istemci uçuşundan sonra geçerlidir (RFC 5246 §7.1).
-            raise TLSError("unexpected_message: TLS 1.2 ServerHello'dan önce ChangeCipherSpec alındı.")
+            raise TLSError("unexpected_message: ChangeCipherSpec received before a TLS 1.2 ServerHello.")
         trailing = bytes(self._hs_buf)        # ServerHello'yla aynı record'daki artık handshake baytları
         self._hs_buf = b""
         try:
@@ -549,7 +549,7 @@ class TLSClientConnection:
 
     def _on_server_hello(self, msg: bytes, events: Optional[list] = None) -> None:
         if msg[0] != HS_SERVER_HELLO:
-            raise TLSError(f"unexpected_message: ServerHello beklenirken hs_type={msg[0]}")
+            raise TLSError(f"unexpected_message: hs_type={msg[0]} while expecting ServerHello")
         from ..security import tls12 as _t12mod
         if _t12mod.is_tls12_server_hello(msg):
             self._begin_tls12(msg, events if events is not None else [])
@@ -569,9 +569,9 @@ class TLSClientConnection:
             raise TLSError(str(e)) from e
         if self._hrr is not None:
             if sh["cipher_suite"] != self._hrr["cipher_suite"]:
-                raise TLSError("illegal_parameter: ServerHello cipher suite HRR'dekinden farklı")
+                raise TLSError("illegal_parameter: ServerHello cipher suite differs from the one in HRR")
             if sh["selected_group"] != self._hrr["selected_group"]:
-                raise TLSError("illegal_parameter: ServerHello grubu HRR'de istenenden farklı")
+                raise TLSError("illegal_parameter: ServerHello group differs from the one HRR asked for")
 
         self._set_suite(sh["cipher_suite"])
         try:
@@ -580,11 +580,11 @@ class TLSClientConnection:
         except _st.PskViolation as e:
             raise TLSError(f"illegal_parameter: {e}") from e
         if not sh["server_pub"] or sh["selected_group"] is None:
-            raise TLSError("ServerHello geçerli bir key_share içermiyor — handshake tamamlanamaz.")
+            raise TLSError("ServerHello has no valid key_share, the handshake cannot be completed.")
         try:
             shared = C.client_shared_secret(self._imp, sh["selected_group"], sh["server_pub"])
         except ValueError as e:
-            raise TLSError(f"illegal_parameter: key_share geçersiz: {e}") from e
+            raise TLSError(f"illegal_parameter: invalid key_share: {e}") from e
 
         self._transcript += msg
         th = self._hash(self._transcript).digest()
@@ -608,26 +608,26 @@ class TLSClientConnection:
 
     def _on_hello_retry_request(self, msg: bytes, sh: dict) -> None:
         if self._hrr is not None:
-            raise TLSError("unexpected_message: ikinci HelloRetryRequest")
+            raise TLSError("unexpected_message: second HelloRetryRequest")
         retry = getattr(self._imp, "build_retry_client_hello", None)
         if retry is None:
             raise TLSError(
-                "Sunucu HelloRetryRequest gönderdi; bu kurulumda HRR desteklenmiyor "
-                "(TLSImpersonator.build_retry_client_hello yok)."
+                "Server sent a HelloRetryRequest; this installation does not support HRR "
+                "(no TLSImpersonator.build_retry_client_hello)."
             )
         group = sh["selected_group"]
         if group is None:
-            raise TLSError("illegal_parameter: HRR key_share grubu içermiyor")
+            raise TLSError("illegal_parameter: HRR has no key_share group")
         # RFC 8446 §4.1.4: seçilen grup 1. ClientHello'nun supported_groups'unda
         # ilan edilmiş OLMALI ve key_share'ini zaten gönderdiğimiz bir grup OLMAMALI.
         advertised = _advertised_groups(self._imp)
         if advertised is not None and group not in advertised:
             raise TLSError(
-                f"illegal_parameter: HRR grubu 0x{group:04x} supported_groups'ta ilan edilmedi"
+                f"illegal_parameter: HRR group 0x{group:04x} was not announced in supported_groups"
             )
         if group not in _supported_groups() or group in _offered_groups(self._imp):
             raise TLSError(
-                f"illegal_parameter: HRR grubu 0x{group:04x} desteklenmiyor veya zaten teklif edilmişti"
+                f"illegal_parameter: HRR group 0x{group:04x} is not supported or was already offered"
             )
         try:
             self._order.expect(HS_SERVER_HELLO, is_hrr=True)
@@ -685,8 +685,8 @@ class TLSClientConnection:
 
         elif hs_type in (HS_CERTIFICATE, HS_COMPRESSED_CERTIFICATE, HS_CERTIFICATE_VERIFY) and self.resumed:
             raise TLSError(
-                "unexpected_message: PSK ile devam edilen oturumda sunucu Certificate/CertificateVerify "
-                "gönderdi — protokol ihlali (RFC 8446 §4.4.2)."
+                "unexpected_message: server sent Certificate/CertificateVerify in a session resumed "
+                "with a PSK, protocol violation (RFC 8446 §4.4.2)."
             )
 
         elif hs_type in (HS_CERTIFICATE, HS_COMPRESSED_CERTIFICATE):
@@ -697,40 +697,40 @@ class TLSClientConnection:
                     # RFC 8879 §4: bağlantı alert ile sonlandırılır (istemci handshake
                     # anahtarıyla şifreli; çağıran data_to_send() ile gönderir).
                     self._seal(bytes((2, e.alert)), CT_ALERT)
-                    raise TLSError(f"Sıkıştırılmış sertifika açılamadı: {e}") from e
+                    raise TLSError(f"Could not decompress the compressed certificate: {e}") from e
             try:
                 self.peer_certificate = self._validate_cert(msg)
             except CertificateValidationError as e:
                 raise TLSError(
-                    f"TLS sertifika doğrulaması başarısız — bağlantı güvenli değil, "
-                    f"olası MITM saldırısı: {e}"
+                    f"TLS certificate verification failed, the connection is not secure, "
+                    f"possible MITM attack: {e}"
                 ) from e
             self._cert_seen = True
 
         elif hs_type == HS_CERTIFICATE_VERIFY:
             if not self._cert_seen or self.peer_certificate is None:
-                raise TLSError("Sunucu Certificate göndermeden CertificateVerify gönderdi — protokol ihlali.")
+                raise TLSError("Server sent CertificateVerify without a Certificate, protocol violation.")
             try:
                 self.signature_scheme = _cv.verify_certificate_verify(
                     msg, self.peer_certificate, transcript_before,
                     offered_schemes=self._imp.profile.get("signature_algorithms"),
                 )
             except CertificateValidationError as e:
-                raise TLSError(f"TLS kimlik doğrulaması başarısız: {e}") from e
+                raise TLSError(f"TLS authentication failed: {e}") from e
             self._cv_ok = True
 
         elif hs_type == HS_FINISHED:
             if not self.resumed and not self._cert_seen:
-                raise TLSError("Handshake Finished'a ulaştı ama sunucu sertifikası hiç doğrulanmadı.")
+                raise TLSError("Handshake reached Finished but the server certificate was never verified.")
             if not self.resumed and not self._cv_ok:
-                raise TLSError("Sunucu CertificateVerify göndermedi veya doğrulanamadı.")
+                raise TLSError("Server did not send CertificateVerify, or it could not be verified.")
             hlen = self._hash().digest_size
             fkey = _P.tls13_hkdf_expand_label(self._s_hts, "finished", b"", hlen, hash_alg=self._hash)
             expected = hmac.new(fkey, transcript_before, self._hash).digest()
             if not hmac.compare_digest(expected, msg[4:]):
                 raise TLSError(
-                    "Sunucunun Finished MAC'i uyuşmuyor — handshake transcript'i üzerinde "
-                    "anlaşamadık; bağlantı reddedildi."
+                    "The server's Finished MAC does not match: we do not agree on the handshake "
+                    "transcript; connection refused."
                 )
             self._finish_handshake(events)
 
@@ -800,8 +800,8 @@ class TLSClientConnection:
             # Post-handshake auth desteklenmiyor ve post_handshake_auth extension'ı İLAN EDİLMEZ
             # (RFC 8446 §4.2.6): ilan etmediğimiz bir istek protokol ihlalidir.
             self._seal(b"\x02" + bytes([_mtls.AL_UNEXPECTED_MESSAGE]), CT_ALERT)
-            raise TLSError("unexpected_message: handshake sonrası CertificateRequest — "
-                           "post_handshake_auth ilan edilmedi (RFC 8446 §4.6.2).")
+            raise TLSError("unexpected_message: CertificateRequest after the handshake: "
+                           "post_handshake_auth was not announced (RFC 8446 §4.6.2).")
         elif hs_type == HS_KEY_UPDATE:
             try:
                 requested = C.parse_key_update(msg)
@@ -814,7 +814,7 @@ class TLSClientConnection:
                 self._rotate_write()
             events.append(KeyUpdateReceived(msg, requested))
         else:
-            raise TLSError(f"unexpected_message: handshake sonrası hs_type={hs_type}")
+            raise TLSError(f"unexpected_message: hs_type={hs_type} after the handshake")
 
     def _rotate_read(self) -> None:
         s = C.next_traffic_secret(self._read.secret, self._hash)
