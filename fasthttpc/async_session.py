@@ -17,9 +17,10 @@ from . import _api
 from ._api import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                    ParamsArg, ProxyArg, TimeoutArg)
 from ._body import StreamingBody
-from .exceptions import (ConnectTimeout, NetworkError, PoolTimeout, ProtocolError, ProxyError, TLSError,
+from .exceptions import (ConnectTimeout, ECHError, NetworkError, PoolTimeout, ProtocolError, ProxyError, TLSError,
                          TooManyRedirects, TotalTimeout, UnrewindableBodyError, raise_translated,
                          translate)
+from .security.ech import ECH, ECHPolicy
 from .auth import resolve_auth, netrc_credentials, BasicAuth
 
 logger = get_logger("async")
@@ -357,8 +358,7 @@ class AsyncSession:
     Parametreler senkron :class:`~fasthttpc.session.Session` ile aynıdır
     (``resolver`` dahil); sıra farkı: ``timeout`` ve ``max_redirects``
     ``max_connections``'tan önce gelir (isimle çağırın). ``max_connections``
-    burada TOPLAM eşzamanlı bağlantıdır (varsayılan 100). ``impersonate=None``
-    stdlib ``ssl`` kullanır (yalnızca HTTP/1.1, ``cert=`` yok).
+    burada TOPLAM eşzamanlı bağlantıdır (varsayılan 100).
 
     Kullanım:
         async with AsyncSession(impersonate="chrome_131") as session:
@@ -396,6 +396,7 @@ class AsyncSession:
         *,
         cert:            "ClientCert | str | os.PathLike[str] | tuple[Any, ...] | None" = None,
         base_url:        "str | URL"     = "",
+        ech:             "bool | str | ECH | None" = None,
     ) -> None:
         # Eski sunucu uyumluluk modu (bkz. Session ve security/tls12_legacy.py); varsayılan False.
         from .security.tls12_legacy import normalize_legacy
@@ -459,6 +460,7 @@ class AsyncSession:
         self._h3: "AsyncHttp3 | None" = None
         from .http3.options import Http3Options
         _h3opts = Http3Options.from_value(http3)
+        self._ech = ECHPolicy.from_option(ech, resolver=resolver, impersonate=impersonate, http3=http3)
         if _h3opts is not None and self.client_cert is not None:
             # HTTP/3 yolu istemci sertifikası (mTLS) göndermez: cert= varken h3 KULLANILMAZ
             # (aksi halde istek sertifikasız bir QUIC bağlantısıyla gidebilirdi).
@@ -646,6 +648,8 @@ class AsyncSession:
         """
         connect_to = self._tmo().connect
         sni = host
+        if self._ech is not None and not tls:
+            self._ech.check_scheme("http", host)
         if proxy is None and self.resolver is not None:
             host = await B.wait_for(self._resolve(host), connect_to)   # DoH: TCP IP'ye, TLS/SNI özgün ada
 
@@ -664,21 +668,34 @@ class AsyncSession:
                 return reader, writer, ""
             if self.impersonate is not None:
                 kw: dict[str, Any] = {"alpn": list(alpn)} if alpn is not None else {}
-                if self.legacy_tls:
-                    kw["legacy_tls"] = True
-                if proxy is None:
-                    stream = await AsyncTLSStream.connect(
-                        host, port, self.impersonate, server_hostname=sni,
-                        ca_path=self._ca_path, client_cert=self.client_cert, **kw)
-                else:
+
+                async def _open(**ech_kw: Any) -> AsyncTLSStream:
+                    if proxy is None:
+                        return await AsyncTLSStream.connect(
+                            host, port, self.impersonate, server_hostname=sni,
+                            ca_path=self._ca_path, client_cert=self.client_cert, **kw, **ech_kw)
                     reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress)
                     try:
-                        stream = await AsyncTLSStream.negotiate(
+                        return await AsyncTLSStream.negotiate(
                             reader, writer, sni, self.impersonate, ca_path=self._ca_path,
-                            port=port, client_cert=self.client_cert, **kw)   # bilet anahtarı: proxy'nin değil hedefin portu
+                            port=port, client_cert=self.client_cert, **kw, **ech_kw)   # bilet anahtarı: proxy'nin değil hedefin portu
                     except BaseException:
                         writer.close()
                         raise
+
+                if self.legacy_tls:
+                    kw["legacy_tls"] = True
+                if self._ech is None:
+                    stream = await _open()
+                else:
+                    config = await B.run_in_thread(self._ech.config_for, sni, port, proxy is not None)
+                    retried = False
+                    while True:
+                        try:
+                            stream = await _open(ech=config)
+                            break
+                        except ECHError as e:       # yeni bağlantıda sunucunun yapılandırmasıyla
+                            config, retried = self._ech.after_rejection(sni, e, retried), True
                 from .security.tls12_legacy import tls_info as _tls_info
                 self._tls_infos[(sni, port, proxy)] = _tls_info(stream.conn.crypto_state())
                 return stream, stream, stream.conn.alpn
@@ -718,10 +735,12 @@ class AsyncSession:
 
     async def _resolve(self, host: str) -> str:
         """DoH çözücüyle (senkron, thread'de) IP'ye çevirir; hata olursa özgün ad."""
-        resolver = self.resolver
+        resolver = self.resolver if self._ech is None else self._ech.dns(self.resolver)
         assert resolver is not None    # yalnızca resolver verilmişse çağrılır
         try:
             ip: Optional[str] = await B.run_in_thread(resolver.resolve_one, host)
+        except ECHError:               # ech="require": şifresiz DNS'e düşülmez
+            raise
         except Exception as e:
             logger.debug("DoH lookup failed (%s), falling back to the OS resolver: %s", host, e)
             return host

@@ -32,11 +32,13 @@ from ..tls_crafter import (
 )
 from ..security import cert_validator as _cv
 from ..security import session_tickets as _st
+from ..security import ech as _ech
 from ..security import mtls as _mtls
 from ..security.cert_validator import CertificateValidationError
 from ..security.tls_adapter import check_compat_ccs
 from . import _compat as C
 from ..security.alerts import describe_alert
+from ..exceptions import ECHError
 from .errors import TLSError, TLSAlertError
 from .events import (
     Event,
@@ -168,6 +170,10 @@ class TLSClientConnection:
         client_cert: security.client_cert.ClientCert (mTLS). Sunucu CertificateRequest
             gönderirse kullanılır; uygun şema yoksa/verilmediyse boş Certificate gider.
             Kimliği PSK bilet önbelleği anahtarına girer.
+        ech: security.ech.ECHConfig. Verilirse ``host`` yalnızca şifreli iç ClientHello'da
+            gider. Sunucu reddederse el sıkışma ``public_name`` için doğrulanır ve
+            ``ECHError`` (varsa ``retry_configs`` ile) yükselir: bağlantı hiçbir zaman
+            kullanılabilir sayılmaz. Oturum bileti teklif edilmez ve saklanmaz.
     """
 
     def __init__(
@@ -182,6 +188,7 @@ class TLSClientConnection:
         port: Optional[int] = None,
         legacy_tls: bool = False,
         client_cert=None,
+        ech: "Optional[_ech.ECHConfig]" = None,
     ):
         self.host = host
         self._legacy_tls = legacy_tls
@@ -196,6 +203,15 @@ class TLSClientConnection:
         self._imp = impersonator or TLSImpersonator(host, profile=profile, legacy_tls=legacy_tls)
         if alpn is not None:
             self._imp.profile = dict(self._imp.profile, alpn=list(alpn))
+
+        # None: teklif edilmedi; aksi halde ServerHello'da belli olur.
+        self._ech = _ech.ECHOffer(ech) if ech is not None else None
+        self.ech_accepted: Optional[bool] = None
+        self._ech_transcript = b""             # iç ClientHello ile tutulan transcript
+        self._ech_hrr = False                  # HelloRetryRequest ECH'yi onayladı
+        self._ech_retry: Optional[bytes] = None
+        if self._ech is not None:
+            self._imp.ech = self._ech
 
         self.state = ST_IDLE
         self.cipher_suite: Optional[int] = None
@@ -248,7 +264,7 @@ class TLSClientConnection:
         """ClientHello record'unu üretir ve döner (ayrıca tampona koymaz)."""
         if self.state != ST_IDLE:
             raise TLSError("initiate() can be called only once.")
-        if self._cert_validator is None:
+        if self._cert_validator is None and self._ech is None:
             self._ticket_key = _st.resumption_key(
                 self.host, self.port, self.ca_path,
                 *((self._client_cert.identity,) if self._client_cert is not None else ()))
@@ -256,6 +272,8 @@ class TLSClientConnection:
         self._ch1 = record[5:]
         self._session_id = self._ch1[4 + 2 + 32 + 1:4 + 2 + 32 + 1 + self._ch1[4 + 2 + 32]]
         self._transcript = self._ch1
+        if self._ech is not None:
+            self._ech_transcript = self._imp.inner_hello
         self.state = ST_WAIT_SH
         return record
 
@@ -332,6 +350,7 @@ class TLSClientConnection:
             "alpn": self.alpn,
             "peer_certificate": self.peer_certificate,
             "resumed": self.resumed,
+            "ech": bool(self.ech_accepted),
         }
 
     def receive_data(self, data: bytes) -> list[Event]:
@@ -371,7 +390,7 @@ class TLSClientConnection:
                     if rest:
                         events.extend(self._t12_call(self._t12.receive_data, rest))
                     break
-        except TLSError:
+        except (TLSError, ECHError):
             self.state = ST_CLOSED
             raise
         return events
@@ -505,6 +524,8 @@ class TLSClientConnection:
             # Uyumluluk CCS'i yalnızca TLS 1.3'e özgü (RFC 8446 §D.4); TLS 1.2'de CCS ancak
             # istemci uçuşundan sonra geçerlidir (RFC 5246 §7.1).
             raise TLSError("unexpected_message: ChangeCipherSpec received before a TLS 1.2 ServerHello.")
+        if self._ech is not None:
+            self._ech_rejected()
         trailing = bytes(self._hs_buf)        # ServerHello'yla aynı record'daki artık handshake baytları
         self._hs_buf = b""
         try:
@@ -532,6 +553,10 @@ class TLSClientConnection:
             self._sync_t12()
             raise TLSError(str(e)) from e
         self._sync_t12()
+        if self.ech_accepted is False and self.state == ST_CONNECTED:
+            # Sunucu TLS 1.2'de: kimliği public_name ile doğrulandı, ECH'yi kapatmış sayılır.
+            self._t12.close()
+            raise self._ech_error()
         return res
 
     def _sync_t12(self) -> None:
@@ -573,6 +598,8 @@ class TLSClientConnection:
             if sh["selected_group"] != self._hrr["selected_group"]:
                 raise TLSError("illegal_parameter: ServerHello group differs from the one HRR asked for")
 
+        if self._ech is not None:
+            self._check_ech(msg, sh["cipher_suite"])
         self._set_suite(sh["cipher_suite"])
         try:
             psk_accepted = _st.check_psk_selection(
@@ -635,10 +662,68 @@ class TLSClientConnection:
             raise TLSError(str(e)) from e
         self._set_suite(sh["cipher_suite"])
         self._hrr = sh
+        if self._ech is not None:
+            self._check_ech_hrr(msg)
+            if not self._ech_hrr:
+                self._ech_rejected()
         # RFC 8446 §4.4.1: transcript = message_hash(CH1) || HRR || CH2
-        record = retry(group, cookie=sh.get("cookie"))
+        record = (retry(group, cookie=sh.get("cookie")) if self._ech is None else
+                  retry(group, cookie=sh.get("cookie"), ech_accepted=self._ech_hrr))
         self._transcript = C.message_hash(self._hash, self._ch1) + msg + record[5:]
-        self._outbuf += record
+        if self._ech_hrr:
+            self._ech_transcript += self._imp.inner_hello
+        # Uyumluluk kipi (RFC 8446 §D.4): senkron yol ve Chrome gibi CH2'den önce sahte CCS.
+        self._outbuf += b"\x14\x03\x03\x00\x01\x01" + record
+
+    # ------------------------------------------------------------------ ECH (RFC 9849)
+    def _check_ech(self, msg: bytes, suite: int) -> None:
+        """ServerHello.random'un son 8 baytı onaysa sunucu iç ClientHello ile sürüyor (§6.1.4)."""
+        if self.ech_accepted is not None:
+            return                                      # HRR'de zaten reddedilmişti
+        assert self._ech is not None
+        try:
+            hash_alg = C.suite_params(suite)[2]
+        except C.TLSProtocolError as e:
+            raise TLSError(str(e)) from e
+        expected = self._ech.confirmation(
+            "ech accept confirmation",
+            self._ech_transcript + msg[:30] + bytes(8) + msg[38:], hash_alg)
+        if hmac.compare_digest(expected, msg[30:38]):
+            self.ech_accepted = True
+            self._transcript, self._ch1 = self._ech_transcript, self._imp.inner_hello
+        elif self._ech_hrr:
+            raise TLSError("illegal_parameter: server accepted ECH in HelloRetryRequest but not in ServerHello")
+        else:
+            self._ech_rejected()
+
+    def _check_ech_hrr(self, msg: bytes) -> None:
+        assert self._ech is not None
+        found = _ech.extension_data(msg, 4 + 2 + 32 + 1 + msg[38] + 3, _ech.EXT_ECH)
+        if found is None:
+            return
+        at, value = found
+        if len(value) != 8:
+            raise TLSError("decode_error: malformed encrypted_client_hello in HelloRetryRequest")
+        base = C.message_hash(self._hash, self._ech_transcript)
+        expected = self._ech.confirmation("hrr ech accept confirmation",
+                                          base + msg[:at] + bytes(8) + msg[at + 8:], self._hash)
+        if hmac.compare_digest(expected, value):
+            self._ech_hrr = True
+            self._ech_transcript = base + msg           # + ikinci iç ClientHello
+
+    def _ech_rejected(self) -> None:
+        """Dış ClientHello ile sürer: sertifika ``public_name`` için doğrulanır, istemci
+        sertifikası verilmez (§6.1.6, §6.1.7)."""
+        assert self._ech is not None
+        self.ech_accepted = False
+        self.host = self._ech.config.public_name
+        self._client_cert = None
+
+    def _ech_error(self) -> ECHError:
+        e = ECHError("The server rejected Encrypted Client Hello"
+                     + (" and sent a new configuration." if self._ech_retry is not None else "."))
+        e.retry_configs = self._ech_retry
+        return e
 
     def _set_suite(self, suite: int) -> None:
         try:
@@ -664,8 +749,13 @@ class TLSClientConnection:
         if hs_type == HS_ENCRYPTED_EXTENSIONS:
             try:
                 self.alpn = C.check_offered_alpn(msg, self._imp.profile.get("alpn", ()))
+                self._ech_retry = _ech.retry_configs(msg)
             except C.TLSProtocolError as e:
                 raise TLSError(str(e)) from e
+            except ValueError as e:
+                raise TLSError(f"decode_error: malformed retry_configs: {e}") from e
+            if self.ech_accepted and self._ech_retry is not None:
+                raise TLSError("unsupported_extension: server sent retry_configs although it accepted ECH")
             self._send_client_ee = alps_accepted(
                 getattr(self._imp, "alps_advertised", False), msg, self.alpn,
                 self._imp.alps_codepoint)
@@ -781,6 +871,10 @@ class TLSClientConnection:
         self._write = _Direction(c_ats, ck, civ, self.cipher_name)
         self._read = _Direction(s_ats, sk, siv, self.cipher_name)
         self._epoch += 1
+        if self.ech_accepted is False:
+            # Kimliği doğrulanan, aradığımız site değil genel addır: hiçbir veri gönderilmez.
+            self._seal(bytes((2, _ech.ALERT_ECH_REQUIRED)), CT_ALERT)
+            raise self._ech_error()
         self.state = ST_CONNECTED
         events.append(HandshakeComplete(
             cipher_suite=self.cipher_suite, alpn=self.alpn,

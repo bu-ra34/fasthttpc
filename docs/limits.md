@@ -33,6 +33,10 @@
   `handshake_failure: Server did not accept Extended Master Secret (RFC 7627)`;
   it comes before the certificate check, so such a server never reports a
   certificate error.
+- ECH (`ech=`) is off by default, needs a browser profile and does not work with
+  HTTP/3; see [its limits](features/ech.md#limits). Without `ech=` the profiles send
+  only the meaningless ECH extension that browsers send (GREASE), and the site name
+  is in the clear.
 - No post-handshake client authentication (TLS 1.3 `post_handshake_auth`).
 
 ## HTTP

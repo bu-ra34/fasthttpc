@@ -1373,6 +1373,10 @@ class WebSocketConnection:
         read_timeout = getattr(tmo, "read_timeout", tmo)
         write_timeout = getattr(tmo, "write_timeout", read_timeout)
 
+        ech = getattr(session, "_ech", None)
+        if ech is not None:
+            ech.check_scheme("wss" if use_tls else "ws", u.host)
+
         connecting = True
         try:
             conn = session.pool.acquire(u)
@@ -1380,7 +1384,10 @@ class WebSocketConnection:
             raise_translated(e, connecting)
         try:
             if use_tls:
-                if not conn.tls_established:
+                if not conn.tls_established and ech is not None:
+                    conn.socket = session._open_tls(conn, u.host, u.port, alpn=["http/1.1"])
+                    conn.tls_established = True
+                elif not conn.tls_established:
                     if session.impersonate is None:
                         from ..security.openssl import negotiate
                     else:

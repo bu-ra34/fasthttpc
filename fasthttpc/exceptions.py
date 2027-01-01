@@ -124,6 +124,15 @@ class CertificateError(TLSError):
     """Sunucu sertifikası doğrulanamadı; asla yeniden denenmez."""
 
 
+class ECHError(TLSError):
+    """Encrypted Client Hello kullanılamadı ya da sunucu reddetti (``Session(ech=...)``).
+
+    ``retry_configs``: sunucunun kimliği doğrulanmış yanıtında gönderdiği yeni
+    yapılandırma; ``None``: göndermedi."""
+
+    retry_configs: "bytes | None" = None
+
+
 class ProtocolError(NetworkError):
     """Sunucu HTTP kurallarına aykırı davrandı (bozuk çerçeve, RST_STREAM, GOAWAY ...)."""
 

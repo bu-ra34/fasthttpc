@@ -18,7 +18,8 @@ HTTPError
     │   ├── ConnectError            DNS, TCP or TLS failed
     │   │   ├── ProxyError
     │   │   └── TLSError
-    │   │       └── CertificateError   the server certificate was not accepted
+    │   │       ├── CertificateError   the server certificate was not accepted
+    │   │       └── ECHError           ech= could not be used, or the server rejected it
     │   └── ProtocolError           the server broke HTTP, HTTP/2 or WebSocket rules
     ├── TooManyRedirects            (ConnectionError)
     ├── InvalidURL                  (ValueError)

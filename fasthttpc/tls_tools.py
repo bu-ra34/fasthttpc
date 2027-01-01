@@ -7,7 +7,6 @@ FAZ 3 — TLS Derinliği
 17. TLS Davranış Kaydedici + sunucu fingerprint DB
 18. ClientHello Entropy Skoru
 19. TLS Session Resumption — 0-RTT (ticket cache entegrasyonu)
-20. Encrypted Client Hello (ECH) — altyapı + stub
 21. TLS Record Zamanlama Analizi
 """
 from __future__ import annotations
@@ -455,75 +454,6 @@ class SessionResumptionManager:
         with self._lock:
             return len(self._tickets)
 
-
-                                                                               
-                                            
-                                                                               
-
-class ECHManager:
-    """
-    Encrypted Client Hello (RFC 9258 taslak) altyapısı.
-    
-    ECH: ClientHello'nun gizli kısmını (SNI dahil) sunucu public key ile şifreler.
-    Ağ seviyesinde SNI gizliliği sağlar.
-    
-    NOT: Tam ECH implementasyonu HPKE (Hybrid Public Key Encryption) gerektirir.
-    Bu sınıf: ECH availability tespiti, config parsing ve extension stub sunar.
-    Gerçek şifreleme python-hpke veya harici kütüphane ile tamamlanır.
-    """
-    ECH_EXT_TYPE = 0xFE0D
-
-    @staticmethod
-    def build_outer_sni(public_name: str) -> bytes:
-        """
-        ECH outer ClientHello için SNI extension.
-        Gerçek hedef SNI yerine ECH public_name kullanılır.
-        """
-        host = public_name.encode("ascii")
-        sni_entry = struct.pack("!BH", 0, len(host)) + host
-        sni_list  = struct.pack("!H", len(sni_entry)) + sni_entry
-        return struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
-
-    @staticmethod
-    def parse_ech_config(config_bytes: bytes) -> dict:
-        """
-        DNS HTTPS record'dan alınan ECH config'i parse eder.
-        Döner: {version, config_id, kem_id, public_key, cipher_suites, max_name_len, public_name}
-        """
-        if len(config_bytes) < 8:
-            return {}
-        try:
-            version   = struct.unpack("!H", config_bytes[0:2])[0]
-            length    = struct.unpack("!H", config_bytes[2:4])[0]
-            config_id = config_bytes[4]
-            kem_id    = struct.unpack("!H", config_bytes[5:7])[0]
-            pk_len    = struct.unpack("!H", config_bytes[7:9])[0]
-            pk        = config_bytes[9:9 + pk_len]
-            return {
-                "version":    hex(version),
-                "config_id":  config_id,
-                "kem_id":     kem_id,                                              
-                "public_key": pk.hex(),
-                "supported":  kem_id == 0x0020,                        
-            }
-        except Exception:
-            return {}
-
-    @staticmethod
-    def build_grease_ech() -> bytes:
-        """
-        GREASE ECH extension — gerçek ECH yoksa bile tarayıcı davranışını taklit eder.
-        Sunucu bunu görmezden gelir ama parmak izi doğal görünür.
-        """
-        payload = os.urandom(128)                      
-        return struct.pack("!HH", ECHManager.ECH_EXT_TYPE, len(payload)) + payload
-
-
-                                                                               
-                                  
-                                                                               
-
-@dataclass
 class TLSTimingRecord:
     """Tek bir TLS handshake için zamanlama ölçümleri."""
     host:            str
