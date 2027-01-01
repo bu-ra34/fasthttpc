@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import netrc as _netrc
 import os
@@ -326,15 +327,22 @@ def _parsed_netrc(path: str, st: os.stat_result) -> "_netrc.netrc":
     return parsed
 
 
+_HOME_VARS = ("HOME",) if os.name != "nt" else ("USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+
+
+@functools.lru_cache(maxsize=16)
+def _netrc_paths(netrc: "Optional[str]", *_home: "Optional[str]") -> "tuple[str, ...]":
+    """Bakılacak dosyalar; anahtarın kalanı ``expanduser``'ın baktığı ortam değişkenleridir."""
+    return tuple(os.path.expanduser(p) for p in ([netrc] if netrc else ["~/.netrc", "~/_netrc"]))
+
+
 def netrc_credentials(host: str) -> "Optional[tuple[str, str]]":
     """``NETRC`` ortam değişkeni, ``~/.netrc`` ya da ``~/_netrc``'den ``(login, parola)``.
 
     requests gibi bozuk/okunamayan dosya sessizce yok sayılır.
     """
-    candidates = [os.environ["NETRC"]] if os.environ.get("NETRC") else [
-        os.path.join("~", f) for f in (".netrc", "_netrc")]
-    for cand in candidates:
-        path = os.path.expanduser(cand)
+    env = os.environ
+    for path in _netrc_paths(env.get("NETRC"), *map(env.get, _HOME_VARS)):
         try:
             st = os.stat(path)
         except OSError:

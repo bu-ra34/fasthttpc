@@ -31,6 +31,8 @@ class Request:
         self.stream: Optional[StreamingBody] = None
         self.timeout: "Timeout | None" = None   # gönderim sırasında etkin Timeout (transport/hook'lar okuyabilir)
 
+        if data is None and json is None and files is None:
+            return                              # gövdesiz istek: kodlanacak bir şey yok
         hdrs: dict[str, Any] = dict(self.headers.items())
         encoded = encode_body(data, json, files, hdrs, allow_async=True)
         ct = hdrs.get("Content-Type")

@@ -27,11 +27,12 @@ logger = get_logger("async")
 import time
 import threading
 from dataclasses import dataclass
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Iterable, Optional, Union
 from urllib.parse import urlsplit
 from .models.urls     import URL
-from .models.headers  import Headers, check_header_field, check_request_line
-from .fingerprint     import PLAIN, drop_h2_only_defaults, merge_default_headers, order_h1
+from .models.headers  import Headers, check_headers, check_request_line
+from .fingerprint     import PLAIN, h1_header_list, request_headers
 from .models.response import AsyncBodyStream, Response
 from .metrics         import RequestMetrics
 from .cache           import CacheEntry, CacheExchange, ResponseCache, serve
@@ -201,7 +202,7 @@ class _StaleConn(Exception):
 async def _drain(writer: Any, write: Optional[float]) -> None:
     """``writer.drain()``; ``Timeout.write`` dolarsa :class:`WriteTimeout`."""
     try:
-        await B.wait_for(writer.drain(), write)
+        await B.wait_ready(writer.drain(), write)
     except (TimeoutError, asyncio.TimeoutError):
         raise write_timeout_error(write) from None
 
@@ -964,7 +965,7 @@ class AsyncSession:
         return conn
 
     async def _timed_exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
-                              req_headers: "dict[str, str]", raw_body: Body,
+                              req_headers: Headers, raw_body: Body,
                               metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """:meth:`_exchange` + ``Timeout.total`` (istek başına toplam süre sınırı).
 
@@ -996,7 +997,7 @@ class AsyncSession:
                 f"The request exceeded the total time limit (Timeout.total={total} s).") from None
 
     async def _exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
-                        req_headers: "dict[str, str]", raw_body: Body,
+                        req_headers: Headers, raw_body: Body,
                         metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """Bağlantıyı bulur/kurar ve isteği h2 veya HTTP/1.1 ile yapar.
 
@@ -1005,8 +1006,7 @@ class AsyncSession:
         # Telde yazılmadan (bağlantı açılmadan) ÖNCE: CR/LF/NUL içeren başlık ya da
         # bozuk metot/hedef, HTTP/1.1'de istek enjeksiyonuna yol açar (h2/h3'te malformed).
         check_request_line(method, u.raw_path.decode("latin-1"))
-        for k, v in req_headers.items():
-            check_header_field(k, str(v))
+        check_headers(req_headers)
         if (self._h3 is not None and u.scheme == "https"     # h3 yalnızca https
                 and not isinstance(raw_body, StreamingBody)):  # akış: _raw_request belleğe aldı
             if proxy is not None or (self._rotator is not None and not self._direct()):
@@ -1016,8 +1016,7 @@ class AsyncSession:
                 t = self._tmo()      # istek düzeyi timeout= dahil
                 r3 = await self._h3.exchange(
                     u.host, u.port, method, u.raw_path.decode("latin-1"),
-                    [(k.lower(), str(v)) for k, v in req_headers.items()
-                     if k.lower() not in self._H2_SKIP],
+                    req_headers._wire(self._H2_SKIP),
                     raw_body, t.total if t.total is not None else t.read_timeout)
                 if r3 is not None:
                     if metrics:
@@ -1087,10 +1086,9 @@ class AsyncSession:
                           "transfer-encoding", "upgrade"})
 
     async def _h2_exchange(self, conn: AsyncHttp2Connection, method: str, u: URL,
-                           req_headers: "dict[str, str]", raw_body: Body,
+                           req_headers: Headers, raw_body: Body,
                            metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
-        h2_headers = [(k.lower(), str(v)) for k, v in req_headers.items()
-                      if k.lower() not in self._H2_SKIP]
+        h2_headers = req_headers._wire(self._H2_SKIP)
         host = f"[{u.host}]" if ":" in u.host else u.host
         authority = host if u.port == 443 else f"{host}:{u.port}"
         if metrics:
@@ -1144,10 +1142,14 @@ class AsyncSession:
         Eksik gövde ConnectionResetError'dır. ``artakalan_bayt`` > 0 ise bağlantıda
         yanıta ait olmayan veri var demektir (bağlantı yeniden kullanılmamalı).
         """
+        if framing.kind == "length" and framing.length is not None and not framing.codings \
+                and len(first) >= framing.length:
+            return first[:framing.length], len(first) - framing.length     # başlıklarla birlikte geldi
         state = _BodyState()
-        parts = [c async for c in AsyncSession._h1_iter_body(
-            reader, framing, first, read_to, state, max_size=max_size)]
-        return b"".join(parts), state.extra
+        out = BytesIO()
+        async for c in AsyncSession._h1_iter_body(reader, framing, first, read_to, state, max_size=max_size):
+            out.write(c)
+        return out.getvalue(), state.extra
 
     @staticmethod
     def _h1_iter_body(reader: Any, framing: BodyFraming, first: bytes,
@@ -1184,7 +1186,7 @@ class AsyncSession:
         bağlantı-kapanışlı (eof) gövdede 2 sn sessizlik gövdenin sonu sayılır
         (eski HTTP/1.0 davranışı); akışta okuma zaman aşımı hata olur."""
         async def more() -> bytes:
-            data: bytes = await B.wait_for(reader.read(65536), timeout=read_to)
+            data: bytes = await B.wait_ready(reader.read(65536), read_to)
             return data
 
         if framing.kind == "none":
@@ -1242,21 +1244,19 @@ class AsyncSession:
         if framing.kind == "length":
             n = framing.length
             got = 0
+            data = first
             while True:
-                if buf:
-                    piece = bytes(buf[:n - got])
+                if data:
+                    piece = bytes(data[:n - got])           # tamamı gövdeyse kopyalanmaz
                     got += len(piece)
-                    if len(buf) > len(piece):
-                        state.extra = len(buf) - len(piece)
-                    buf.clear()
+                    state.extra = len(data) - len(piece)
                     if piece:
                         yield piece
                 if got >= n:
                     return
-                c = await more()
-                if not c:
+                data = await more()
+                if not data:
                     raise ConnectionResetError(f"Incomplete response body: received {got}/{n} bytes.")
-                buf.extend(c)
 
         if buf:
             yield bytes(buf)
@@ -1298,7 +1298,7 @@ class AsyncSession:
         return sent
 
     async def _h1_exchange(self, opened: "_Opened", method: str, u: URL,
-                           req_headers: "dict[str, str]", raw_body: Body,
+                           req_headers: Headers, raw_body: Body,
                            metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """Bağlantıda tek HTTP/1.1 isteği. Bağlantı yeniden kullanılabilirse havuza
         döner; aksi halde (Connection: close, HTTP/1.0, eof çerçeveli gövde, hata,
@@ -1314,23 +1314,19 @@ class AsyncSession:
             fwd = opened.forward_proxy
             if fwd is not None:          # http:// + HTTP proxy: mutlak biçim (CONNECT yok)
                 target = absolute_form(u.host, u.port, target)
-            req_line = f"{method} {target} HTTP/1.1\r\n"
-            pairs = order_h1(self.impersonate, drop_h2_only_defaults(
-                self.impersonate, list(req_headers.items())))
-            if fwd is not None and not any(k.lower() == "proxy-authorization" for k, _ in pairs):
-                pairs += forward_proxy_headers(fwd)
-            for k, v in pairs:
-                req_line += f"{k}: {v}\r\n"
-            req_line += "\r\n"
+            pairs = h1_header_list(self.impersonate, req_headers)
+            if fwd is not None and "proxy-authorization" not in req_headers:
+                pairs += [(k.encode("latin-1"), v.encode("latin-1")) for k, v in forward_proxy_headers(fwd)]
+            head = b"\r\n".join([f"{method} {target} HTTP/1.1".encode("latin-1"),
+                                 *[b"%b: %b" % kv for kv in pairs], b"", b""])
             if isinstance(raw_body, StreamingBody):
-                chunked = any(k.lower() == "transfer-encoding" and "chunked" in str(v).lower()
-                              for k, v in req_headers.items())
-                n_sent = await self._send_h1_stream(writer, req_line.encode("latin-1"),
+                chunked = "chunked" in req_headers.get("transfer-encoding", "").lower()
+                n_sent = await self._send_h1_stream(writer, head,
                                                     raw_body, chunked)
                 if metrics:
                     metrics.bytes_sent = n_sent
             else:
-                raw_request = req_line.encode("latin-1") + (raw_body or b"")
+                raw_request = head + (raw_body or b"")
                 if metrics:
                     metrics.bytes_sent = len(raw_request)
 
@@ -1371,8 +1367,7 @@ class AsyncSession:
                 framing.kind == "length" and framing.length == 0)
             if streamable:
                 conn_tokens = {t.strip() for t in resp_headers.get("connection", "").lower().split(",")}
-                req_close = any(k.lower() == "connection" and "close" in str(v).lower()
-                                for k, v in req_headers.items())
+                req_close = "close" in req_headers.get("connection", "").lower()
                 reusable = (
                     status_code != 101 and not req_close and "close" not in conn_tokens
                     and (not http10 or "keep-alive" in conn_tokens) and not no_reuse)
@@ -1388,8 +1383,7 @@ class AsyncSession:
                 reader, framing, first_body_chunk, read_to, max_size)
 
             conn_tokens = {t.strip() for t in resp_headers.get("connection", "").lower().split(",")}
-            req_close = any(k.lower() == "connection" and "close" in str(v).lower()
-                            for k, v in req_headers.items())
+            req_close = "close" in req_headers.get("connection", "").lower()
             reusable = (
                 status_code != 101 and extra == 0 and not req_close
                 and "close" not in conn_tokens
@@ -1443,23 +1437,23 @@ class AsyncSession:
 
         # Profilin tarayıcı başlıkları (User-Agent, Accept-Encoding, sec-ch-ua...)
         # + kullanıcı başlıkları (geçersiz kılar); büyük/küçük harf duyarsız.
-        hh = Headers(merge_default_headers(self.impersonate, req_dict.get("headers") or {}))
-        if "host" not in hh:
-            hh["Host"] = authority(u.host, u.port, u.scheme)
-        if "connection" not in hh:
-            hh["Connection"] = "keep-alive"
-        req_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in hh.raw}
+        req_headers = request_headers(self.impersonate, req_dict.get("headers"))
+        if "host" not in req_headers:
+            req_headers["Host"] = authority(u.host, u.port, u.scheme)
+        if "connection" not in req_headers:
+            req_headers["Connection"] = "keep-alive"
         cookie_header = self._cookie_header(u)
-        if cookie_header and not any(k.lower() == "cookie" for k in req_headers):
+        if cookie_header and "cookie" not in req_headers:
             req_headers["Cookie"] = cookie_header
 
         cx: "Optional[CacheExchange]" = None
         if self._cache is not None:
-            cx = CacheExchange(self._cache, str(url), method, Headers(req_headers), stream)
+            cx = CacheExchange(self._cache, str(url), method, req_headers, stream)
             if cx.hit is not None:                     # taze: ağa çıkılmaz
                 return await self._run_response_hooks(
                     self._from_cache(cx.hit, url, metrics))
-            req_headers.update(cx.conditional)
+            for name, value in cx.conditional.items():
+                req_headers[name] = value
 
         raw_body: Body = req_dict.get("body") or b""
         if isinstance(raw_body, StreamingBody) and self._h3_may_try(u, proxy_cfg):
@@ -1468,8 +1462,9 @@ class AsyncSession:
             raw_body = await raw_body.aread()
         if isinstance(raw_body, StreamingBody):
             # Çerçeve: uzunluk biliniyorsa Content-Length, yoksa chunked (h2'de başlık düşer).
-            req_headers = {k: v for k, v in req_headers.items()
-                           if k.lower() not in ("content-length", "transfer-encoding")}
+            for name in ("content-length", "transfer-encoding"):
+                if name in req_headers:
+                    del req_headers[name]
             if raw_body.length is not None:
                 req_headers["Content-Length"] = str(raw_body.length)
             else:
@@ -1985,7 +1980,7 @@ class _Duplex:
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.read = reader.read
-        self.write, self.drain = writer.write, writer.drain
+        self.write, self.writelines, self.drain = writer.write, writer.writelines, writer.drain
         self.close, self.wait_closed = writer.close, writer.wait_closed
 
 

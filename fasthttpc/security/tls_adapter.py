@@ -22,7 +22,7 @@ import struct
 import socket
 import hashlib
 import hmac
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Optional
 
 from ..crypto_math import (
     PureCryptoEngine,
@@ -413,6 +413,7 @@ class EncryptedSocket:
         # dilimleyerek yeni bytes üretmek büyük indirmelerde O(n^2) kopyalamaya yol açıyordu.
         self.read_buffer = bytearray()
         self._rbuf_off = 0
+        self._recv_size = self._RECV_SIZE
         # AEAD nesneleri anahtar başına bir kez kurulur (OpenSSL context kurulumu
         # record başına tekrarlanmaz). Anahtar bytes'ı önbellek anahtarı olduğundan
         # anahtar değişince (handshake->app, KeyUpdate) otomatik olarak yeni nesne oluşur.
@@ -442,15 +443,18 @@ class EncryptedSocket:
     # Tek recv() ile istenen en fazla bayt. 16 KiB, tam boy bir record'u (16 KiB + 22)
     # bile İKİ sistem çağrısına bölüyordu; 64 KiB ~4 record'u tek çağrıda alır. Tampon
     # yine de sınırlı kalır (bkz. _read_raw_record'daki sıkıştırma).
+    # Tampon dolu dönüyorsa (büyük gövde) sonraki okuma daha büyük istenir.
     _RECV_SIZE = 65536
+    _RECV_BULK = 131072
 
     def _fill(self, need: int, eof_msg: str) -> None:
         """Tamponda okunmamış en az `need` bayt olana kadar soketten okur."""
         buf = self.read_buffer
         while len(buf) - self._rbuf_off < need:
-            chunk = self.raw_socket.recv(self._RECV_SIZE)
+            chunk = self.raw_socket.recv(self._recv_size)
             if not chunk:
                 raise ConnectionResetError(eof_msg)
+            self._recv_size = self._RECV_BULK if len(chunk) >= self._RECV_SIZE else self._RECV_SIZE
             buf += chunk
 
     def record_ready(self) -> bool:
@@ -459,28 +463,36 @@ class EncryptedSocket:
         n = len(buf) - off
         return n >= 5 and n >= 5 + ((buf[off + 3] << 8) | buf[off + 4])
 
-    def _read_raw_record(self) -> tuple[int, bytes, bytes]:
-        """Telden bir ham TLS record'u okur: (rec_type, 5 baytlık header, payload)."""
-        self._fill(5, "Connection lost while waiting for an encrypted TLS record!")
-        off = self._rbuf_off
-        buf = self.read_buffer
+    def _open_buffered(self) -> Optional[bytes]:
+        """Hızlı yol: tamponda hazır, dolgusuz uygulama verisi kaydını kopyalamadan çözer.
+        Başka her durumda (eksik, el sıkışma, alert, sınır aşımı) hiçbir şey tüketmeden ``None``."""
+        buf, off = self.read_buffer, self._rbuf_off
+        n = len(buf) - off
+        if n < 5 or buf[off] != 23 or self._post_hs_buffer:
+            return None
+        end = off + 5 + ((buf[off + 3] << 8) | buf[off + 4])
+        state = self.state
+        if end > len(buf) or not 17 < end - off - 5 <= MAX_CIPHERTEXT or not state.get("using_app_keys"):
+            return None
+        seq = state["app_server_seq_num"]
+        if seq > _MAX_SEQ_NUM or not state.get("is_tls13"):
+            return None
+        cipher = self._cipher(state["app_server_write_key"])[0]
         with memoryview(buf) as mv:
-            record_header = mv[off:off + 5].tobytes()
-        rec_type = record_header[0]
-        rec_len = (record_header[3] << 8) | record_header[4]
-        if rec_len > MAX_CIPHERTEXT:
-            self.close()
-            raise TLSProtocolError(
-                f"record_overflow: TLS record length {rec_len} > {MAX_CIPHERTEXT} (2^14+256)."
-            )
+            head = mv[off:off + 5].tobytes()
+            with mv[off + 5:end] as body:
+                try:
+                    pt = cipher.open(_nonce(state["app_server_write_iv"], seq), body, head)
+                except ValueError:
+                    return None                 # hatayı yavaş yol verir
+        if pt[-1] != 23 or len(pt) > MAX_PLAINTEXT + 1:
+            return None
+        state["app_server_seq_num"] = seq + 1
+        self._consume(end)
+        return pt[:-1]
 
-        self._fill(5 + rec_len, "Connection lost while reading a TLS record body.")
-        off = self._rbuf_off
-        # memoryview üzerinden TEK kopya (bytearray dilimi + bytes() iki kopyaydı).
-        # Görünüm, tampon yeniden boyutlanmadan önce bırakılır.
-        with memoryview(self.read_buffer) as mv:
-            payload = mv[off + 5:off + 5 + rec_len].tobytes()
-        off += 5 + rec_len
+    def _consume(self, off: int) -> None:
+        """Tamponun ``off``'a kadarı okundu."""
         if off == len(self.read_buffer):
             self.read_buffer.clear()
             off = 0
@@ -489,7 +501,30 @@ class EncryptedSocket:
             del self.read_buffer[:off]
             off = 0
         self._rbuf_off = off
-        return rec_type, record_header, payload
+
+    def _await_record(self) -> int:
+        """Tamponda baştan sona bir record olana kadar okur; yükünün uzunluğu."""
+        self._fill(5, "Connection lost while waiting for an encrypted TLS record!")
+        buf, off = self.read_buffer, self._rbuf_off
+        rec_len = (buf[off + 3] << 8) | buf[off + 4]
+        if rec_len > MAX_CIPHERTEXT:
+            self.close()
+            raise TLSProtocolError(
+                f"record_overflow: TLS record length {rec_len} > {MAX_CIPHERTEXT} (2^14+256)."
+            )
+        self._fill(5 + rec_len, "Connection lost while reading a TLS record body.")
+        return rec_len
+
+    def _read_raw_record(self) -> tuple[int, bytes, bytes]:
+        """Telden bir ham TLS record'u okur: (rec_type, 5 baytlık header, payload)."""
+        end = self._rbuf_off + 5 + self._await_record()
+        off = self._rbuf_off
+        # Görünüm, tampon yeniden boyutlanmadan önce bırakılır.
+        with memoryview(self.read_buffer) as mv:
+            record_header = mv[off:off + 5].tobytes()
+            payload = mv[off + 5:end].tobytes()
+        self._consume(end)
+        return record_header[0], record_header, payload
 
     def send_record(self, data: bytes, content_type: int = 0x17, use_app_keys: bool = True) -> None:
         if not self.state.get("is_tls13"):
@@ -547,6 +582,10 @@ class EncryptedSocket:
         application verisi beklerken handshake record'ları burada yutulmalıdır.
         """
         while True:
+            self._await_record()
+            data = self._open_buffered()
+            if data is not None:
+                return data, 23
             rec_type, record_header, payload = self._read_raw_record()
 
             if rec_type == 20:  # change_cipher_spec — TLS 1.3 uyumluluk CCS'i (RFC 8446 §5, §D.4)

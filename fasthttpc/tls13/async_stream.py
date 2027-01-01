@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from .. import _backend as B
 from ..security.alerts import describe_alert
@@ -131,7 +131,12 @@ class AsyncTLSStream:
                 self._eof = True
                 break
             if ctype == 23:
+                more = self._records.pop_data()
+                if content and more is None and (n is None or n < 0 or len(content) <= n):
+                    return content    # tek record: tampona uğramadan (boş record EOF değildir)
                 self._appbuf += content
+                if more is not None:
+                    self._appbuf += more
             elif ctype == 21:
                 self._eof = True
                 if content[1:2] != b"\x00":
@@ -158,6 +163,12 @@ class AsyncTLSStream:
 
     def write(self, data: bytes) -> None:
         self.conn.send_record(data, 0x17)
+        self.writer.write(self.conn.data_to_send())
+
+    def writelines(self, parts: "Iterable[bytes]") -> None:
+        """Her parça kendi record'unda, hepsi tek gönderimde."""
+        for data in parts:
+            self.conn.send_record(data, 0x17)
         self.writer.write(self.conn.data_to_send())
 
     async def drain(self) -> None:

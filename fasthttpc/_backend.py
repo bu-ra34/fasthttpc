@@ -113,6 +113,42 @@ async def wait_for(aw: Awaitable, timeout: Optional[float]) -> Any:
         raise asyncio.TimeoutError(*e.args) from None
 
 
+class _Started:
+    """İlk adımı atılmış coroutine'in kalanı (``first``: o adımda beklemeye verdiği nesne)."""
+
+    def __init__(self, coro: Any, first: Any):
+        self._coro, self._first = coro, first
+
+    def __await__(self):
+        coro, pending = self._coro, self._first
+        while True:
+            try:
+                sent = yield pending
+            except GeneratorExit:
+                coro.close()
+                raise
+            except BaseException as e:  # noqa: BLE001 - iptal dahil her şey içeriye iletilir
+                step, arg = coro.throw, e
+            else:
+                step, arg = coro.send, sent
+            try:
+                pending = step(arg)
+            except StopIteration as done:
+                return done.value
+
+
+async def wait_ready(coro: Any, timeout: Optional[float]) -> Any:
+    """:func:`wait_for`, çoğu kez hiç beklemeden biten coroutine için (ör. tamponu dolmamış
+    bağlantıda ``drain``): zamanlayıcı ancak gerçekten beklenecekse kurulur."""
+    if _is_trio():
+        return await wait_for(coro, timeout)
+    try:
+        first = coro.send(None)
+    except StopIteration as done:
+        return done.value
+    return await wait_for(_Started(coro, first), timeout)
+
+
 # --------------------------------------------------------------------- ilkeller
 def Lock() -> "AbstractAsyncContextManager[Any]":
     """asyncio.Lock ya da (trio altında) anyio.Lock; ikisi de ``async with`` ile kullanılır."""
@@ -197,8 +233,25 @@ async def wait_future(fut, timeout: Optional[float]) -> bool:
     """``fut`` tamamlanana ya da ``timeout`` dolana kadar bekler (zaman aşımı
     istisna ATMAZ); tamamlandıysa True."""
     if not _is_trio():
-        done, _ = await asyncio.wait({fut}, timeout=timeout)
-        return bool(done)
+        if fut.done():
+            return True
+        # asyncio.wait({fut}, timeout) ile aynı: görev iptal edilirse ``fut`` iptal OLMAZ.
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def wake(*_: Any) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        timer = None if timeout is None else loop.call_later(timeout, wake)
+        fut.add_done_callback(wake)
+        try:
+            await waiter
+        finally:
+            if timer is not None:
+                timer.cancel()
+            fut.remove_done_callback(wake)
+        return bool(fut.done())
     if fut.done():
         return True
     anyio = _anyio()

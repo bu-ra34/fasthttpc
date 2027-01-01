@@ -380,8 +380,15 @@ class TLSClientConnection:
                 # memoryview ile tek kopya (bytearray dilimi + bytes() iki kopyaydı).
                 with memoryview(self._inbuf) as mv:
                     header = mv[:5].tobytes()
-                    payload = mv[5:5 + rlen].tobytes()
+                    if rtype == CT_APPLICATION_DATA and self.state == ST_CONNECTED and rlen >= 17:
+                        with mv[5:5 + rlen] as body:                # kopyasız: tampondan çözülür
+                            opened: Optional[bytes] = self._read.open(body, header)
+                    else:
+                        opened, payload = None, mv[5:5 + rlen].tobytes()
                 del self._inbuf[:5 + rlen]          # baştan silme CPython'da O(1) (ob_start)
+                if opened is not None:
+                    self._handle_plaintext(opened, events)
+                    continue
                 self._handle_record(rtype, header, payload, events)
                 if self._t12 is not None:
                     # ServerHello TLS 1.2 seçti: kalan baytlar TLS 1.2 çekirdeğinindir.
@@ -433,7 +440,10 @@ class TLSClientConnection:
         if len(payload) < 17:
             raise TLSError("TLS record is too short for the AEAD tag, corrupted data.")
 
-        pt = self._read.open(payload, header)
+        self._handle_plaintext(self._read.open(payload, header), events)
+
+    def _handle_plaintext(self, pt: bytes, events: list) -> None:
+        """Çözülmüş TLSInnerPlaintext: içerik || tür || sıfır dolgu."""
         # Sondaki sıfır padding C hızında atılır (bayt bayt Python döngüsü yerine).
         stripped = pt.rstrip(b"\x00")
         if not stripped:

@@ -1,5 +1,6 @@
                              
-from collections.abc import Mapping, MutableMapping
+from collections.abc import ItemsView, Mapping, MutableMapping, ValuesView
+import functools
 import re
 import typing
 
@@ -17,6 +18,8 @@ _HDR_ENCODING = "latin-1"
 # HTTP/2-3 pseudo-header'ları (":method" vb.) tek ':' önekiyle izinlidir.
 _TOKEN_RE = re.compile(r"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _BAD_VALUE_RE = re.compile(r"[\r\n\x00]")
+_TOKEN_BYTES_RE = re.compile(rb"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_BAD_BYTES_RE = re.compile(rb"[\r\n\x00]")
 _BAD_TARGET_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -33,6 +36,49 @@ def check_header_field(name: "str | bytes", value: "str | bytes") -> None:
         raise ValueError(f"Invalid HTTP header name: {n!r}")
     if _BAD_VALUE_RE.search(v):
         raise ValueError(f"HTTP header value must not contain CR/LF/NUL ({n!r}): {v!r}")
+
+
+@functools.lru_cache(maxsize=1024)
+def _valid_name(name: bytes) -> bool:
+    return _TOKEN_BYTES_RE.match(name) is not None
+
+
+def check_headers(headers: "Headers") -> None:
+    """Bütün giden başlıklar için :func:`check_header_field`; olağan durumda tek arama."""
+    lst = headers._list
+    if all([_valid_name(k) for k, _, _ in lst]) and not _BAD_BYTES_RE.search(b"".join([v for _, _, v in lst])):
+        return
+    for k, _, v in lst:
+        check_header_field(k, v)
+
+
+def _name_entry(key: str) -> "tuple[bytes, bytes]":
+    raw = key.encode(_HDR_ENCODING, errors="ignore")
+    return raw, raw.lower()
+
+
+_name_entry_cached = functools.lru_cache(maxsize=1024)(_name_entry)
+
+
+def _name(key: str) -> "tuple[bytes, bytes]":
+    """``(ham ad, küçük harfli ad)``; kısa adlar (pratikte hepsi) önbellekten."""
+    return _name_entry_cached(key) if len(key) <= 64 else _name_entry(key)
+
+
+class _Items(ItemsView[str, str]):
+    """``Headers.items()``: aynı sonuç, ama başlık başına listeyi yeniden taramadan."""
+
+    _mapping: "Headers"
+
+    def __iter__(self) -> "typing.Iterator[tuple[str, str]]":
+        return iter(self._mapping._merged().items())
+
+
+class _Values(ValuesView[str]):
+    _mapping: "Headers"
+
+    def __iter__(self) -> "typing.Iterator[str]":
+        return iter(self._mapping._merged().values())
 
 
 def check_request_line(method: str, target: str) -> None:
@@ -73,8 +119,7 @@ class Headers(MutableMapping[str, str]):
                 self[k] = v
             return
         for k, v in items:
-            raw_key = k.encode(_HDR_ENCODING, errors="ignore")
-            lookup = raw_key.lower()
+            raw_key, lookup = _name(k)
             entry = (raw_key, lookup, str(v).encode(_HDR_ENCODING, errors="replace"))
             i = index.get(lookup)
             if i is None:
@@ -85,11 +130,41 @@ class Headers(MutableMapping[str, str]):
 
     def __getitem__(self, key: str) -> str:
         """Key'i bul, varsa tüm değerleri virgülle birleştirip dön."""
-        lookup = key.encode(_HDR_ENCODING, errors="ignore").lower()
-        values = [v.decode(_HDR_ENCODING, errors="replace") for _, l_key, v in self._list if l_key == lookup]
+        lookup = _name(key)[1]
+        values = [v for _, l_key, v in self._list if l_key == lookup]
         if not values:
             raise KeyError(key)
-        return ", ".join(values)
+        return (values[0] if len(values) == 1 else b", ".join(values)).decode(_HDR_ENCODING)
+
+    def get(self, key: str, default: typing.Any = None) -> typing.Any:
+        lookup = _name(key)[1]
+        for _, l_key, _v in self._list:
+            if l_key == lookup:
+                return self[key]
+        return default
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        lookup = _name(key)[1]
+        for _, l_key, _v in self._list:
+            if l_key == lookup:
+                return True
+        return False
+
+    def _merged(self) -> "dict[str, str]":
+        """Küçük harfli ad -> (yinelenenler virgülle birleşmiş) değer, sırayla."""
+        out: "dict[str, str]" = {}
+        for _, l_key, v in self._list:
+            k, s = l_key.decode(_HDR_ENCODING), v.decode(_HDR_ENCODING)
+            out[k] = f"{out[k]}, {s}" if k in out else s
+        return out
+
+    def items(self) -> "ItemsView[str, str]":
+        return _Items(self)
+
+    def values(self) -> "ValuesView[str]":
+        return _Values(self)
 
     def __setitem__(self, key: str, value: str) -> None:
         """Header'ı ayarlar; aynı isimdeki ÖNCEKİ tüm değerleri siler.
@@ -98,8 +173,7 @@ class Headers(MutableMapping[str, str]):
         başlıklar tek bir yanıtta birden çok kez gelir ve ``__setitem__`` ile
         parse edilirse yalnızca sonuncusu hayatta kalır.
         """
-        raw_key = key.encode(_HDR_ENCODING, errors="ignore")
-        lookup = raw_key.lower()
+        raw_key, lookup = _name(key)
         val_bytes = str(value).encode(_HDR_ENCODING, errors="replace")
 
         # Var olan girdinin yerinde güncellenmesi sırayı korur; sondan
@@ -123,10 +197,10 @@ class Headers(MutableMapping[str, str]):
         Set-Cookie, Link, Via, Warning gibi tekrar edebilen başlıklar için
         kullanılır (RFC 9110 §5.2).
         """
-        raw_key = key.encode(_HDR_ENCODING, errors="ignore")
+        raw_key, lookup = _name(key)
         self._list.append((
             raw_key,
-            raw_key.lower(),
+            lookup,
             str(value).encode(_HDR_ENCODING, errors="replace"),
         ))
 
@@ -162,6 +236,15 @@ class Headers(MutableMapping[str, str]):
     def raw(self) -> list[tuple[bytes, bytes]]:
         """Transport katmanı için (raw_key, value) formatı."""
         return [(k, v) for k, _, v in self._list]
+
+    def _wire(self, forbidden: "typing.Container[str]") -> "list[tuple[str, str]]":
+        """HTTP/2-3 için küçük harfli (ad, değer); ``host`` ve ``forbidden`` dışındakiler."""
+        out = []
+        for _, name, v in self._list:
+            k = name.decode(_HDR_ENCODING)
+            if k != "host" and k not in forbidden:
+                out.append((k, v.decode(_HDR_ENCODING)))
+        return out
 
     def __repr__(self) -> str:
         return f"Headers({dict(self.items())})"

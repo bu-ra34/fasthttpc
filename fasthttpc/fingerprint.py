@@ -18,7 +18,10 @@ import copy
 import os
 import struct
 import hashlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .models.headers import Headers
 
 
                                                                                 
@@ -1203,6 +1206,58 @@ def default_headers(profile_name: str | None) -> list[tuple[str, str]]:
             value = accept_encoding_for(profile_name)
         out.append((name, value))
     return out
+
+
+_ENTRIES: "dict[tuple[str | None, object, object], tuple[dict, list[tuple[bytes, bytes, bytes]]]]" = {}
+
+
+def _default_entries(profile_name: str | None) -> "list[tuple[bytes, bytes, bytes]]":
+    """:func:`default_headers`, ``Headers`` iç biçiminde; profil ve çözücüler değişmedikçe aynı liste."""
+    from .models.headers import Headers
+    from .protocol.http1_parser import _BROTLI, _ZSTD
+    spec = PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]
+    key = (profile_name, _BROTLI, _ZSTD)
+    hit = _ENTRIES.get(key)
+    if hit is None or hit[0] is not spec:
+        hit = _ENTRIES[key] = (spec, Headers(default_headers(profile_name))._list)
+    return hit[1]
+
+
+def request_headers(profile_name: str | None, headers) -> "Headers":
+    """``Headers(merge_default_headers(...))`` ile aynı sonuç, varsayılanlar önceden kodlanmış."""
+    from .models.headers import Headers
+    items = headers.items() if hasattr(headers, "items") else list(headers or ())
+    out = Headers()
+    if not items:
+        out._list = list(_default_entries(profile_name))
+        return out
+    given = [(k, v) for k, v in items if v is not None]
+    user = {k.lower() for k, _ in items}
+    out._list = [e for e in _default_entries(profile_name) if e[1].decode("latin-1") not in user]
+    out._extend_set(given)
+    return out
+
+
+_H1_PLANS: "dict[str | None, tuple[dict, dict[bytes, int], list[tuple[bytes, bytes]]]]" = {}
+
+
+def h1_header_list(profile_name: str | None, headers: "Headers") -> "list[tuple[bytes, bytes]]":
+    """HTTP/1.1'de yazılacak (ad, değer) baytları: :func:`drop_h2_only_defaults`, sonra
+    :func:`order_h1`."""
+    spec = PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]
+    plan = _H1_PLANS.get(profile_name)
+    if plan is None or plan[0] is not spec:
+        order = spec["http_headers"]["h1_header_order"] or ()
+        plan = _H1_PLANS[profile_name] = (
+            spec, {n.encode("latin-1"): i for i, n in enumerate(order)},
+            [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in default_headers(profile_name)
+             if k.lower() in H1_DROPPED_DEFAULTS])
+    _, rank, dropped = plan
+    lst = [e for e in headers._list if (e[1], e[2]) not in dropped] if dropped else headers._list
+    if rank:
+        last, get = len(rank), rank.get
+        lst = sorted(lst, key=lambda e: get(e[1], last))        # kararlı: eşitler ekleniş sırasında
+    return [(k, v) for k, _, v in lst]
 
 
 def merge_default_headers(profile_name: str | None, headers) -> list[tuple[str, str]]:

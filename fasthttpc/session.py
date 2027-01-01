@@ -17,12 +17,13 @@ import os
 import select
 import threading
 import time
+from io import BytesIO
 from typing import (TYPE_CHECKING, Any, Generator, Iterable, Optional, TypedDict,
                     Union)
 from urllib.parse import urljoin, urlsplit
 
 from .models.urls     import URL
-from .models.headers  import Headers, check_header_field, check_request_line
+from .models.headers  import Headers, check_headers, check_request_line
 from .models.request  import Request
 from .models.response import Response
 from .transport.connection_pool import DIRECT, POOL_CLOSED_MESSAGE, ConnectionPool
@@ -49,7 +50,7 @@ from .security.ech import ECH, ECHPolicy
 from .retry      import Retry
 from .multipart  import encode_multipart
 from .cookies    import CookieJar
-from .fingerprint import PLAIN, drop_h2_only_defaults, merge_default_headers, order_h1
+from .fingerprint import PLAIN, h1_header_list, request_headers
 from ._log       import get_logger
 from .profile_check import warn_if_old
 from . import _api
@@ -553,13 +554,9 @@ class Session:
         # HTTP header değerleri RFC 7230 gereği ISO-8859-1 (latin-1) alfabesindedir;
         # ascii decode, Türkçe/aksanlı karakter içeren Accept-Language, Cookie vb.
         # değerlerde UnicodeDecodeError fırlatır. latin-1 hiçbir byte için başarısız olmaz.
-        h2_headers = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in req.headers.raw]
         # HTTP/1.1'e özgü Host header'ı h2'de :authority pseudo-header'ı olarak zaten gidiyor.
         # Connection-specific header'lar da RFC 7540 gereği tamamen yasak.
-        h2_headers = [
-            (k, v) for k, v in h2_headers
-            if k != "host" and k not in self._H2_FORBIDDEN_HEADERS
-        ]
+        h2_headers = req.headers._wire(self._H2_FORBIDDEN_HEADERS)
 
         if metrics:
             metrics.bytes_sent = len(req.body) + sum(len(k) + len(v) for k, v in h2_headers)
@@ -764,7 +761,10 @@ class Session:
         framing: "BodyFraming | None" = None,
     ) -> bytes:
         """Gövdeyi tamamen toplar (bkz. :meth:`_iter_body`)."""
-        return b"".join(self._iter_body(conn, first_body_chunk, headers, framing))
+        out = BytesIO()       # büyürken belleği yerinde uzatır, getvalue() kopyasızdır
+        for chunk in self._iter_body(conn, first_body_chunk, headers, framing):
+            out.write(chunk)
+        return out.getvalue()
 
     def _iter_body(self, conn: "HTTPConnection", first_body_chunk: bytes, headers: Headers,
                    framing: "BodyFraming | None" = None) -> _BodyGen:
@@ -938,7 +938,7 @@ class Session:
         # Profilin tarayıcı başlıkları (User-Agent, Accept-Encoding, sec-ch-ua...)
         # + kullanıcı başlıkları; kullanıcınınki varsayılanı geçersiz kılar.
         req = Request(method=method, url=url, data=data, json=json,
-                      headers=merge_default_headers(self.impersonate, headers or {}),
+                      headers=request_headers(self.impersonate, headers),
                       files=files)
         for k, v in extra_headers.items():
             req.headers[k] = v
@@ -967,8 +967,7 @@ class Session:
         # Telde yazılmadan (bağlantı açılmadan) ÖNCE: CR/LF/NUL içeren başlık ya da
         # bozuk metot/hedef, HTTP/1.1'de istek enjeksiyonuna yol açar (h2/h3'te malformed).
         check_request_line(req.method, req.url.raw_path.decode("latin-1"))
-        for raw_k, raw_v in req.headers.raw:
-            check_header_field(raw_k, raw_v)
+        check_headers(req.headers)
 
         resp = self._network(req, metrics, stream)
         if cx is not None:
@@ -1074,15 +1073,11 @@ class Session:
                 fwd: "ProxyConfig | None" = conn.conn_data.get("forward_proxy")
                 if fwd is not None:      # http:// + HTTP proxy: mutlak biçim (CONNECT yok)
                     target = absolute_form(req.url.host, req.url.port, target)
-                req_lines = [f"{req.method} {target} HTTP/1.1"]
-                h1_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw]
-                h1_pairs = order_h1(self.impersonate,
-                                    drop_h2_only_defaults(self.impersonate, h1_pairs))
+                h1_pairs = h1_header_list(self.impersonate, req.headers)
                 if fwd is not None and "proxy-authorization" not in req.headers:
-                    h1_pairs += forward_proxy_headers(fwd)
-                for k, v in h1_pairs:
-                    req_lines.append(f"{k}: {v}")
-                head = "\r\n".join(req_lines).encode("latin-1") + b"\r\n\r\n"
+                    h1_pairs += [(k.encode("latin-1"), v.encode("latin-1")) for k, v in forward_proxy_headers(fwd)]
+                head = b"\r\n".join([f"{req.method} {target} HTTP/1.1".encode("latin-1"),
+                                     *[b"%b: %b" % kv for kv in h1_pairs], b"", b""])
                 if req.stream is None:
                     raw_bytes = head + req.body
                     if metrics: metrics.bytes_sent = len(raw_bytes)

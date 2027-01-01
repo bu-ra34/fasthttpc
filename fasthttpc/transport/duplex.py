@@ -21,6 +21,7 @@ __all__ = ["DuplexSocket"]
 
 _POLL = hasattr(select, "poll")                 # select()'in 1024 dosya sınırı yok (Windows'ta poll yok)
 _IN, _OUT = (select.POLLIN, select.POLLOUT) if _POLL else (1, 4)
+_BULK = 32768                                   # bu kadar geldiyse çekirdekte büyük olasılıkla daha var
 _SLICE = 0.1                                    # Windows: wake() denetimi için bekleme dilimi (sn)
 
 
@@ -59,7 +60,7 @@ class DuplexSocket:
         self._broken: Optional[BaseException] = None        # gönderimi bozan İLK hata
         self._read_timeout: Optional[float] = None
         self._woken = False
-        self._more = False                      # son okuma tamponu doldurdu: çekirdekte veri var
+        self._more = False                      # son okuma büyüktü: çekirdekte büyük olasılıkla veri var
 
     # Yalnızca OKUMA süresi; yazma süresi drain(io) ile gelir.
     def settimeout(self, t: Optional[float]) -> None:
@@ -74,7 +75,7 @@ class DuplexSocket:
             self._more = False
             try:
                 data = sock.recv(n)
-                self._more = len(data) == n
+                self._more = len(data) >= _BULK
                 return data
             except (BlockingIOError, InterruptedError):
                 pass
@@ -99,7 +100,7 @@ class DuplexSocket:
                         data = sock.recv(n)
                 else:
                     data = sock.recv(n)
-                    self._more = len(data) == n
+                    self._more = len(data) >= _BULK
                 return data
             except ssl.SSLWantWriteError:
                 write = True

@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from fasthttpc.models.headers import Headers
 from fasthttpc.protocol.http2_parser import (
-    WU_BATCH_MAX, FrameType, HTTP2Frame, Http2Connection, h2_for_profile, h2_wu_thresholds,
+    WU_BATCH_MAX, FrameType, HTTP2Frame, Http2Connection, h2_for_profile, h2_setting, h2_wu_thresholds,
 )
 from fasthttpc.security.tls_adapter import EncryptedSocket, _nonce
 
@@ -98,18 +98,21 @@ def _parse(buf):
     return out
 
 
-def _download(profile, body):
+def _download(profile, body, ack=False):
     frames = [HTTP2Frame(0, FrameType.SETTINGS, 0, 0, b""), HTTP2Frame(1, FrameType.HEADERS, 0x4, 1, b"\x88")]
     for i in range(0, len(body), 16384):
         p = body[i:i + 16384]
         frames.append(HTTP2Frame(len(p), FrameType.DATA, 1 if i + 16384 >= len(body) else 0, 1, p))
+    n_data = len(frames) - 2
+    if ack:
+        frames.insert(1, HTTP2Frame(0, FrameType.SETTINGS, 1, 0, b""))
     sock = _Rec(frames)
     conn = Http2Connection(sock, profile=profile)
     status, _h, got = conn.request("GET", "x", "/", [])
     assert status == 200 and got == body
     wu_records = [r for r in sock.out if _parse(r) and all(f.type == FrameType.WINDOW_UPDATE for f in _parse(r))]
     wus = [(f.stream_id, struct.unpack("!I", f.payload)[0]) for r in wu_records for f in _parse(r)]
-    return len(frames) - 2, wu_records, wus
+    return n_data, wu_records, wus
 
 
 def test_varsayilan_profil_her_data_icin_tek_record():
@@ -136,8 +139,21 @@ def test_buyuk_pencerede_window_update_toplanir(profile):
     assert sum(n for sid, n in wus if sid == 0) == len(body)
 
 
+@pytest.mark.parametrize("profile", ["chrome_131", "firefox_133", "safari_18"])
+def test_settings_onayindan_sonra_kredi_pencerenin_yarisinda(profile):
+    """Eş pencereleri onayladıysa tarayıcı gibi: pencerenin yarısı tüketilmeden WINDOW_UPDATE yok."""
+    h2 = h2_for_profile(profile)
+    t_conn, t_stream = h2_wu_thresholds(h2, acked=True)
+    assert t_stream == h2_setting(h2, 0x4, 65535) // 2 > WU_BATCH_MAX
+    _n, recs, _w = _download(profile, os.urandom(min(t_conn, t_stream) - 1), ack=True)
+    assert recs == []
+    _n, _r, wus = _download(profile, os.urandom(t_stream * 2 + 200_000), ack=True)
+    stream = [n for sid, n in wus if sid]
+    assert len(stream) == 2 and min(stream) >= t_stream
+
+
 def test_varsayilan_profil_esigi_bir():
-    assert h2_wu_thresholds(h2_for_profile(None)) == (1, 1)
+    assert h2_wu_thresholds(h2_for_profile(None)) == h2_wu_thresholds(h2_for_profile(None), acked=True) == (1, 1)
 
 
 # ------------------------------------------------------------------ Headers

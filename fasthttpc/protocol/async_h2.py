@@ -30,6 +30,7 @@ import asyncio
 import collections
 import struct
 import time
+from io import BytesIO
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterable, Callable, Optional, Union
 
@@ -108,9 +109,9 @@ class _Stream:
         self.fut = fut
         self.status = 0
         self.headers: list[tuple[str, str]] = []
-        # Gövde parçaları; sonda TEK b"".join (bytearray'e ekleyip bytes() almak
-        # büyük gövdede yeniden boyutlamalar + bir tam kopya daha demekti).
-        self.body: list[bytes] = []
+        # Gövde: BytesIO büyürken belleği yerinde uzatır, getvalue() kopyasızdır (parça listesi +
+        # b"".join büyük gövdeyi bellekte iki kez tutuyordu).
+        self.body = BytesIO()
         self.headers_done = False
         self.send_window = send_window
         self.activity = False
@@ -310,6 +311,7 @@ class AsyncHttp2Connection:
         # Son drain'den beri yazım yapıldı mı? Okuma döngüsü her frame'den sonra
         # (yazacak bir şey yokken bile) drain beklemesin.
         self._need_drain = False
+        self._pending: "list[bytes]" = []        # bkz. _write_soon
 
     # ------------------------------------------------------------- durum
     @property
@@ -341,13 +343,43 @@ class AsyncHttp2Connection:
             if wt is None:
                 await self._s.drain()
             else:
-                await B.wait_for(self._s.drain(), wt)
+                await B.wait_ready(self._s.drain(), wt)
 
     def _write(self, data: bytes) -> None:
         if self._closed:
             raise Http2ConnectionError("HTTP/2 connection is closed.")
+        if self._pending:
+            self._flush()
         self._s.write(data)
         self._need_drain = True
+
+    def _write_soon(self, data: bytes) -> None:
+        """Gövdesiz isteğin HEADERS'ı: aynı döngü turunda başlayan istekler tek gönderimde çıkar.
+        Arada başka bir şey yazılırsa önce bekleyenler gider, teldeki sıra değişmez."""
+        if self._closed:
+            raise Http2ConnectionError("HTTP/2 connection is closed.")
+        if not self._pending:
+            if not isinstance(self.loop, asyncio.AbstractEventLoop):       # trio
+                self._write(data)
+                return
+            self.loop.call_soon(self._flush)
+        self._pending.append(data)
+
+    def _flush(self) -> None:
+        pending = self._pending
+        self._pending = []
+        if not pending or self._closed:
+            return
+        try:
+            if len(pending) == 1:
+                self._s.write(pending[0])
+            else:
+                self._s.writelines(pending)
+            self._need_drain = True
+        except Exception as e:  # noqa: BLE001 - döngü geri çağrısı: hata bekleyen isteklere iletilir
+            err = Http2ConnectionError(f"HTTP/2 connection error: {e!r}")
+            err.__cause__ = e
+            self._teardown(err)
 
     def _wake(self) -> None:
         waiters, self._waiters = self._waiters, []
@@ -367,6 +399,8 @@ class AsyncHttp2Connection:
     def _send_goaway(self, error_code: int) -> None:
         """En iyi çabayla GOAWAY (bağlantı zaten bozuksa hata yutulur)."""
         try:
+            if self._pending:
+                self._flush()
             if not self._closed:
                 self._s.write(_frame(FrameType.GOAWAY, 0, 0, struct.pack("!II", 0, error_code)))
                 self._need_drain = True
@@ -384,33 +418,37 @@ class AsyncHttp2Connection:
             pass
 
     # --------------------------------------------------------- okuma döngüsü
-    async def _read_frame(self) -> HTTP2Frame:
+    def _next_frame(self) -> Optional[HTTP2Frame]:
+        """Tampondaki ilk tam frame (yoksa None)."""
         buf = self._buf
-        while True:
-            if len(buf) >= HTTP2Frame.HEADER_SIZE:
-                length = int.from_bytes(buf[0:3], "big")
-                if length > _OUR_MAX_FRAME:
-                    raise self._conn_error(6, f"frame too large ({length})")
-                total = HTTP2Frame.HEADER_SIZE + length
-                if len(buf) >= total:
-                    # Alanlar doğrudan tampondan, yük tek kopyayla (bytes(dilim) +
-                    # parse() içinde yeniden dilimleme iki kopyaydı).
-                    sid = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
-                    with memoryview(buf) as mv:
-                        payload = mv[HTTP2Frame.HEADER_SIZE:total].tobytes()
-                    f = HTTP2Frame(length, buf[3], buf[4], sid, payload)
-                    del buf[:total]
-                    return f
-            data = await self._s.read(65536)
-            if not data:
-                raise Http2ConnectionError("Connection closed unexpectedly.")
-            buf += data
+        if len(buf) < HTTP2Frame.HEADER_SIZE:
+            return None
+        length = int.from_bytes(buf[0:3], "big")
+        if length > _OUR_MAX_FRAME:
+            raise self._conn_error(6, f"frame too large ({length})")
+        total = HTTP2Frame.HEADER_SIZE + length
+        if len(buf) < total:
+            return None
+        # Alanlar doğrudan tampondan, yük tek kopyayla (bytes(dilim) + parse() içinde
+        # yeniden dilimleme iki kopyaydı).
+        sid = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+        with memoryview(buf) as mv:
+            payload = mv[HTTP2Frame.HEADER_SIZE:total].tobytes()
+        f = HTTP2Frame(length, buf[3], buf[4], sid, payload)
+        del buf[:total]
+        return f
 
     async def _read_loop(self) -> None:
         err: BaseException = Http2ConnectionError("HTTP/2 connection closed.")
         try:
             while True:
-                frame = await self._read_frame()
+                frame = self._next_frame()
+                if frame is None:
+                    data = await self._s.read(65536)
+                    if not data:
+                        raise Http2ConnectionError("Connection closed unexpectedly.")
+                    self._buf += data
+                    continue
                 self._dispatch(frame)
                 if self._goaway is not None and not self._streams:
                     err = Http2ConnectionError("GOAWAY received; connection closed.")
@@ -476,9 +514,8 @@ class AsyncHttp2Connection:
     def _finish(self, st: _Stream) -> None:
         self._streams.pop(st.id, None)
         self.last_used = time.perf_counter()
-        self._flush_conn_credit()
         if not st.fut.done():
-            st.fut.set_result(H2Response(st.status, st.headers, b"".join(st.body), st.first_byte_time))
+            st.fut.set_result(H2Response(st.status, st.headers, st.body.getvalue(), st.first_byte_time))
         if st.hdr_fut is not None and not st.hdr_fut.done():
             st.hdr_fut.set_result(None)
         st.notify()
@@ -510,11 +547,11 @@ class AsyncHttp2Connection:
                 st.chunks.append((bytes(data), raw_len))
                 st.notify()
             else:
-                st.body.append(_strip_data_frame_padding(f))
+                st.body.write(_strip_data_frame_padding(f))
         if raw_len:
             # Bağlantı kredisi alındığı anda (diğer stream'ler aç kalmasın), eşiğe
-            # ulaşınca TOPLU geri verilir; bkz. h2_wu_thresholds. Kalan, stream bitince
-            # (_finish) geri verilir. İki frame tek yazımda (= tek TLS record'u).
+            # ulaşınca TOPLU geri verilir; bkz. h2_wu_thresholds. Kalan sonraki stream'lerinkiyle
+            # birikir (tarayıcıdaki gibi). İki frame tek yazımda (= tek TLS record'u).
             self._conn_unacked += raw_len
             wu = b""
             if self._conn_unacked >= self._wu_conn_threshold:
@@ -531,15 +568,6 @@ class AsyncHttp2Connection:
                 self._write(wu)
         if st is not None and f.end_stream:
             self._finish(st)
-
-    def _flush_conn_credit(self) -> None:
-        """Geri verilmemiş bağlantı kredisini gönderir (stream bitişinde; pencere sızmaz)."""
-        if self._conn_unacked and not self._closed:
-            n, self._conn_unacked = self._conn_unacked, 0
-            try:
-                self._write(_window_update_frame(0, n))
-            except (OSError, RuntimeError, Http2ConnectionError):
-                pass
 
     def _on_headers(self, f: HTTP2Frame) -> None:
         if f.type == FrameType.HEADERS:
@@ -609,7 +637,8 @@ class AsyncHttp2Connection:
     def _on_settings(self, f: HTTP2Frame) -> None:
         if f.stream_id != 0:
             raise self._conn_error(1, "SETTINGS must be on stream 0")
-        if f.flags & 0x1:               # ACK
+        if f.flags & 0x1:               # ACK: eş ilan ettiğimiz pencereleri biliyor
+            self._wu_conn_threshold, self._wu_stream_threshold = h2_wu_thresholds(self._h2, acked=True)
             return
         p = f.payload
         if len(p) % 6:
@@ -704,8 +733,11 @@ class AsyncHttp2Connection:
             out += _frame(FrameType.HEADERS if first else FrameType.CONTINUATION, flags, sid,
                           (prio + chunk) if first else chunk)
             first = False
-        # Tek write: HEADERS+CONTINUATION arasına başka frame giremez.
-        self._write(bytes(out))
+        # Tek parça: HEADERS+CONTINUATION arasına başka frame giremez.
+        if end_stream:
+            self._write_soon(bytes(out))
+        else:
+            self._write(bytes(out))
 
     async def _send_body(self, st: _Stream, body: "_Body", write_timeout: Any = _CONN_DEFAULT) -> None:
         """Gövdeyi DATA frame'leriyle gönderir; END_STREAM SON frame'dedir.

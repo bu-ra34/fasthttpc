@@ -25,6 +25,7 @@ Ortam değişkenleri (``trust_env=True``): ``HTTP_PROXY`` / ``HTTPS_PROXY`` /
 """
 from __future__ import annotations
 
+import functools
 import base64
 import ipaddress
 import os
@@ -171,6 +172,7 @@ def _split_host_port(entry: str) -> "tuple[str, Optional[int]]":
     return entry, None
 
 
+@functools.lru_cache(maxsize=512)
 def proxy_bypass(host: str, port: Optional[int], no_proxy: str) -> bool:
     """``NO_PROXY`` değeri bu hedef için proxy'yi devre dışı bırakıyor mu?
 

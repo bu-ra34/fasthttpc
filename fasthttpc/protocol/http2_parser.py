@@ -96,6 +96,9 @@ def _strip_data_frame_padding(frame: "HTTP2Frame") -> bytes:
     return payload[1:end]
 
 
+_FRAME_HEAD = struct.Struct("!IBI").pack      # uzunluk (24) + tür (8), bayraklar, stream
+
+
 class HTTP2Frame:
     """Tek bir HTTP/2 frame'i temsil eder."""
     __slots__ = ("length", "type", "flags", "stream_id", "payload")
@@ -123,13 +126,7 @@ class HTTP2Frame:
 
     def serialize(self) -> bytes:
         """Frame'i wire format'a çevir."""
-        header = (
-            struct.pack("!I", self.length)[1:]                  
-            + struct.pack("!B", self.type)
-            + struct.pack("!B", self.flags)
-            + struct.pack("!I", self.stream_id & 0x7FFFFFFF)
-        )
-        return header + self.payload
+        return _FRAME_HEAD((self.length << 8) | self.type, self.flags, self.stream_id & 0x7FFFFFFF) + self.payload
 
     @property
     def end_stream(self) -> bool:
@@ -430,7 +427,59 @@ HPACK_MAX_HEADER_LIST_SIZE = 256 * 1024     # toplam header list boyutu (RFC 754
 HPACK_DEFAULT_TABLE_SIZE = 4096             # SETTINGS_HEADER_TABLE_SIZE varsayılanı
 
 
+# Bayt bayt çözme: (düğüm << 8 | bayt) -> (sonraki düğüm, üretilen semboller); gezildikçe dolar
+# (en çok 256 düğüm x 256 bayt). Geçersiz dizi -> None.
+_HUFFMAN_STEPS: "dict[int, tuple[int, bytes] | None]" = {}
+
+
+def _huffman_step(key: int) -> "tuple[int, bytes] | None":
+    node, byte, out = key >> 8, key & 0xFF, bytearray()
+    step: "tuple[int, bytes] | None" = None
+    for shift in range(7, -1, -1):
+        child = HPACK_HUFFMAN_TRIE[node][(byte >> shift) & 1]
+        if child is None:
+            break
+        if isinstance(child, tuple):
+            if child[1] == 256:
+                break
+            out.append(child[1])
+            node = 0
+        else:
+            node = child
+    else:
+        step = (node, bytes(out))
+    _HUFFMAN_STEPS[key] = step
+    return step
+
+
+def _huffman_end_nodes() -> "frozenset[int]":
+    """Verinin bitebileceği düğümler: kök ve 7 bite kadar tamamı 1 olan dolgu."""
+    nodes, node = [0], 0
+    for _ in range(7):
+        node = HPACK_HUFFMAN_TRIE[node][1]
+        nodes.append(node)
+    return frozenset(nodes)
+
+
+_HUFFMAN_ENDS = _huffman_end_nodes()
+
+
 def _hpack_huffman_decode(data: bytes) -> bytes:
+    """RFC 7541 Ek B Huffman çözümü; hata: HpackDecodingError (bkz. :func:`_huffman_decode_bits`)."""
+    node, out, get = 0, [], _HUFFMAN_STEPS.get
+    for byte in data:
+        key = node << 8 | byte
+        step = get(key) or _huffman_step(key)
+        if step is None:
+            return _huffman_decode_bits(data)        # hatanın ne olduğunu o söyler
+        node, symbols = step
+        out.append(symbols)
+    if node not in _HUFFMAN_ENDS:
+        return _huffman_decode_bits(data)
+    return b"".join(out)
+
+
+def _huffman_decode_bits(data: bytes) -> bytes:
     """
     RFC 7541 Appendix B Huffman kod tablosuna göre decode eder.
     HPACK_HUFFMAN_TRIE üzerinde bit-bit gezinerek çalışır. Sunucudan gelen
@@ -977,6 +1026,10 @@ class HpackEncoder:
         self._max_size = HPACK_DEFAULT_TABLE_SIZE
         self._update_pending = False
         self._pending_min: Optional[int] = None
+        # Ardışık isteklerde başlıkların çoğu tabloda aynı indekstedir: (ad, değer) -> indeksli
+        # temsil. Tabloya giriş ya da tahliye olunca indeksler kayar, sözlük boşaltılır.
+        self._memo: "dict[tuple[str, str], bytes]" = {}
+        self._memo_at = -1
 
     # -- durum (testler / hata ayıklama) ---------------------------------
     @property
@@ -1018,6 +1071,7 @@ class HpackEncoder:
     # -- dinamik tablo -----------------------------------------------------
     def _evict(self) -> None:
         name, value, size = self._entries.popleft()
+        self._memo_at = -1
         seq = self._insertions - len(self._entries) - 1
         self._size -= size
         key = (name, value)
@@ -1072,7 +1126,8 @@ class HpackEncoder:
         return _STATIC_COUNT + self._insertions - seqs[-1] if seqs else 0
 
     # -- kodlama ------------------------------------------------------------
-    def _field(self, out: bytearray, name: bytes, value: bytes, crumb: bool) -> None:
+    def _field(self, out: bytearray, name: bytes, value: bytes, crumb: bool) -> "bytes | None":
+        """Başlığı ``out``'a yazar; yalnız indeksli temsilse (tabloyu değiştirmez) onu döner."""
         string = self._string
         if name in self._never or (crumb and len(value) < self._cookie_never_below):
             ref = self._name_ref(name, value)
@@ -1083,8 +1138,9 @@ class HpackEncoder:
         else:
             idx = self._exact(name, value)
             if idx:
-                out += _hpack_int(idx, 7, 0x80)              # §6.1 indexed
-                return
+                indexed = _hpack_int(idx, 7, 0x80)           # §6.1 indexed
+                out += indexed
+                return indexed
             ref = self._name_ref(name, None)
             size = len(name) + len(value) + 32
             ip = self._index_pseudo
@@ -1101,10 +1157,11 @@ class HpackEncoder:
                 # Ad referansı EKLEMEDEN ÖNCE hesaplandı: çözücü de adı tahliyeden
                 # önce okur (RFC 7541 §4.4).
                 self._insert(name, value, size)
-                return
+                return None
         if not ref:
             out += string(name)
         out += string(value)
+        return None
 
     def encode(self, headers: "Iterable[tuple[str, str]]") -> bytes:
         """(ad, değer) listesini HPACK başlık bloğuna çevirir (adlar küçük harfe).
@@ -1120,15 +1177,24 @@ class HpackEncoder:
             self._update_pending = False
             self._pending_min = None
         field = self._field
-        crumbs = self._crumbs
+        crumbs, memo = self._crumbs, self._memo
         for name, value in headers:
+            if self._memo_at != self._insertions:
+                memo.clear()
+                self._memo_at = self._insertions
+            known = memo.get((name, value))
+            if known is not None:
+                out += known
+                continue
             n = _hpack_bytes(name.lower())
             v = _hpack_bytes(value)
             if crumbs is not None and n == b"cookie":
                 for c in crumbs(v):
                     field(out, n, c, True)
             else:
-                field(out, n, v, False)
+                known = field(out, n, v, False)
+                if known is not None:
+                    memo[name, value] = known
         return bytes(out)
 
 
@@ -1183,6 +1249,19 @@ def h2_setting(h2: dict, ident: int, default: int) -> int:
     return default
 
 
+_RANKS: "dict[int, tuple[list[str], dict[str, int]]]" = {}
+
+
+def _rank_of(order: "list[str]") -> "dict[str, int]":
+    """Başlık sırası -> ad: sıra no. Profillerin listeleri kalıcıdır, nesne başına bir kez kurulur."""
+    hit = _RANKS.get(id(order))
+    if hit is None or hit[0] is not order or len(hit[1]) != len(order):
+        if len(_RANKS) > 64:
+            _RANKS.clear()
+        hit = _RANKS[id(order)] = (order, {name: i for i, name in enumerate(order)})
+    return hit[1]
+
+
 def h2_request_headers(h2: dict, method: str, authority: str, scheme: str, path: str,
                        headers: "list[tuple[str, str]]") -> "list[tuple[str, str]]":
     """Pseudo-header'lar profil sırasında, ardından başlıklar profil sırasında.
@@ -1197,11 +1276,9 @@ def h2_request_headers(h2: dict, method: str, authority: str, scheme: str, path:
     rest = [(k, v) for k, v in headers if not k.startswith(":")]
     order = h2.get("header_order") or []
     if order:
-        rank = {name: i for i, name in enumerate(order)}
-        indexed = list(enumerate(rest))
-        indexed.sort(key=lambda t: (rank.get(t[1][0].lower(), len(rank)),
-                                    t[0] if t[1][0].lower() not in rank else 0))
-        rest = [kv for _, kv in indexed]
+        rank = _rank_of(order)
+        last, get = len(rank), rank.get
+        rest.sort(key=lambda kv: get(kv[0].lower(), last))       # kararlı: eşitler geldiği sırada
     return pseudo + rest
 
 
@@ -1211,27 +1288,29 @@ def h2_headers_priority_field(h2: dict) -> bytes:
     return _priority_payload(*hp) if hp else b""
 
 
-# Alım tarafı WINDOW_UPDATE toplama eşiğinin üst sınırı. Bkz. h2_wu_thresholds.
+# SETTINGS'imiz onaylanana kadar WINDOW_UPDATE toplama eşiğinin üst sınırı. Bkz. h2_wu_thresholds.
 WU_BATCH_MAX = 32768
 
 
 _DEFAULT_WINDOW = 65535         # RFC 9113 §6.9.2
 
 
-def _wu_threshold(window: int) -> int:
-    return 1 if window <= _DEFAULT_WINDOW else min(window // 2, WU_BATCH_MAX)
+def _wu_threshold(window: int, acked: bool) -> int:
+    if window <= _DEFAULT_WINDOW:
+        return 1
+    return window // 2 if acked else min(window // 2, WU_BATCH_MAX)
 
 
-def h2_wu_thresholds(h2: dict) -> "tuple[int, int]":
+def h2_wu_thresholds(h2: dict, acked: bool = False) -> "tuple[int, int]":
     """(bağlantı, stream) için WINDOW_UPDATE gönderme eşiği (tüketilmiş, henüz geri
     verilmemiş bayt).
 
     Tarayıcılar her DATA frame'i için WINDOW_UPDATE göndermez: Chromium, geri
     verilmemiş kredi pencerenin yarısını aşınca gönderir. İlan ettiğimiz pencere
-    RFC varsayılanından (65535) büyükse aynı şekilde toplarız; eşik
-    ``min(pencere // 2, WU_BATCH_MAX)``. Üst sınır, SETTINGS'imizi yok sayıp
-    pencereyi 65535 sanan uyumsuz bir eşin bile kilitlenmemesi içindir (eşik
-    65535'in altında kaldıkça o eş tükenmeden kredi alır). Varsayılan 65535
+    RFC varsayılanından (65535) büyükse aynı şekilde toplarız: eşik pencerenin yarısıdır.
+    Eş SETTINGS'imizi onaylamadan (``acked=False``) ilan ettiğimiz pencereyi bildiğini
+    varsaymayız: o zamana kadar eşik ``WU_BATCH_MAX`` ile sınırlıdır ve 65535 sanan eş de
+    tükenmeden kredi alır. Varsayılan 65535
     pencerede (``default`` profili) davranış eskisiyle aynıdır: her DATA'da hemen.
     İlan edilen başlangıç değerleri (parmak izi) DEĞİŞMEZ; yalnızca kredinin
     hangi sıklıkla geri verildiği değişir. Geri basınç korunur: kredi yalnızca
@@ -1239,7 +1318,7 @@ def h2_wu_thresholds(h2: dict) -> "tuple[int, int]":
     """
     stream_win = h2_setting(h2, 0x4, _DEFAULT_WINDOW)
     conn_win = _DEFAULT_WINDOW + (h2.get("window_update") or 0)
-    return _wu_threshold(conn_win), _wu_threshold(stream_win)
+    return _wu_threshold(conn_win, acked), _wu_threshold(stream_win, acked)
 
 
 def _window_update_frame(stream_id: int, increment: int) -> bytes:

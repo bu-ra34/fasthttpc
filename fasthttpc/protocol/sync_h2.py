@@ -25,6 +25,7 @@ import os
 import struct
 import threading
 import time
+from io import BytesIO
 from typing import Any, Callable, Iterable, Optional, Union
 
 from .._log import get_logger
@@ -69,7 +70,7 @@ class H2ClientStream:
 
     __slots__ = ("_conn", "stream_id", "status", "headers", "headers_done", "ended", "cancelled",
                  "error", "io", "streaming", "send_window", "cond", "progress", "sent_at",
-                 "first_byte_time", "_chunks", "_unacked", "__weakref__")
+                 "first_byte_time", "_chunks", "_body", "_unacked", "__weakref__")
 
     def __init__(self, conn: "Http2Connection", stream_id: int, window: int, io: IOTimeouts,
                  streaming: bool):
@@ -89,6 +90,7 @@ class H2ClientStream:
         self.sent_at = self.progress
         self.first_byte_time = 0.0
         self._chunks: "collections.deque[bytes]" = collections.deque()
+        self._body = BytesIO()                  # streaming=False: getvalue() kopyasızdır
         self._unacked = 0                       # tüketilmiş, WINDOW_UPDATE ile verilmemiş bayt
 
     @property
@@ -424,9 +426,17 @@ class Http2Connection:
                 if end > n:
                     break
                 sid = int.from_bytes(buf[off + 5:off + 9], "big") & 0x7FFFFFFF
+                kind, flags = buf[off + 3], buf[off + 4]
+                if kind == FrameType.DATA and not flags & FrameFlags.PADDED and not self._hblock_sid \
+                        and not self.debug:
+                    # Gövde tampondan doğrudan yerine yazılır, araya kopya girmez.
+                    with memoryview(buf) as mv, mv[off + 9:end] as view:
+                        off = end
+                        self._on_data(HTTP2Frame(length, kind, flags, sid, view))
+                    continue
                 with memoryview(buf) as mv:     # yük tek kopya
                     payload = mv[off + 9:end].tobytes()
-                frame = HTTP2Frame(length, buf[off + 3], buf[off + 4], sid, payload)
+                frame = HTTP2Frame(length, kind, flags, sid, payload)
                 off = end
                 if self.debug:
                     logger.debug("h2 frame received: %r", frame)
@@ -477,13 +487,16 @@ class Http2Connection:
             st = self._streams.get(f.stream_id)
             out = b""
             self._conn_unacked += n
-            if self._conn_unacked >= self._wu_conn_threshold or (f.end_stream and self._conn_unacked):
+            if self._conn_unacked >= self._wu_conn_threshold:       # stream sonu ayrıca yollatmaz
                 out = _window_update_frame(0, self._conn_unacked)
                 self._conn_unacked = 0
             if st is not None:
                 st.progress = time.perf_counter()
                 if data:
-                    st._chunks.append(data)
+                    if st.streaming:
+                        st._chunks.append(bytes(data))
+                    else:
+                        st._body.write(data)
                 if f.end_stream:
                     st.ended = True
                     self._end(st)
@@ -550,9 +563,6 @@ class Http2Connection:
                 st.headers.extend(headers)
             if self._hblock_end:
                 st.ended = True
-                if self._conn_unacked:
-                    self._control.append(_window_update_frame(0, self._conn_unacked))
-                    self._conn_unacked = 0
                 self._end(st)
             else:
                 st.cond.notify()
@@ -572,7 +582,8 @@ class Http2Connection:
     def _on_settings(self, f: HTTP2Frame) -> None:
         if f.stream_id != 0:
             raise self._protocol_error(1, "SETTINGS must be on stream 0")
-        if f.flags & 0x1:
+        if f.flags & 0x1:               # ACK: eş ilan ettiğimiz pencereleri biliyor
+            self._wu_conn_threshold, self._wu_stream_threshold = h2_wu_thresholds(self._h2, acked=True)
             return
         p = f.payload
         if len(p) % 6:
@@ -723,7 +734,7 @@ class Http2Connection:
                 io: "Optional[IOTimeouts]" = None) -> "tuple[int, list[tuple[str, str]], bytes]":
         """Tam yanıt: ``(durum, başlıklar, gövde)``."""
         st = self.request_stream(method, authority, path, headers, body, scheme, io, streaming=False)
-        return st.status, st.headers, b"".join(st._chunks)
+        return st.status, st.headers, st._body.getvalue()
 
     def _send_data(self, st: H2ClientStream, body: _Body) -> None:
         """Gövde DATA frame'leriyle; END_STREAM SON frame'dedir (kaynak bitince bilindiğinden

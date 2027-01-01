@@ -1,13 +1,18 @@
                           
 import re
 from typing import Any
-from urllib.parse import urlparse, urlencode, parse_qs, quote, unquote
+from urllib.parse import urlsplit, urlencode, parse_qs, quote, unquote
 
 from ..exceptions import InvalidURL
 
 # ASCII dışı, denetim karakterleri ve RFC 3986'nın host'ta izin vermediği imler.
 _BAD_HOST = re.compile(r'[^!$-;=A-Z\[\]_a-z~]')
 _KEEP = "".join(chr(c) for c in range(128) if c != 32)      # denetim karakterini istek yolu reddeder
+
+# Olağan URL (ASCII, kimliksiz, IPv6'sız): istek başına birkaç URL kurulur, genel ayrıştırıcı
+# pahalıdır. Uymayan her şey (büyük harfli şema, IDN, boşluk, hatalar) genel yoldan geçer.
+_SIMPLE = re.compile(r"(https?)://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,4}))?"
+                     r"(/[!\"$->@-~]*)?(?:\?([!\"$-~]*))?(?:#[!-~]*)?")
 
 class QueryParams:
     """Immutable (değişmez) query parametreleri yönetimi."""
@@ -28,8 +33,19 @@ class URL:
     """Immutable URL nesnesi."""
 
     def __init__(self, url: str):
+        self._params: "QueryParams | None" = None    # ilk erişimde ayrıştırılır (bkz. property)
+        m = _SIMPLE.fullmatch(url) if type(url) is str else None
+        if m is not None:
+            scheme, host, port, path, query = m.groups()
+            self.scheme: str = scheme
+            self.host: str = host.lower()
+            self.username = self.password = ""
+            self.port: int = (int(port) if port else 0) or (443 if scheme == "https" else 80)
+            self.path: str = path or "/"
+            self.raw_query: str = query or ""
+            return
         try:
-            parsed = urlparse(url)
+            parsed = urlsplit(url)
         except ValueError as e:
             raise InvalidURL(f"{e}: {url!r}") from e
         self.scheme = (parsed.scheme or "https").lower()
@@ -66,9 +82,6 @@ class URL:
         # tekrar eden anahtarların düzeni değişir, kodlama farklılaşır. İmza
         # doğrulayan API'lerde bu doğrudan 403 demektir.
         self.raw_query = parsed.query
-        # ``params`` ilk erişimde ayrıştırılır (bkz. property): istek başına birkaç
-        # URL kurulur ve neredeyse hiçbiri sorguyu sözlük olarak kullanmaz.
-        self._params: "QueryParams | None" = None
 
     @property
     def params(self) -> QueryParams:
