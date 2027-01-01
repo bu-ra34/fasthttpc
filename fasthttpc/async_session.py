@@ -14,7 +14,7 @@ from . import _backend as B
 from ._log import get_logger
 from . import _api
 from ._api import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
-                   ParamsArg, TimeoutArg)
+                   ParamsArg, ProxyArg, TimeoutArg)
 from ._body import StreamingBody, UnrewindableBodyError
 from .auth import resolve_auth, netrc_credentials, BasicAuth
 
@@ -42,7 +42,7 @@ from .protocol.async_h2 import AsyncHttp2Connection, H2StreamRefused
 from .protocol.http2_parser import Http2ConnectionError, Http2StreamError
 from .transport.proxy import (ProxyConfig, ProxyError, absolute_form, async_connect_to_proxy,
                               async_connect_via_proxy, authority, forward_proxy_headers,
-                              parse_proxy_url, select_proxy)
+                              parse_proxy_url, resolve_proxy, select_proxy)
 from .transport.happy_eyeballs import CONNECTION_ATTEMPT_DELAY
 
 if TYPE_CHECKING:
@@ -355,7 +355,7 @@ class AsyncSession:
 
     def __init__(
         self,
-        impersonate:     str   = "chrome_158",
+        impersonate:     "str | None" = "chrome_158",
         timeout:         "Union[float, int, Timeout]" = 30.0,
         max_redirects:   int   = 10,
         max_connections: int   = 100,
@@ -378,6 +378,7 @@ class AsyncSession:
         params:          ParamsArg       = None,
         *,
         cert:            "ClientCert | str | os.PathLike[str] | tuple[Any, ...] | None" = None,
+        base_url:        "str | URL"     = "",
     ) -> None:
         # Eski sunucu uyumluluk modu (bkz. Session ve security/tls12_legacy.py); varsayılan False.
         from .security.tls12_legacy import normalize_legacy
@@ -395,6 +396,8 @@ class AsyncSession:
         self.hooks         = _api.normalize_hooks(hooks)
         self.event_hooks   = _api.normalize_event_hooks(event_hooks)
         self.trust_env     = trust_env
+        # Göreli URL'lerin eklendiği taban (httpx gibi); sonradan değiştirilebilir.
+        self.base_url      = _api.check_base_url(base_url)
         self.params        = params
         # mTLS (oturum düzeyi): yol | (cert, key) | (cert, key, parola) | ClientCert
         from .security.client_cert import ClientCert
@@ -598,12 +601,20 @@ class AsyncSession:
 
     def _select_proxy(self, u: URL) -> "tuple[Optional[ProxyConfig], Optional[str]]":
         """(ProxyConfig, rotator URL'i). Rotasyon açıksa o, değilse proxy=/proxies=,
-        o da yoksa (trust_env) ortam değişkenleri (NO_PROXY dahil)."""
+        o da yoksa (trust_env) ortam değişkenleri (NO_PROXY dahil). İstek düzeyi ``proxy=``
+        hepsini ezer."""
+        override = _api.proxy_override(self)
+        if override is not USE_CLIENT_DEFAULT:
+            return resolve_proxy(override, u.scheme), None
         if self._rotator is not None:
             url = self._rotator.next()
             if url:
                 return parse_proxy_url(url), url
         return select_proxy(u.scheme, u.host, u.port, self._proxy_spec, self._env_proxies), None
+
+    def _direct(self) -> bool:
+        """Bu istek ``proxy=None`` ile açıkça doğrudan mı gidiyor?"""
+        return _api.proxy_override(self) is None
 
     async def _connect(self, host: str, port: int, proxy: Optional[ProxyConfig], *,
                        alpn: "Optional[list[str]]" = None, tls: bool = True,
@@ -942,7 +953,7 @@ class AsyncSession:
             check_header_field(k, str(v))
         if (self._h3 is not None and u.scheme == "https"     # h3 yalnızca https
                 and not isinstance(raw_body, StreamingBody)):  # akış: _raw_request belleğe aldı
-            if proxy is not None or self._rotator is not None:
+            if proxy is not None or (self._rotator is not None and not self._direct()):
                 if self._h3.state.force:
                     raise ConnectionError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
             else:
@@ -1482,7 +1493,8 @@ class AsyncSession:
     def _h3_may_try(self, u: URL, proxy: Optional[ProxyConfig]) -> bool:
         """Bu istek için HTTP/3 denenecek mi (h3 açık, https, proxy yok, hedef biliniyor)?"""
         h3 = self._h3
-        return (h3 is not None and u.scheme == "https" and proxy is None and self._rotator is None
+        return (h3 is not None and u.scheme == "https" and proxy is None
+                and (self._rotator is None or self._direct())
                 and h3.state.target_for(u.host, u.port) is not None)
 
     async def _send(self, method: str, url: str, headers: Optional[HeaderDict] = None,
@@ -1636,6 +1648,7 @@ class AsyncSession:
         timeout:         TimeoutArg = USE_CLIENT_DEFAULT,
         hooks:           "dict[str, Any] | None" = None,
         stream:          bool       = False,
+        proxy:           ProxyArg   = USE_CLIENT_DEFAULT,
     ) -> Response:
         """HTTP isteği. ``stream=True``: gövde OKUNMADAN döner; ``async for c in
         r.aiter_bytes()``, ``await r.aread()`` ile okunur, ``await r.aclose()`` (ya da
@@ -1644,9 +1657,11 @@ class AsyncSession:
         ``params`` (dict/liste/str; URL'deki sorguya eklenir), ``cookies`` (yalnızca bu
         istek için; yönlendirmede başka origin'e gitmez), ``auth`` (oturumunkini ezer;
         ``None`` oturum auth'unu kapatır), ``timeout`` (float, ``(connect, read)`` ya da
-        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``).
+        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``),
+        ``proxy`` (bu istek ve yönlendirmeleri için oturumunkini ezer: URL ya da
+        ``{"https": url}``; ``None`` doğrudan bağlanır, ortam değişkenlerine de bakmaz).
         """
-        url, url_creds = _api.split_userinfo(url)
+        url, url_creds = _api.split_userinfo(_api.join_base(self.base_url, url))
         url = _api.apply_params(url, self.params, params)
         current_url    = url
         redirect_count = 0
@@ -1657,10 +1672,12 @@ class AsyncSession:
         req_hooks = _api.normalize_hooks(hooks)
         req_cookies = _api.parse_cookie_arg(cookies)
         tmo = _api.resolve_timeout(timeout, self.timeout)
-        token = _api.set_timeout_override(self, tmo)
         hkw = _api.hook_kwargs(self, tmo or self.timeout)
         first_origin = URL(current_url).origin
         retry_plugins = [p for p in self._plugins if isinstance(p, RetryPlugin)]
+        # try'dan hemen önce: arada bir hata çıkarsa ayar sonraki isteğe sızmasın.
+        proxy_token = _api.set_proxy_override(self, proxy)
+        token = _api.set_timeout_override(self, tmo)
         try:
             while True:
                 cur = URL(current_url)
@@ -1739,6 +1756,7 @@ class AsyncSession:
                 logger.debug("Yönlendirme (%s) -> %s", resp.status_code, current_url)
         finally:
             _api.reset_timeout_override(token)
+            _api.reset_proxy_override(proxy_token)
 
     def _merged_headers(self, headers: HeadersArg) -> HeaderDict:
         """Oturum başlıkları + istek başlıkları (istek kazanır; büyük/küçük harf
@@ -1765,70 +1783,77 @@ class AsyncSession:
     async def get(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = True,
                   params: ParamsArg = None, cookies: CookiesArg = None,
                   auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                  hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                  hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                  proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("GET", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks, stream=stream)
+                                  hooks=hooks, stream=stream, proxy=proxy)
 
     async def post(self, url: "str | URL", data: Any = None, json: Any = None,
                    headers: HeadersArg = None, files: "dict[str, Any] | None" = None,
                    allow_redirects: bool = True, params: ParamsArg = None,
                    cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                    timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
-                   stream: bool = False) -> Response:
+                   stream: bool = False,
+                   proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("POST", url, data=data, json=json, headers=headers, files=files,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def put(self, url: "str | URL", data: Any = None, json: Any = None,
                   headers: HeadersArg = None, files: "dict[str, Any] | None" = None,
                   allow_redirects: bool = True, params: ParamsArg = None,
                   cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
-                  stream: bool = False) -> Response:
+                  stream: bool = False,
+                  proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("PUT", url, data=data, json=json, headers=headers, files=files,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def patch(self, url: "str | URL", data: Any = None, json: Any = None,
                     headers: HeadersArg = None, allow_redirects: bool = True,
                     params: ParamsArg = None, cookies: CookiesArg = None,
                     auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                    hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                    hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                    proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("PATCH", url, data=data, json=json, headers=headers,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def delete(self, url: "str | URL", headers: HeadersArg = None,
                      allow_redirects: bool = True, params: ParamsArg = None,
                      cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                      timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                     hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                     hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                     proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("DELETE", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks, stream=stream)
+                                  hooks=hooks, stream=stream, proxy=proxy)
 
     async def head(self, url: "str | URL", headers: HeadersArg = None,
                    allow_redirects: bool = False, params: ParamsArg = None,
                    cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
-                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None) -> Response:
+                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
+                   proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         """HEAD; ``allow_redirects`` varsayılanı ``False`` (requests/httpx gibi)."""
         return await self.request("HEAD", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks)
+                                  hooks=hooks, proxy=proxy)
 
     async def options(self, url: "str | URL", headers: HeadersArg = None,
                       allow_redirects: bool = True, params: ParamsArg = None,
                       cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                       timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                      hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                      hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                      proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("OPTIONS", url, headers=headers,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def gather(self, *requests: "tuple[Any, ...]") -> list[Response]:
         """
@@ -1850,7 +1875,7 @@ class AsyncSession:
 
     async def ws_connect(self, url: str) -> "AsyncWebSocket":
         """Async WebSocket bağlantısı açar."""
-        return await AsyncWebSocket.connect(url, self)
+        return await AsyncWebSocket.connect(_api.join_base(self.base_url, url), self)
 
     async def websocket(self, url: str) -> "AsyncWebSocket":
         """Senkron ``Session.websocket`` ile aynı ad (``ws_connect`` takma adı)."""

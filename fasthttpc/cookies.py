@@ -16,6 +16,9 @@ Amaç tam bir tarayıcı uyumluluğu değil, çerezlerin yanlış hedefe gitmeme
 from __future__ import annotations
 
 import ipaddress
+import math
+import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +26,9 @@ from email.utils import parsedate_to_datetime
 from typing import Iterable, Optional
 
 from ._psl import is_public_suffix, to_ascii
+
+_NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
+_HTTP_ONLY = "#HttpOnly_"
 
 
 @dataclass
@@ -254,6 +260,65 @@ class CookieJar:
         # RFC 6265 §5.4: daha uzun path önce gönderilir
         matched.sort(key=lambda c: -len(c.path))
         return "; ".join(f"{c.name}={c.value}" for c in matched)
+
+    def save(self, path: "str | os.PathLike[str]", *, session_cookies: bool = True) -> int:
+        """Çerezleri Netscape ``cookies.txt`` dosyasına yazar (curl, wget ve tarayıcı
+        eklentileriyle aynı biçim); yazılan çerez sayısını döner.
+
+        Dosya oturum anahtarları içerir: yalnız sahibi okuyabilecek izinle (0600) ve tek
+        adımda (yarım dosya kalmadan) yazılır. ``session_cookies=False``: bitiş tarihi
+        olmayan (tarayıcı kapanınca silinen) çerezler yazılmaz."""
+        with self._lock:
+            snapshot = list(self._cookies.values())
+        lines = [_NETSCAPE_HEADER]
+        for c in snapshot:
+            if c.is_expired() or (c.expires_at is None and not session_cookies):
+                continue
+            lines.append("\t".join((
+                (_HTTP_ONLY if c.http_only else "") + ("" if c.host_only else ".") + c.domain,
+                "FALSE" if c.host_only else "TRUE", c.path, "TRUE" if c.secure else "FALSE",
+                "0" if c.expires_at is None else str(math.ceil(c.expires_at)), c.name, c.value)))
+        target = os.fspath(path)
+        fd, tmp = tempfile.mkstemp(prefix=".cookies-", dir=os.path.dirname(target) or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:    # mkstemp: 0600
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp, target)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+        return len(lines) - 1
+
+    def load(self, path: "str | os.PathLike[str]") -> int:
+        """:meth:`save` ile ya da curl/tarayıcı eklentisiyle yazılmış ``cookies.txt``'yi
+        kavanoza EKLER (aynı çerez ezilir); eklenen sayıyı döner. Süresi geçenler atlanır;
+        bozuk satırda hiçbir çerez eklenmeden :class:`ValueError`."""
+        found: list[Cookie] = []
+        with open(path, encoding="utf-8") as f:
+            for no, raw in enumerate(f, 1):
+                line = raw.rstrip("\r\n")
+                http_only = line.startswith(_HTTP_ONLY)
+                if http_only:
+                    line = line[len(_HTTP_ONLY):]
+                elif not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.split("\t", 6)
+                try:
+                    domain, sub, cpath, secure, expires, name, value = parts
+                    when = float(expires or 0)      # http.cookiejar oturum çerezinde boş bırakır
+                except ValueError:
+                    raise ValueError(f"{os.fspath(path)}, line {no}: not a Netscape "
+                                     "cookies.txt entry (7 tab separated fields expected).") from None
+                cookie = Cookie(
+                    name=name, value=value, domain=to_ascii(domain.lstrip(".")),
+                    path=cpath or "/", secure=secure.upper() == "TRUE", http_only=http_only,
+                    expires_at=when or None, host_only=sub.upper() != "TRUE")
+                if cookie.domain and not cookie.is_expired():
+                    found.append(cookie)
+        with self._lock:
+            for c in found:
+                self._cookies[(c.domain, c.path, c.name)] = c
+        return len(found)
 
     def clear(self) -> None:
         with self._lock:

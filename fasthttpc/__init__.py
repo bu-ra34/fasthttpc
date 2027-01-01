@@ -9,6 +9,12 @@ ve plugin sistemi içerir. HTTP/3 deneyseldir ve isteğe bağlıdır
 
 Hızlı başlangıç::
 
+    import fasthttpc
+
+    r = fasthttpc.get("https://httpbin.org/get")
+
+Oturumla (aynı siteye birden çok istekte çok daha hızlı)::
+
     from fasthttpc import Session, Timeout
 
     with Session(impersonate="chrome_131") as s:
@@ -64,6 +70,7 @@ from .plugins import Plugin, RetryPlugin, LoggingPlugin, RateLimitPlugin
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth
 from ._api import USE_CLIENT_DEFAULT
 from ._body import UnrewindableBodyError
+from .api import delete, get, head, options, patch, post, put, request, stream
 
 __version__ = "0.8.0"
 __author__  = "Buğra"
@@ -108,4 +115,13 @@ __all__ = [
     "DigestAuth",
     "USE_CLIENT_DEFAULT",
     "UnrewindableBodyError",
+    "request",
+    "stream",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
 ]

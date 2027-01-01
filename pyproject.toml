@@ -145,4 +145,6 @@ files = [
     "fasthttpc/transport/iotimeout.py",
     "fasthttpc/multipart.py",
     "fasthttpc/_body.py",
+    "fasthttpc/api.py",
+    "fasthttpc/security/os_trust.py",
 ]

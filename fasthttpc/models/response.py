@@ -541,6 +541,21 @@ class Response:
                                                                                
 
     @property
+    def cookies(self) -> "dict[str, str]":
+        """Bu yanıtın koyduğu çerezler (``ad -> değer``); silinen/süresi geçen ve bu sitenin
+        koyamayacağı çerezler yoktur. Yönlendirmedekiler ``r.history``'dedir; oturumun
+        bütün çerezleri için ``Session.cookies``."""
+        from ..cookies import CookieJar
+        from .urls import URL
+        raw = self.headers.get_list("set-cookie")
+        if not raw or not self.url:
+            return {}
+        u = URL(self.url)
+        jar = CookieJar()
+        jar.update_from_headers(raw, u.host, u.path, secure_origin=u.scheme == "https")
+        return jar.as_dict()
+
+    @property
     def links(self) -> dict[str, dict[str, str]]:
         """
         ``Link`` başlığını parse ederek sözlük döner.

@@ -24,10 +24,11 @@ from .models.urls     import URL
 from .models.headers  import Headers, check_header_field, check_request_line
 from .models.request  import Request
 from .models.response import Response, HTTPStatusError
-from .transport.connection_pool import POOL_CLOSED_MESSAGE, ConnectionPool
+from .transport.connection_pool import DIRECT, POOL_CLOSED_MESSAGE, ConnectionPool
 from .transport.iotimeout       import IOTimeouts, is_attributed, total_timeout_error
 from .transport.plain           import PlainSocket
-from .transport.proxy           import ProxyConfig, absolute_form, authority, forward_proxy_headers
+from .transport.proxy           import (ProxyConfig, absolute_form, authority, forward_proxy_headers,
+                                         resolve_proxy)
 from .security.tls_adapter      import TLSAdapter
 from .security.alerts          import describe_alert
 from .protocol.http1_parser     import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
@@ -48,7 +49,7 @@ from .fingerprint import drop_h2_only_defaults, merge_default_headers, order_h1
 from ._log       import get_logger
 from . import _api
 from ._api       import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
-                          ParamsArg, TimeoutArg)
+                          ParamsArg, ProxyArg, TimeoutArg)
 from ._body      import StreamingBody, UnrewindableBodyError
 from .auth       import resolve_auth, netrc_credentials, BasicAuth
 from .plugins    import Plugin, RetryPlugin, call_sync
@@ -72,7 +73,7 @@ _BodyGen = Generator[bytes, None, None]
 # Yalnızca gerektiğinde geçirilen isteğe bağlı anahtar kelime argümanları (varsayılan
 # çağrılar bit bit aynı kalsın diye): ``**`` ile açılınca mypy anahtarları tek tek denetler.
 class _AcquireKw(TypedDict, total=False):
-    proxy: str
+    proxy: "str | ProxyConfig"
     connect_timeout: Optional[float]
     io: IOTimeouts
 
@@ -113,7 +114,6 @@ def _proxy_spec(proxy: "ProxySpec", proxies: "ProxySpec") -> "ProxySpec":
     if proxy is not None and proxies is not None:
         raise ValueError("proxy= ve proxies= birlikte verilemez.")
     spec = proxy if proxy is not None else proxies
-    from .transport.proxy import resolve_proxy
     for scheme in ("https", "http"):
         resolve_proxy(spec, scheme)  # hatalı URL'i erken (Session kurulurken) yakala
     return spec
@@ -388,7 +388,7 @@ class Session:
 
     def __init__(
         self,
-        impersonate:     str                          = "chrome_158",
+        impersonate:     "str | None"                 = "chrome_158",
         max_connections: int                          = 10,
         timeout:         Union[float, int, Timeout]   = 30.0,
         max_redirects:   int                          = 10,
@@ -411,6 +411,7 @@ class Session:
         params:          ParamsArg                    = None,
         *,
         cert:            "ClientCert | str | os.PathLike[str] | tuple[Any, ...] | None" = None,
+        base_url:        "str | URL"     = "",
     ) -> None:
         # Eski sunucu uyumluluk modu: YALNIZCA açıkça True verilirse TLS 1.2 CBC/statik RSA/EMS'siz
         # sunucular kabul edilir (sertifika doğrulaması ve DOWNGRD kontrolü AYNEN sürer).
@@ -423,6 +424,8 @@ class Session:
         self.hooks         = _api.normalize_hooks(hooks)
         self.event_hooks   = _api.normalize_event_hooks(event_hooks)
         self.trust_env     = trust_env
+        # Göreli URL'lerin eklendiği taban (httpx gibi); sonradan değiştirilebilir.
+        self.base_url      = _api.check_base_url(base_url)
         self.params        = params
         self._plugins: list[Plugin] = []
         # mTLS (oturum düzeyi): cert= yol | (cert, key) | (cert, key, parola) | ClientCert.
@@ -592,14 +595,21 @@ class Session:
     def _h3_may_try(self, u: URL) -> bool:
         """Bu istek için HTTP/3 denenecek mi (h3 açık, https, proxy yok, hedef biliniyor)?"""
         h3 = self._h3
-        return (h3 is not None and u.scheme == "https" and self._rotator is None
-                and self.pool.proxy_for(u) is None and h3.state.target_for(u.host, u.port) is not None)
+        return (h3 is not None and u.scheme == "https" and not self._uses_proxy(u)
+                and h3.state.target_for(u.host, u.port) is not None)
+
+    def _uses_proxy(self, u: URL) -> bool:
+        """Bu istek bir proxy'den mi geçecek (istek düzeyi > rotasyon > oturum/ortam)?"""
+        override = _api.proxy_override(self)
+        if override is not USE_CLIENT_DEFAULT:
+            return resolve_proxy(override, u.scheme) is not None
+        return self._rotator is not None or self.pool.proxy_for(u) is not None
 
     def _h3_attempt(self, req: Request, metrics: "RequestMetrics | None") -> "Response | None":
         """HTTP/3 denemesi: Response ya da None (h2/h1'e düş). Ayrıntı: fasthttpc.http3."""
         h3 = self._h3
         assert h3 is not None    # yalnızca http3= etkinken çağrılır
-        if self._rotator is not None or self.pool.proxy_for(req.url) is not None:
+        if self._uses_proxy(req.url):
             # UDP bir HTTP proxy'sinden geçemez.
             if h3.state.force:
                 raise ConnectionError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
@@ -950,6 +960,7 @@ class Session:
                 return h3_resp
 
         retry_count = 0
+        override = _api.proxy_override(self)
         while retry_count < 2:
             if metrics:
                 metrics.connect_start = time.perf_counter()
@@ -960,11 +971,16 @@ class Session:
             got_bytes = False
             attempt_start = time.perf_counter()     # Timeout.total buradan sayılır
             try:
-                rot_proxy = self._rotator.next() if self._rotator is not None else None
-                acq: _AcquireKw = {"proxy": rot_proxy} if rot_proxy is not None else {}
+                acq: _AcquireKw = {}
+                if override is not USE_CLIENT_DEFAULT:          # istek düzeyi proxy=
+                    acq["proxy"] = resolve_proxy(override, req.url.scheme) or DIRECT
+                elif self._rotator is not None:
+                    rot_proxy = self._rotator.next()
+                    if rot_proxy is not None:
+                        acq["proxy"] = rot_proxy
                 if self._tmo() is not self.timeout:    # istek düzeyi timeout=
                     acq["connect_timeout"] = self._tmo().connect_timeout
-                if (rot_proxy is not None or self.pool.proxy is not None
+                if ("proxy" in acq or self.pool.proxy is not None
                         or self.pool.env_proxies is not None):
                     # Proxy tüneli (CONNECT/SOCKS5) gönderimleri: write (+ kalan total).
                     total = self._tmo().total
@@ -1409,13 +1425,16 @@ class Session:
         timeout:         TimeoutArg = USE_CLIENT_DEFAULT,
         hooks:           "dict[str, Any] | None" = None,
         stream:          bool       = False,
+        proxy:           ProxyArg   = USE_CLIENT_DEFAULT,
     ) -> Response:
         """HTTP isteği. requests/httpx uyumlu ek parametreler:
 
         ``params`` (dict/liste/str; URL'deki sorguya eklenir), ``cookies`` (yalnızca bu
         istek için; yönlendirmede başka origin'e gitmez), ``auth`` (oturumunkini ezer;
         ``None`` oturum auth'unu kapatır), ``timeout`` (float, ``(connect, read)`` ya da
-        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``).
+        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``),
+        ``proxy`` (bu istek ve yönlendirmeleri için oturumunkini ezer: URL ya da
+        ``{"https": url}``; ``None`` doğrudan bağlanır, ortam değişkenlerine de bakmaz).
 
         ``stream=True``: gövde OKUNMADAN döner; ``r.iter_content``/``iter_lines``/
         ``iter_bytes``/``raw`` ile okunur, ``r.close()`` (ya da ``with``) ile bırakılır.
@@ -1426,7 +1445,7 @@ class Session:
         """
         if self._closed:
             raise RuntimeError(POOL_CLOSED_MESSAGE)
-        url, url_creds = _api.split_userinfo(url)
+        url, url_creds = _api.split_userinfo(_api.join_base(self.base_url, url))
         url = _api.apply_params(url, self.params, params)
         current_url    = url
         redirect_count = 0
@@ -1437,10 +1456,12 @@ class Session:
         req_hooks = _api.normalize_hooks(hooks)
         req_cookies = _api.parse_cookie_arg(cookies)
         tmo = _api.resolve_timeout(timeout, self.timeout)
-        token = _api.set_timeout_override(self, tmo)
         hkw = _api.hook_kwargs(self, tmo or self.timeout)
         first_origin = URL(current_url).origin
         retry_plugins = [p for p in self._plugins if isinstance(p, RetryPlugin)]
+        # try'dan hemen önce: arada bir hata çıkarsa ayar sonraki isteğe sızmasın.
+        proxy_token = _api.set_proxy_override(self, proxy)
+        token = _api.set_timeout_override(self, tmo)
         try:
             while True:
                 cur = URL(current_url)
@@ -1519,6 +1540,7 @@ class Session:
                 logger.debug("Yönlendirme (%s) -> %s", resp.status_code, current_url)
         finally:
             _api.reset_timeout_override(token)
+            _api.reset_proxy_override(proxy_token)
 
     def _merged_headers(self, headers: HeadersArg) -> HeaderDict:
         """Oturum başlıkları + istek başlıkları (istek kazanır; büyük/küçük harf
@@ -1545,10 +1567,11 @@ class Session:
     def get(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = True,
             params: ParamsArg = None, cookies: CookiesArg = None,
             auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-            hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+            hooks: "dict[str, Any] | None" = None, stream: bool = False,
+            proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("GET", url, headers=headers, allow_redirects=allow_redirects,
                             params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def websocket(self, url: str) -> "WebSocketConnection":
         """
@@ -1562,61 +1585,68 @@ class Session:
                 opcode, payload = ws.recv()
         """
         from .protocol.http2_parser import WebSocketConnection
-        return WebSocketConnection.handshake(self, url)
+        return WebSocketConnection.handshake(self, _api.join_base(self.base_url, url))
 
     def post(self, url: "str | URL", data: Any = None, json: Any = None, headers: HeadersArg = None,
              files: "dict[str, Any] | None" = None, allow_redirects: bool = True,
              params: ParamsArg = None, cookies: CookiesArg = None,
              auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-             hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+             hooks: "dict[str, Any] | None" = None, stream: bool = False,
+             proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("POST", url, data=data, json=json, headers=headers, files=files,
                             allow_redirects=allow_redirects, params=params, cookies=cookies,
                             auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def put(self, url: "str | URL", data: Any = None, json: Any = None, headers: HeadersArg = None,
             files: "dict[str, Any] | None" = None, allow_redirects: bool = True,
             params: ParamsArg = None, cookies: CookiesArg = None,
             auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-            hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+            hooks: "dict[str, Any] | None" = None, stream: bool = False,
+            proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("PUT", url, data=data, json=json, headers=headers, files=files,
                             allow_redirects=allow_redirects, params=params, cookies=cookies,
                             auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def patch(self, url: "str | URL", data: Any = None, json: Any = None,
               headers: HeadersArg = None, allow_redirects: bool = True, params: ParamsArg = None,
               cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
               timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
-              stream: bool = False) -> Response:
+              stream: bool = False,
+              proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("PATCH", url, data=data, json=json, headers=headers,
                             allow_redirects=allow_redirects, params=params, cookies=cookies,
                             auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def delete(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = True,
                params: ParamsArg = None, cookies: CookiesArg = None,
                auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-               hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+               hooks: "dict[str, Any] | None" = None, stream: bool = False,
+               proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("DELETE", url, headers=headers, allow_redirects=allow_redirects,
                             params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def head(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = False,
              params: ParamsArg = None, cookies: CookiesArg = None,
              auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-             hooks: "dict[str, Any] | None" = None) -> Response:
+             hooks: "dict[str, Any] | None" = None,
+             proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         """HEAD; ``allow_redirects`` varsayılanı ``False`` (requests/httpx gibi)."""
         return self.request("HEAD", url, headers=headers, allow_redirects=allow_redirects,
-                            params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks)
+                            params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks,
+                            proxy=proxy)
 
     def options(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = True,
                 params: ParamsArg = None, cookies: CookiesArg = None,
                 auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return self.request("OPTIONS", url, headers=headers, allow_redirects=allow_redirects,
                             params=params, cookies=cookies, auth=auth, timeout=timeout, hooks=hooks,
-                            stream=stream)
+                            stream=stream, proxy=proxy)
 
     def pre_warm(self, hosts: list[str], count: int = 2) -> dict[str, int]:
         return self.pool.prewarm(

@@ -7,6 +7,7 @@ durur; senkron ve asenkron oturum aynı kodu kullanır (davranış farkı olmaz)
 from __future__ import annotations
 
 import contextvars
+import re
 from http.cookies import SimpleCookie
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, TypeAlias, Union
 from urllib.parse import unquote, urlencode, urlsplit
@@ -28,6 +29,9 @@ CookiesArg: TypeAlias = Any
 AuthArg: TypeAlias = Any
 # float/int, ``(connect, read)``, Timeout, None ya da USE_CLIENT_DEFAULT (bkz. resolve_timeout).
 TimeoutArg: TypeAlias = Any
+# İstek düzeyi proxy: URL, ProxyConfig, şema sözlüğü, ``None`` (doğrudan) ya da
+# USE_CLIENT_DEFAULT (oturumunki).
+ProxyArg: TypeAlias = Any
 # Kullanıcı başlıkları: Mapping (dict, Headers...) ya da (ad, değer) listesi; değeri
 # ``None`` olan başlık profil/oturum varsayılanını KALDIRIR.
 HeadersArg: TypeAlias = Union[Mapping[str, Optional[str]], list[tuple[str, Optional[str]]], None]
@@ -105,6 +109,37 @@ def apply_params(url: str, session_params: ParamsArg, request_params: ParamsArg)
     if url.endswith(("?", "&")):
         sep = ""
     return f"{url}{sep}{extra}{frag}"
+
+
+# --- base_url --------------------------------------------------------------------
+
+_ABSOLUTE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def check_base_url(base_url: object) -> str:
+    """``base_url=`` doğrulanmış metin olarak (``""``: yok)."""
+    base = str(base_url or "").strip()
+    if not base:
+        return ""
+    parts = urlsplit(base)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"base_url must be an absolute http(s) URL, got {base!r}.")
+    if parts.query or parts.fragment:
+        raise ValueError(f"base_url must not contain a query or fragment: {base!r}.")
+    return base
+
+
+def join_base(base: str, url: Any) -> Any:
+    """Göreli ``url``'yi ``base_url``'in yoluna ekler (httpx gibi: ``/a`` da taban yolun
+    ALTINA gider). Mutlak URL olduğu gibi kalır."""
+    if not base or not isinstance(url, str) or _ABSOLUTE_RE.match(url):
+        return url
+    if url.startswith("//"):
+        raise ValueError(f"Scheme-relative URL is not allowed with base_url: {url!r}.")
+    base = base.rstrip("/")
+    if url[:1] in ("?", "#", ""):
+        return base + url
+    return f"{base}/{url.lstrip('/')}"
 
 
 # --- URL'deki kimlik ----------------------------------------------------------
@@ -339,6 +374,33 @@ def reset_timeout_override(token: _OverrideToken) -> None:
 def effective_timeout(owner: object, default: Timeout) -> Timeout:
     cur = _TIMEOUT_OVERRIDE.get()
     return cur[1] if cur is not None and cur[0] is owner else default
+
+
+# --- istek düzeyi proxy ---------------------------------------------------------------
+
+_PROXY_OVERRIDE: "contextvars.ContextVar[Optional[tuple[object, ProxyArg]]]" = contextvars.ContextVar(
+    "fasthttpc_proxy_override", default=None)
+
+
+def set_proxy_override(owner: object, proxy: ProxyArg) -> "contextvars.Token[Any] | None":
+    """İstek boyunca geçerli ``proxy=``; oturum varsayılanıysa hiçbir şey yapmaz (``None``)."""
+    if proxy is USE_CLIENT_DEFAULT:
+        return None
+    from .transport.proxy import resolve_proxy
+    for scheme in ("https", "http"):
+        resolve_proxy(proxy, scheme)            # hatalı URL'i bağlanmadan yakala
+    return _PROXY_OVERRIDE.set((owner, proxy))
+
+
+def reset_proxy_override(token: "contextvars.Token[Any] | None") -> None:
+    if token is not None:
+        _PROXY_OVERRIDE.reset(token)
+
+
+def proxy_override(owner: object) -> ProxyArg:
+    """Etkin istek düzeyi proxy ya da USE_CLIENT_DEFAULT."""
+    cur = _PROXY_OVERRIDE.get()
+    return cur[1] if cur is not None and cur[0] is owner else USE_CLIENT_DEFAULT
 
 
 # --- hook'lar -------------------------------------------------------------------

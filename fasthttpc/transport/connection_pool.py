@@ -58,6 +58,10 @@ _TCP_FASTOPEN_CONNECT = getattr(socket, "TCP_FASTOPEN_CONNECT", 30)
 # isteğin kesin başarısız olması demektir.
 DEFAULT_IDLE_TIMEOUT = 30.0
 
+# ``acquire(proxy=DIRECT)``: oturumun ve ortamın proxy'si yok sayılır, doğrudan bağlanılır
+# (bu bağlantılar proxy'lilerden ayrı havuzlanır).
+DIRECT = "direct"
+
 POOL_CLOSED_MESSAGE = "Session kapatıldı (close()); yeni istek gönderilemez."
 
 
@@ -258,7 +262,7 @@ class ConnectionPool:
 
 
     def acquire(self, url: URL, block: bool = True, timeout: Optional[float] = None,
-                proxy: Optional[str] = None,
+                proxy: "str | ProxyConfig | None" = None,
                 connect_timeout: Optional[float] = None,
                 io: "IOTimeouts | None" = None) -> HTTPConnection:
         """
@@ -268,8 +272,8 @@ class ConnectionPool:
         Dönen bağlantı çağırana ÖZELDİR (``release()`` edilene kadar başka iş
         parçacığına verilmez). Havuz kapatılmışsa ``RuntimeError``.
 
-        ``proxy``: proxy rotasyonu için istek başına proxy URL'i (``self.proxy``'yi
-        geçersiz kılar; bağlantılar proxy başına ayrı havuzlanır). ``io``: proxy
+        ``proxy``: istek başına proxy (rotasyon ya da istek düzeyi ``proxy=``; ``self.proxy``'yi
+        geçersiz kılar; bağlantılar proxy başına ayrı havuzlanır), ``DIRECT`` proxy'siz. ``io``: proxy
         tüneli gönderimlerinin süresi (bkz. :meth:`HTTPConnection.connect`).
         """
         if self._closed:
@@ -322,6 +326,7 @@ class ConnectionPool:
         try:
             conn.connect(timeout=connect_timeout or self.timeout, resolver=self.resolver,
                          proxy=(self.proxy_for(url) if proxy is None
+                                else None if proxy is DIRECT
                                 else resolve_proxy(proxy, url.scheme)),
                          **({"io": io} if io is not None else {}))
         except BaseException:
