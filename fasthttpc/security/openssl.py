@@ -27,7 +27,11 @@ if TYPE_CHECKING:
 
 ALPN_DEFAULT = ("h2", "http/1.1")
 
-# Python'un varsayılan listesi (Modules/_ssl.c) + statik RSA; SECLEVEL 1: 1024 bit/SHA-1 sertifikalar.
+# Python'un varsayılan listesi (Modules/_ssl.c). Dağıtımın derlediği Python (ör. Ubuntu'nun 3.12'si)
+# onun yerine OpenSSL'in geniş listesini kullanabilir: statik RSA (ileri gizlilik yok) ve SHA-1 MAC
+# her derlemede kapalı kalsın diye açıkça verilir. SECLEVEL yazılmaz: sistemin ayarı neyse o kalır.
+_CIPHERS = "ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:!aNULL:!eNULL:!aDSS:!SHA1:!AESCCM"
+# Aynı liste + statik RSA; SECLEVEL 1: 1024 bit/SHA-1 sertifikalar.
 _LEGACY_CIPHERS = ("@SECLEVEL=1:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:"
                    "RSA+AESGCM:RSA+AES:!aNULL:!eNULL:!aDSS:!AESCCM")
 _OP_LEGACY_SERVER_CONNECT = 0x4            # ssl.OP_LEGACY_SERVER_CONNECT (Python 3.12+)
@@ -49,6 +53,8 @@ def _new_context(file_keys: "tuple[Any, ...]", os_ders: "tuple[bytes, ...]", alp
     if legacy_tls:
         ctx.set_ciphers(_LEGACY_CIPHERS)
         ctx.options |= _OP_LEGACY_SERVER_CONNECT
+    else:
+        ctx.set_ciphers(_CIPHERS)
     ctx.set_alpn_protocols(list(alpn))
     return ctx
 

@@ -203,7 +203,9 @@ def test_istemci_sertifikasi_genel_ada_verilmez(kind, tmp_path):
             pass                                 # Go, sunucu sertifikası türündeki istemci sertifikasını reddedebilir
         finally:
             TLSClientConnection._finish_handshake = real
-    assert seen[0] == (False, False) and seen[1:] == [(True, True)]
+    # Go sertifikayı reddedince istek yeni bağlantıda bir kez daha denenebilir (zamanlamaya bağlı):
+    # her denemede önce genel ad (sertifika yok), sonra gerçek site (sertifika var)
+    assert seen and seen == [(False, False), (True, True)] * (len(seen) // 2)
 
 
 def test_websocket_ve_on_isitma(go):

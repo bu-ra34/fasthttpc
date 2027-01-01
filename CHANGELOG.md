@@ -98,6 +98,8 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
 ### Güvenlik
 - **FHC-10:** sunucunun seçtiği şifre takımı, grup ve ALPN teklifle karşılaştırılır.
 - **FHC-16:** DoH sorgusundaki ad kodlanır.
+- `impersonate=None`: şifre takımları artık Python'un derlemesine bırakılmaz. Ubuntu'nun 3.12'si
+  gibi yapılar ileri gizliliği olmayan statik RSA takımlarını da teklif ediyordu.
 - Proxy rotasyonu hata mesajında ve günlükte proxy parolasını yazmaz.
 
 ## [0.8.0] — 2026-11-27

@@ -197,6 +197,14 @@ def test_statik_rsa_yalniz_legacy_tls_ile(mode, certs):
     assert r.content == b"ok" and r.tls_info["forward_secret"] is False and r.tls_info["legacy_tls"] is True
 
 
+def test_sifre_takimlari_derlemeden_bagimsiz():
+    """Python'un nasıl derlendiğinden bağımsız: her TLS 1.2 takımı ileri gizlilikli ve AEAD/SHA-2."""
+    from fasthttpc.security.openssl import client_context
+    names = [c["name"] for c in client_context().get_ciphers() if not c["name"].startswith("TLS_")]
+    assert names and all(n.startswith(("ECDHE-", "DHE-")) for n in names), names
+    assert not [n for n in names if n.endswith("-SHA") or "PSK" in n]
+
+
 @both
 def test_okuma_ve_baglanti_zaman_asimi(mode, certs):
     s = OneShot(certs, lambda c: time.sleep(1))
