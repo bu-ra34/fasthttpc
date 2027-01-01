@@ -1,4 +1,4 @@
-"""asyncio HTTP/3 istemcisi: aioquic sans-IO çekirdeği + asyncio DatagramProtocol.
+"""asyncio HTTP/3 istemcisi: sans-IO çekirdek (``engine.make_core``) + asyncio DatagramProtocol.
 
 Aynı QUIC bağlantısı üzerinde eşzamanlı istekler (stream multiplexing) ve akış (stream)
 yanıtı: ``stream()`` başlıkları döner, gövde parça parça ``aiter`` ile okunur.
@@ -10,8 +10,8 @@ import time
 from typing import AsyncIterator, Optional
 
 from ..security.cert_validator import CertificateValidationError
-from .core import (H3Core, Http3ConnectError, Http3Error, Http3RequestRefused, address_probe_window,
-                   authority_for)
+from .base import Http3ConnectError, Http3Error, address_probe_window, authority_for
+from .engine import Core, make_core
 from .options import Http3Options
 
 
@@ -46,7 +46,7 @@ class AsyncH3Connection:
         self._target = (connect_host, connect_port)
         self._opts = opts
         self._ca_path, self._impersonate = ca_path, impersonate
-        self.core: "Optional[H3Core]" = None
+        self.core: "Optional[Core]" = None
         self._transport = None
         self._timer: "Optional[asyncio.TimerHandle]" = None
         self._state_waiters: "list[asyncio.Future]" = []
@@ -61,7 +61,7 @@ class AsyncH3Connection:
             return
         try:
             self.core.receive(data, self._connected_addr)
-        except Exception as e:      # aioquic ayrıştırma hatası: bağlantıyı düşür
+        except Exception as e:      # ayrıştırma hatası: bağlantıyı düşür
             self.core.error = Http3Error(f"QUIC processing error: {e}")
             self.core._fail_all(self.core.error, mark_closed=True)
         self._after_event()
@@ -97,6 +97,8 @@ class AsyncH3Connection:
 
     def _after_event(self) -> None:
         core = self.core
+        if core is None:                # soket açıldı ama el sıkışma başlamadan hata geldi
+            return
         if self._transport is not None and not self._transport.is_closing():
             for data, _a in core.transmit():
                 self._transport.sendto(data)
@@ -180,8 +182,8 @@ class AsyncH3Connection:
 
     async def _handshake_on(self, addr, host, port, o, deadline: float, probe: "Optional[float]") -> None:
         self._connected_addr = addr
-        self.core = H3Core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
-                           idle_timeout=o.idle_timeout, clock=time.monotonic)
+        self.core = make_core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
+                              idle_timeout=o.idle_timeout, clock=time.monotonic)
         self.core.connect(addr)
         self._after_event()
         try:
@@ -229,6 +231,8 @@ class AsyncH3Connection:
 
     def _release(self, st) -> None:
         self.core.release(st)
+        if not self.core.closed:
+            self._after_event()         # yarıda bırakılan istek sunucuya bildirilir
         if self._retired and not self.core.streams:
             self._close_now()
 

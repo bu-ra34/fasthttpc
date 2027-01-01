@@ -4,12 +4,12 @@
 
 Pure-Python HTTP istemcisi: kendi TLS 1.3 / TLS 1.2 yığını, tarayıcı TLS ve
 HTTP/2 parmak izi taklidi (Chrome, Edge, Firefox, Safari), HTTP/2 multiplexing,
-senkron ve async API (asyncio ya da anyio üzerinden trio). Deneysel HTTP/3
-isteğe bağlı bir ek paket olarak gelir. Kendine ait C eklentisi yoktur:
+senkron ve async API (asyncio ya da anyio üzerinden trio). Tarayıcının
+QUIC parmak iziyle HTTP/3 deneyseldir. Kendine ait C eklentisi yoktur:
 derlenmiş çalışma zamanı bağımlılıkları primitifler (AEAD, X25519, ML-KEM,
 sertifika ayrıştırma) için `cryptography` ile `brotli` / `zstandard` içerik
 kod çözücüleridir (hepsi hazır wheel ile gelir); isteğe bağlı `http3` eki
-aioquic'i getirir.
+yalnızca eski profillerin istediği aioquic'i getirir.
 
 > **Durum: deneysel (alpha).** TLS yığını sıfırdan yazılmıştır. v0.2.0 ile sunucu
 > kimlik doğrulaması tam hâle geldi (aşağıya bakın). Kod kendi içimizde bir
@@ -22,7 +22,7 @@ aioquic'i getirir.
 ```bash
 pip install fasthttpc                  # brotli ve zstd kod çözücüleri dahil
 pip install "fasthttpc[trio]"          # AsyncSession'ı trio altında çalıştırmak için (anyio + trio)
-pip install "fasthttpc[http3]"         # deneysel HTTP/3 (aioquic)
+pip install "fasthttpc[http3]"         # eski profillerle HTTP/3 (aioquic)
 ```
 
 Python 3.10+. CI testleri Linux'ta Python 3.10 - 3.15, Windows ve macOS'ta
@@ -69,11 +69,13 @@ pytest        # ağ gerektirmez (canlı testler FASTHTTPC_LIVE=1 olmadan atlanı
 | Tip bilgisi | `py.typed` ile gelir |
 
 HTTP/3 (`http3=True`: Alt-Svc keşfi ve sessizce HTTP/2'ye düşüş, ya da
-`http3="force"`) **deneyseldir** ve varsayılan kapalıdır. `fasthttpc[http3]`
-(aioquic) gerektirir. QUIC içindeki TLS el sıkışmasını aioquic yapar; bu yüzden
-tarayıcı ClientHello parmak izi HTTP/3'te **taşınmaz**, yalnızca QUIC transport
-parametreleri ve HTTP/3 SETTINGS Chrome benzeri bir profili izler. Ağsız test
-paketi HTTP/3'ü yerel bir aioquic sunucusuna karşı sınar. Ayrıca canlı HTTP/3
+`http3="force"`) **deneyseldir** ve varsayılan kapalıdır. Güncel Chrome, Edge,
+Firefox ve Safari profilleri fasthttpc'nin kendi QUIC istemcisini kullanır ve
+tarayıcının QUIC parmak izini taşır (ClientHello, taşıma parametreleri, ilk
+paketler, SETTINGS); ek paket gerekmez. Eski profiller `fasthttpc[http3]`
+(aioquic) ister ve tarayıcı ClientHello'su taşımaz. Kendi istemcimiz şimdiye dek
+yalnızca yerel sunucularla denendi
+([ayrıntılar](https://bu-ra34.github.io/fasthttpc/features/http3/)). Canlı HTTP/3
 testleri (`tests/live/`) ayrı bir "Live tests" GitHub Actions iş akışında,
 haftalık ve elle tetiklenerek, GitHub'ın Ubuntu, macOS ve Windows makinelerinde
 Cloudflare (`cloudflare-quic.com`), nginx (`quic.nginx.org`) ve Google
@@ -92,7 +94,7 @@ Dürüst karşılaştırma; burada "olgunluk" özellikler kadar önemlidir.
 | TLS kütüphanesi | `impersonate=None` ile OpenSSL, yoksa **kendi TLS 1.3/1.2 kodu** | `ssl` üzerinden OpenSSL | `ssl` üzerinden OpenSSL | BoringSSL |
 | Tarayıcı TLS/JA3/JA4 ve HTTP/2 taklidi | Evet (4 aile, 6 güncel profil) | Hayır | Hayır | Evet (çok sürüm, en geniş kapsam) |
 | HTTP/2 | Evet | requests: hayır, niquests: evet | Evet | Evet |
-| HTTP/3 | **Deneysel**, isteğe bağlı (aioquic); QUIC'te tarayıcı TLS parmak izi yok; ağsız testler + haftalık canlı testler | requests: hayır, niquests: evet | Hayır | curl_cffi: evet |
+| HTTP/3 | **Deneysel**, isteğe bağlı; güncel profillerde tarayıcının QUIC parmak izi; yerel sunucularla denendi | requests: hayır, niquests: evet | Hayır | curl_cffi: evet |
 | Async | Evet (asyncio, anyio üzerinden trio) | requests: hayır, niquests: evet | Evet (asyncio, anyio üzerinden trio) | Evet |
 | `verify=False` | **Bilinçli olarak desteklenmez** | Evet | Evet | Evet |
 | Post-kuantum anahtar değişimi | Güncel tarayıcı profillerinde X25519MLKEM768 (`cryptography` >= 47); `impersonate=None` ile OpenSSL 3.5+ kadar | OpenSSL 3.5+ ile | OpenSSL 3.5+ ile | Evet |
@@ -537,8 +539,9 @@ verir veya belgelenmiştir:
   ilan etmez.
 - **HTTP/3 deneyseldir:** proxy üzerinden ve `cert=` ile kullanılmaz, trio
   altında kullanılmaz (`http3=True` HTTP/2'ye ya da 1.1'e düşer, `"force"` açık
-  `Http3ConnectError` verir), yanıt gövdesini tamamen okur (`stream=True` ile de), QUIC
-  içindeki ClientHello aioquic'indir (tarayıcı parmak izi yok). Gerçek
+  `Http3ConnectError` verir), yanıt gövdesini tamamen okur (`stream=True` ile de).
+  Güncel profiller kendi QUIC istemcimizi kullanır ve o yalnızca yerel sunucularla
+  denendi; eski profiller aioquic ister ve tarayıcı ClientHello'su taşımaz. Gerçek
   sunuculara (Cloudflare, nginx, Google) karşı canlı testler her push/PR'da değil,
   yalnızca haftalık ve elle tetiklenen ayrı bir iş akışında çalışır.
 - Senkron tarafta bir HTTP/2 bağlantısı aynı anda tek isteği taşır (`Session`
@@ -580,7 +583,7 @@ fasthttpc/
 ├── protocol/           # HTTP/1.1, HTTP/2 (sync + async), WebSocket, DoH
 ├── security/           # TLS 1.3/1.2 adapter, OpenSSL yolu, sertifika doğrulama, işletim sistemi güven deposu, key_share, mTLS, oturum biletleri, legacy TLS
 ├── tls13/              # Sans-IO TLS 1.3 çekirdeği (async yol)
-├── http3/              # Deneysel HTTP/3 (aioquic), Alt-Svc
+├── http3/              # Deneysel HTTP/3: kendi QUIC istemcimiz, aioquic yolu, Alt-Svc
 └── transport/          # Connection pool, proxy, Happy Eyeballs, MockTransport
 ```
 

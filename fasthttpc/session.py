@@ -379,7 +379,7 @@ class Session:
                          mutlak biçimli istekle (CONNECT'siz), SOCKS5'te tünelden gider.
         http3:           DENEYSEL, varsayılan ``False``. ``True`` (Alt-Svc keşfi, h2'ye
                          düşüş), ``"force"`` ya da ``fasthttpc.http3.Http3Options``.
-                         ``fasthttpc[http3]`` (aioquic) gerektirir.
+                         Eski profiller ``fasthttpc[http3]`` (aioquic) ister.
         legacy_tls:      ``True`` -> TLS 1.2 CBC / statik RSA eski sunucu modu
                          (varsayılan ``False``; TLS 1.0/1.1 hiçbir zaman).
 
@@ -474,7 +474,7 @@ class Session:
         # close() kalıcıdır ve iş parçacıkları arasında bir kez çalışır (bkz. close()).
         self._close_lock = threading.Lock()
         self._closed     = False
-        # HTTP/3 (opsiyonel, aioquic): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
+        # HTTP/3 (opsiyonel): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
         self._h3: "SyncHttp3 | None" = None
         from .http3.options import Http3Options
         _h3opts = Http3Options.from_value(http3)
@@ -909,7 +909,7 @@ class Session:
         """
                                          
         extra_headers: dict[str, str] = {}
-        # HTTP/3 denenecekse akış gövdesi belleğe alınır: aioquic gönderilen veriyi zaten
+        # HTTP/3 denenecekse akış gövdesi belleğe alınır: QUIC gönderilen veriyi zaten
         # tamponlar ve h3 denemesi h2/h1'e düşebilir ya da yeni bağlantıda yinelenebilir
         # (gövde yeniden gönderilir). Sonraki adımlar (yönlendirme vb.) bu kopyayı kullanır.
         if isinstance(data, StreamingBody) and self._h3_may_try(

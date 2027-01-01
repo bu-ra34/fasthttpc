@@ -40,6 +40,12 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
 - **Profil eskidi uyarısı:** `python -m fasthttpc profiles`, `check_profiles()` ve 120
   günden eski profilde günlüğe tek uyarı.
 - **Python 3.14 ve 3.15.**
+- **HTTP/3'te tarayıcı parmak izi.** `chrome_158`, `edge_159`, `firefox_160`, `safari_27`
+  (ve mobil biçimleri) artık kendi QUIC istemcimizle gider: ClientHello, taşıma
+  parametreleri, ilk datagramların düzeni ve SETTINGS tarayıcınınkidir; aioquic gerekmez.
+  Chrome'un JA4'ü FoxIO'nun yayımladığıyla aynıdır. Kaynaklar ve eksikler
+  docs/features/http3.md'de. Yalnızca yerel sunucularla denendi, gerçek sitelerle değil.
+  Öteki profiller eskisi gibi aioquic ister. `fasthttpc.http3.available()` profil alır.
 
 ### Düzeltildi
 - **Önbellek:** `cache=True` hiçbir yanıtı saklamıyordu. RFC 9111'e göre yeniden yazıldı:
@@ -47,6 +53,8 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
   metotlarda silme; başka kimliğin yanıtı verilmez, bayat yanıt hata yerine dönmez.
 - **WebSocket:** parçalı mesajlar parça parça geliyordu; kapanan bağlantıda `recv()`
   sonsuz döngüye girebiliyordu; RFC 6455'e aykırı çerçeveler artık doğru kodla kapatılır.
+- Senkron HTTP/3 isteğinde zaman aşımı `NetworkError` yerine `TimeoutError` verir; yarıda
+  bırakılan HTTP/3 isteği sunucuya da bildirilir.
 - Senkron `pre_warm()` HTTP/2 seçilen bağlantıya HTTP/1.1 isteği yazıyordu.
 - Async tarafta HTTP/1.1 sunucuya giden ilk istek dalgası bağlantıları sırayla açıyordu.
 - Sertifika hatası hiçbir yoldan yeniden denenmez.

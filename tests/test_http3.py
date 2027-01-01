@@ -15,6 +15,24 @@ from fasthttpc.security.cert_validator import CertificateValidationError  # noqa
 from h3_servers import HITS, H3TestServer, NoFqdnHTTPServer, make_ca, make_leaf  # noqa: E402
 
 
+# aioquic'in iç yapısına bakan ya da yalnızca onun davranışını deneyen testler.
+_AIOQUIC_ICI = {
+    "test_default_aioquic_verify_none_but_fasthttpc_enforces", "test_goaway_event_refuses_inflight",
+    "test_unrecorded_goaway_request_is_retried_not_leaked", "test_invalid_connection_state_becomes_request_refused",
+    "test_chrome_profile_applied",
+}
+
+
+@pytest.fixture(autouse=True, params=["kendi", "aioquic"])
+def motor(request, monkeypatch):
+    """Her test iki QUIC yığınıyla da koşar: kendi istemcimiz ve aioquic."""
+    if request.param == "aioquic":
+        monkeypatch.setattr("fasthttpc.http3.engine.browser_for", lambda impersonate: None)
+    elif request.node.originalname in _AIOQUIC_ICI:
+        pytest.skip("yalnız aioquic")
+    return request.param
+
+
 @pytest.fixture(scope="module")
 def pki(tmp_path_factory):
     d = tmp_path_factory.mktemp("pki")
@@ -306,7 +324,7 @@ def test_server_goaway_refusal_async(pki, h3):
 def test_server_goaway_with_invalid_id_closes_connection(pki, h3, goaway_id):
     from fasthttpc.http3.core import Http3Error
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3Error, match="code=0x108"):     # H3_ID_ERROR ile kapatıldı
+        with pytest.raises(Http3Error, match="0x108"):     # H3_ID_ERROR ile kapatıldı
             s.get(url(h3, f"/goaway={goaway_id}"))
         conn = next(iter(s._h3._conns.values()))
         assert conn.core.closed and conn.core.goaway_id is None and not conn.usable
@@ -337,7 +355,7 @@ def test_server_goaway_id_must_not_increase(pki, h3):
         assert conn.core.goaway_id == 8 and not conn.core.closed
         assert not fut.done()                   # akış 0 < 8: istek reddedilmedi, sürüyor
         h3.send_goaway(path, 12)                # aynı bağlantıda ikinci GOAWAY
-        with pytest.raises(Http3Error, match="code=0x108"):     # 8 -> 12: artış, H3_ID_ERROR
+        with pytest.raises(Http3Error, match="0x108"):     # 8 -> 12: artış, H3_ID_ERROR
             fut.result(10)
         assert conn.core.closed and next(iter(s._h3._conns.values())) is conn
 
@@ -534,8 +552,9 @@ def test_core_imports_without_aioquic():
     import os
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code = (f"import sys; sys.path.insert(0, {root!r}); sys.modules['aioquic']=None; import fasthttpc; from fasthttpc import Session; "
-            "Session(); import fasthttpc.http3 as h; assert not h.available();\n"
-            "try:\n Session(http3=True)\nexcept ImportError as e: print('OK', e)")
+            "Session(); import fasthttpc.http3 as h; assert h.available() and not h.available('chrome_131');\n"
+            "Session(http3=True)\n"
+            "try:\n Session(impersonate='chrome_131', http3=True)\nexcept ImportError as e: print('OK', e)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert "OK" in out.stdout, out.stderr
 

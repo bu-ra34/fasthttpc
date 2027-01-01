@@ -11,11 +11,11 @@
 A pure-Python HTTP client with its own TLS 1.3 / TLS 1.2 stack, browser
 TLS and HTTP/2 fingerprint impersonation (Chrome, Edge, Firefox, Safari), HTTP/2
 multiplexing, and a synchronous and an async API (asyncio, or trio through
-anyio). Experimental HTTP/3 is available as an optional extra. No C extension
+anyio). HTTP/3 with the browser's QUIC fingerprint is experimental. No C extension
 of its own: the compiled runtime dependencies are
 [`cryptography`](https://cryptography.io) for primitives (AEAD, X25519, ML-KEM,
 certificate parsing) and the `brotli` / `zstandard` content decoders (all ship
-wheels); the optional `http3` extra brings aioquic.
+wheels); the optional `http3` extra brings aioquic, which only older profiles need.
 
 > **Status: experimental (alpha).** The TLS stack is written from scratch. It
 > has had an [internal security review](https://bu-ra34.github.io/fasthttpc/security-audit/),
@@ -28,7 +28,7 @@ wheels); the optional `http3` extra brings aioquic.
 ```bash
 pip install fasthttpc                  # includes the brotli and zstd decoders
 pip install "fasthttpc[trio]"          # AsyncSession under trio (anyio + trio)
-pip install "fasthttpc[http3]"         # experimental HTTP/3 (aioquic)
+pip install "fasthttpc[http3]"         # HTTP/3 with older profiles (aioquic)
 ```
 
 Python 3.10+. CI runs the test suite on Python 3.10 - 3.15 on Linux and on
@@ -110,12 +110,13 @@ with Session(transport=transport) as s:
 | Typing | Ships `py.typed` |
 
 HTTP/3 (`http3=True`: Alt-Svc discovery with silent fallback to HTTP/2, or
-`http3="force"`) is **experimental** and off by default. It needs the
-`fasthttpc[http3]` extra (aioquic). The TLS handshake inside QUIC is done by
-aioquic, so it does **not** carry the browser ClientHello fingerprint; only the
-QUIC transport parameters and HTTP/3 SETTINGS follow a Chrome-like profile.
-The offline test suite exercises it against a local aioquic server. In addition,
-the live HTTP/3 tests (`tests/live/`) run in a separate "Live tests" GitHub
+`http3="force"`) is **experimental** and off by default. The current
+Chrome, Edge, Firefox and Safari profiles use fasthttpc's own QUIC client and carry
+the browser's QUIC fingerprint (ClientHello, transport parameters, first packets,
+SETTINGS); no extra package is needed. Older profiles need the `fasthttpc[http3]`
+extra (aioquic) and do not carry a browser ClientHello. The own client has so far
+only been run against local servers ([details](https://bu-ra34.github.io/fasthttpc/features/http3/)).
+The live HTTP/3 tests (`tests/live/`) run in a separate "Live tests" GitHub
 Actions workflow, weekly and on demand, on GitHub-hosted Ubuntu, macOS and
 Windows runners, against Cloudflare (`cloudflare-quic.com`), nginx
 (`quic.nginx.org`) and Google (`www.google.com`): forced HTTP/3 requests (sync
@@ -133,7 +134,7 @@ Honest comparison; "maturity" matters as much as features here.
 | TLS library | OpenSSL with `impersonate=None`, otherwise **own TLS 1.3/1.2 code** | OpenSSL via `ssl` | OpenSSL via `ssl` | BoringSSL |
 | Browser TLS/JA3/JA4 and HTTP/2 impersonation | Yes (4 families, 6 current profiles) | No | No | Yes (many versions, best coverage) |
 | HTTP/2 | Yes | requests: no, niquests: yes | Yes | Yes |
-| HTTP/3 | **Experimental**, opt-in (aioquic); no browser TLS fingerprint over QUIC; offline tests plus weekly live tests | requests: no, niquests: yes | No | curl_cffi: yes |
+| HTTP/3 | **Experimental**, opt-in; browser QUIC fingerprint with the current profiles; tested against local servers | requests: no, niquests: yes | No | curl_cffi: yes |
 | Async | Yes (asyncio, trio via anyio) | requests: no, niquests: yes | Yes (asyncio, trio via anyio) | Yes |
 | `verify=False` | **Not supported by design** | Yes | Yes | Yes |
 | Post-quantum key exchange | X25519MLKEM768 in the current browser profiles (`cryptography` >= 47); with `impersonate=None` as OpenSSL 3.5+ | via OpenSSL 3.5+ | via OpenSSL 3.5+ | Yes |

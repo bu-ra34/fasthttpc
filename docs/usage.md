@@ -100,8 +100,8 @@ How streaming works:
 - **HTTP/2.** Streamed bodies go out as DATA frames that stay within the server's
   flow-control window and maximum frame size. `END_STREAM` is set on the last
   frame, and `content-length` is sent when the length is known.
-- **HTTP/3** (opt-in): the body is read into memory before the request. aioquic
-  buffers stream data itself, and an HTTP/3 attempt may fall back to HTTP/2 or be
+- **HTTP/3** (opt-in): the body is read into memory before the request. Data
+  is kept until it is acknowledged, and an HTTP/3 attempt may fall back to HTTP/2 or be
   retried on a new connection, which means sending the body again.
 - **Memory.** A file is read in 64 KiB pieces. `AsyncSession` reads real files in
   a worker thread so the event loop is not blocked. Every piece is sent within

@@ -143,8 +143,8 @@ public JA4 database, where the same JA4 is the entry for Edge on Windows with ab
 10,000 observations. Microsoft's release notes give 2026-12-10 as the stable date of
 159. The one TLS difference is that Edge does **not** send `trust_anchors`. The
 `sec-ch-ua` value uses Chromium's algorithm with the brand `Microsoft Edge`; it was
-checked against real Edge 118, 119 and 120 captures. Over HTTP/3, `edge_159` uses
-aioquic's default QUIC parameters: no measurement of Edge's own was found.
+checked against real Edge 118, 119 and 120 captures. Over HTTP/3,
+`edge_159` follows a published measurement of Edge 159.
 
 **Chrome 158 on Android** (`chrome_158_android`). Source: the Chromium 158 source,
 where nothing in the ClientHello or HTTP/2 preface depends on Android. Only
@@ -180,10 +180,10 @@ picked in ServerKeyExchange. No profile advertises x448.
 
 ## HTTP/3
 
-Over HTTP/3 the TLS handshake is performed by aioquic, so the browser
-ClientHello is **not** reproduced there. Only the QUIC transport parameters and
-HTTP/3 SETTINGS follow a profile, and only Chrome has one (other
-profiles use aioquic defaults). See [HTTP/3](features/http3.md).
+The current profiles (`chrome_158`, `chrome_158_android`, `edge_159`, `firefox_160`,
+`safari_27`, `safari_27_ios`) also carry the browser's QUIC and HTTP/3 fingerprint.
+Older profiles go through aioquic, whose ClientHello is not a browser's. What is
+reproduced, what is not, and the sources: [HTTP/3](features/http3.md#fingerprint).
 
 !!! info "Honest caveats"
     Profiles are snapshots of specific browser versions and age as browsers
