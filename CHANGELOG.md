@@ -29,7 +29,7 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
 - **`base_url=`**, **istek başına `proxy=`**, **`r.cookies`** ve çerezleri Netscape
   `cookies.txt` biçiminde **`s.cookies.save()` / `load()`** ile saklama (dosya 0600).
 - **Windows sertifika deposu ve macOS anahtar zinciri** `certifi`'nin yanında güven
-  köküdür; sistemin güvensiz işaretledikleri çıkarılır. Yalnızca taklitlerle sınandı,
+  köküdür; depodakilerden sistemin güvenmedikleri alınmaz. Yalnızca taklitlerle sınandı,
   gerçek Windows/macOS makinesinde denenmedi.
 - **SSE:** `Response.iter_sse()` / `aiter_sse()` ve `ServerSentEvent` (WHATWG kuralları).
 - **WebSocket sıkıştırması** (RFC 7692 `permessage-deflate`) ve `max_size` sınırı

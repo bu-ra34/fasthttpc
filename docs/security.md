@@ -10,8 +10,8 @@ Every TLS connection authenticates the server with three mandatory checks:
 
 Trust anchors: `certifi` plus the system store (the CA files on Linux, the
 certificate store on Windows, the keychain on macOS), or exactly the PEM given as
-`verify=`. A certificate that the system marks as distrusted is not used, and it
-also removes the same root from `certifi`. With `trust_env=True` (default) and `verify=True`, a PEM named by
+`verify=`. System certificates that the system itself does not trust for
+servers are left out. That does not remove a root that `certifi` also contains. With `trust_env=True` (default) and `verify=True`, a PEM named by
 `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE` or `CURL_CA_BUNDLE` takes the place of the
 default store (this only changes which CAs are trusted; an explicit
 `verify="..."` always wins). `verify=False` raises `ValueError`. Certificate errors are never
