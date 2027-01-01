@@ -7,6 +7,7 @@ import pickle
 import socket
 import ssl
 import threading
+import time
 
 import pytest
 
@@ -244,3 +245,32 @@ def test_her_sey_disari_acik():
     from fasthttpc import exceptions
     for n in exceptions.__all__:
         assert getattr(fh, n) is getattr(exceptions, n) and n in fh.__all__
+
+
+def test_async_yavas_ama_ilerleyen_yukleme_write_suresine_takilmaz():
+    """``Timeout.write`` gövdenin tamamını değil ilerlemesiz süreyi sınırlar (senkronla aynı)."""
+    ls = socket.create_server(("127.0.0.1", 0))
+    size = 40_000_000
+
+    def serve():
+        c, _ = ls.accept()
+        with c:
+            got, start = 0, None
+            while start is None or got < start + size:
+                d = c.recv(1_000_000)
+                got += len(d)
+                if start is None:
+                    start = d.index(b"\r\n\r\n") + 4
+                time.sleep(0.02)                # saniyede en çok 50 MB
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+
+    async def main():
+        async with fh.AsyncSession(timeout=Timeout(20, write=0.4)) as s:
+            return (await s.post(f"http://127.0.0.1:{ls.getsockname()[1]}/", data=b"x" * size)).text
+    begin = time.perf_counter()
+    assert asyncio.run(main()) == "ok"
+    assert time.perf_counter() - begin > 0.6
+    t.join(5)
+    ls.close()

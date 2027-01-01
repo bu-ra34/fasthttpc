@@ -21,6 +21,7 @@ __all__ = ["DuplexSocket"]
 
 _POLL = hasattr(select, "poll")                 # select()'in 1024 dosya sınırı yok (Windows'ta poll yok)
 _IN, _OUT = (select.POLLIN, select.POLLOUT) if _POLL else (1, 4)
+_SLICE = 0.1                                    # Windows: wake() denetimi için bekleme dilimi (sn)
 
 
 def _wait(sock: socket.socket, mask: int, timeout: Optional[float]) -> int:
@@ -57,6 +58,7 @@ class DuplexSocket:
         self._send_wants_read = False
         self._broken: Optional[BaseException] = None        # gönderimi bozan İLK hata
         self._read_timeout: Optional[float] = None
+        self._woken = False
         self._more = False                      # son okuma tamponu doldurdu: çekirdekte veri var
 
     # Yalnızca OKUMA süresi; yazma süresi drain(io) ile gelir.
@@ -83,7 +85,7 @@ class DuplexSocket:
                 mask = _OUT if write else _IN
                 if self._out:
                     mask |= _IN if self._send_wants_read else _OUT
-                got = _wait(sock, mask, None if end is None else end - time.perf_counter())
+                got = self._wait_readable(mask, end)
                 if not got:
                     raise TimeoutError("timed out")
                 if self._out:
@@ -102,7 +104,19 @@ class DuplexSocket:
             except ssl.SSLWantWriteError:
                 write = True
             except (BlockingIOError, InterruptedError, ssl.SSLWantReadError):
-                pass
+                if self._woken:                 # Windows: kapatılan yönde okuma hata vermeyebilir
+                    return b""
+
+    def _wait_readable(self, mask: int, end: Optional[float]) -> int:
+        """``end``'e kadar bekler. Windows'ta ``select`` başka iş parçacığının ``shutdown``'ı ile
+        uyanmaz: orada kısa dilimlerle beklenir ve :meth:`wake` bayrağına bakılır."""
+        while True:
+            left = None if end is None else end - time.perf_counter()
+            if _POLL:
+                return _wait(self._sock, mask, left)
+            got = _wait(self._sock, mask, _SLICE if left is None else min(left, _SLICE))
+            if got or self._woken or (left is not None and left <= _SLICE):
+                return got or (_IN if self._woken else 0)
 
     def _send_some(self, view: memoryview) -> int:
         """Çekirdeğin alacağı kadar (``_io_lock`` altında); gönderilen bayt sayısı."""
@@ -180,6 +194,7 @@ class DuplexSocket:
     def wake(self) -> None:
         """Soketi iki yönde de kapatır ama dosya numarasını bırakmaz: ``poll``'da bekleyen
         iş parçacığı uyanır, numara başka bir dosyaya verilip karışmaz."""
+        self._woken = True
         try:
             socket.socket.shutdown(self._sock, socket.SHUT_RDWR)    # SSLSocket'inki nesneyi siler
         except OSError:

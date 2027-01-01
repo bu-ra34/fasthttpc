@@ -52,7 +52,7 @@ from .transport.proxy import (ProxyConfig, absolute_form, async_connect_to_proxy
                               async_connect_via_proxy, authority, forward_proxy_headers,
                               parse_proxy_url, resolve_proxy, select_proxy)
 from .transport.happy_eyeballs import CONNECTION_ATTEMPT_DELAY
-from .transport.iotimeout import write_timeout_error
+from .transport.iotimeout import SEND_CHUNK, write_timeout_error
 
 if TYPE_CHECKING:
     from .auth import Auth
@@ -204,6 +204,20 @@ async def _drain(writer: Any, write: Optional[float]) -> None:
         await B.wait_for(writer.drain(), write)
     except (TimeoutError, asyncio.TimeoutError):
         raise write_timeout_error(write) from None
+
+
+async def _write_all(writer: Any, data: bytes, write: Optional[float]) -> None:
+    """``data``'yı en çok ``SEND_CHUNK`` baytlık parçalarla yazar: ``Timeout.write`` gövdenin tamamını
+    değil, ilerlemesiz geçen süreyi sınırlar. Windows büyük tek gönderimi, karşı taraf okumasa da
+    bütün olarak kabul edebilir ve süre hiç işlemezdi."""
+    if len(data) <= SEND_CHUNK:
+        writer.write(data)
+        await _drain(writer, write)
+        return
+    view = memoryview(data)
+    for off in range(0, len(data), SEND_CHUNK):
+        writer.write(bytes(view[off:off + SEND_CHUNK]))
+        await _drain(writer, write)
 
 
 class _BodyState:
@@ -1273,8 +1287,7 @@ class AsyncSession:
             async for chunk in chunks:
                 if chunked:
                     chunk = b"".join((b"%x\r\n" % len(chunk), chunk, b"\r\n"))
-                writer.write(chunk)
-                await _drain(writer, write_to)
+                await _write_all(writer, chunk, write_to)
                 sent += len(chunk)
         finally:
             await chunks.aclose()
@@ -1321,8 +1334,7 @@ class AsyncSession:
                 if metrics:
                     metrics.bytes_sent = len(raw_request)
 
-                writer.write(raw_request)
-                await _drain(writer, self._tmo().write)
+                await _write_all(writer, raw_request, self._tmo().write)
             send_time = time.perf_counter()
 
             first_body_chunk = b""

@@ -70,6 +70,8 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
   bırakılan HTTP/3 isteği sunucuya da bildirilir.
 - Senkron `pre_warm()` HTTP/2 seçilen bağlantıya HTTP/1.1 isteği yazıyordu.
 - Async tarafta HTTP/1.1 sunucuya giden ilk istek dalgası bağlantıları sırayla açıyordu.
+- `AsyncSession`'da `Timeout.write` HTTP/1.1 gövdesinin tamamını sınırlıyordu: yavaş ama ilerleyen
+  büyük yükleme zaman aşımına uğruyordu. Artık senkrondaki gibi yalnız ilerlemesiz süreyi sınırlar.
 - HelloRetryRequest'ten sonraki ikinci ClientHello'nun TLS kayıt sürümü 0x0301'di (RFC 8446
   §5.1: 0x0303): Go ile yazılmış sunucular bağlantıyı reddediyordu. ECH GREASE uzantısı da
   artık tarayıcılardaki gibi aynen tekrarlanır.

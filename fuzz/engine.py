@@ -7,12 +7,14 @@ Python'da yalnız hata mesajları yol gösterir.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import random
 import re
 import signal
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -147,8 +149,32 @@ def where(e: BaseException) -> str:
     return f"{type(e).__name__}-{Path(f.filename).stem}-{f.name}-{f.lineno}"
 
 
+def _watchdog(seconds: float) -> "Callable[[], None]":
+    """``SIGALRM`` olmayan sistemde: süre dolunca çağıran iş parçacığında :class:`Hang` yükseltir.
+    C'de bekleyen çağrıyı kesmez, Python'a dönünce yükselir. Dönen işlev denetimi kaldırır."""
+    ident = ctypes.c_ulong(threading.get_ident())
+    lock, done = threading.Lock(), False
+
+    def ring() -> None:
+        with lock:
+            if not done:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ident, ctypes.py_object(Hang))
+
+    def stop() -> None:
+        nonlocal done
+        with lock:
+            done = True
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ident, None)     # henüz yükselmediyse geri al
+        timer.cancel()
+
+    timer = threading.Timer(seconds, ring)
+    timer.daemon = True
+    timer.start()
+    return stop
+
+
 def execute(target: Target, data: bytes, limit: Optional[float] = None) -> "tuple[Any, Optional[BaseException]]":
-    """``(ipucu, bulgu)``. Süre denetimi yalnız ana iş parçacığında (``SIGALRM`` olan sistemde)."""
+    """``(ipucu, bulgu)``. Süre denetimi ``SIGALRM`` ile, yoksa (Windows) :func:`_watchdog` ile."""
     seconds = limit or target.timeout
     alarm = hasattr(signal, "setitimer")
 
@@ -156,6 +182,7 @@ def execute(target: Target, data: bytes, limit: Optional[float] = None) -> "tupl
         raise Hang(f"more than {seconds} s")
 
     old = signal.signal(signal.SIGALRM, ring) if alarm else None
+    stop = None if alarm else _watchdog(seconds)
     if alarm:
         signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
@@ -172,6 +199,8 @@ def execute(target: Target, data: bytes, limit: Optional[float] = None) -> "tupl
         if alarm:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old)
+        if stop is not None:
+            stop()
 
 
 def shrink(target: Target, data: bytes, key: str, budget: float = 20.0) -> bytes:

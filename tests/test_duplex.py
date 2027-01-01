@@ -142,3 +142,22 @@ def test_wake_bekleyeni_uyandirir(pair):
     dup.wake()
     t.join(5)
     assert not t.is_alive() and (box == [b""] or isinstance(box[0], OSError))
+
+
+def test_wake_select_ile_kapanisi_bildirmeyen_sistemde(pair, monkeypatch):
+    """Windows: select() başka iş parçacığının shutdown()'ıyla uyanmaz; okuyan yine de bırakılır."""
+    import fasthttpc.transport.duplex as d
+    dup, _ = pair
+    monkeypatch.setattr(d, "_POLL", False)
+    monkeypatch.setattr(d, "_wait", lambda sock, mask, t: time.sleep(t) or 0)
+    start = time.perf_counter()
+    assert dup._wait_readable(1, start + 0.25) == 0             # dilimler toplam süreyi değiştirmez
+    assert 0.2 <= time.perf_counter() - start < 2
+    box: list = []
+    t = threading.Thread(target=lambda: box.append(dup.recv(1)))
+    t.start()
+    time.sleep(0.05)
+    start = time.perf_counter()
+    dup.wake()
+    t.join(5)
+    assert not t.is_alive() and time.perf_counter() - start < 2 and box == [b""]

@@ -4,6 +4,7 @@ Uzun koşu: ``python -m fuzz --seconds 3600``. Bulunan girdi ``tests/fuzz_girdil
 olarak eklenir ve burada her seferinde yeniden denenir.
 """
 import random
+import time
 import zlib
 from pathlib import Path
 
@@ -88,13 +89,21 @@ def test_motor_eklenen_hatayi_bulur(tmp_path):
     raise AssertionError("bulunamadı")
 
 
-def test_takilma_bulgudur():
+@pytest.mark.parametrize("yol", ["sistem", "bekci"])
+def test_takilma_bulgudur(yol, monkeypatch):
+    if yol == "bekci":                          # Windows: SIGALRM yok
+        monkeypatch.delattr(engine.signal, "setitimer", raising=False)
+
     class Slow(engine.Target):
         def run(self, data):
-            while True:
+            while data:
                 pass
-    _, e = engine.execute(Slow(), b"", limit=0.05)
-    assert e is None or isinstance(e, engine.Hang)
+            return "bitti"
+    _, e = engine.execute(Slow(), b"x", limit=0.05)
+    assert isinstance(e, engine.Hang)
+    for _ in range(50):                         # biten hedefin bekçisi sonradan yükselmez
+        assert engine.execute(Slow(), b"", limit=0.01) == ("bitti", None)
+    time.sleep(0.05)
 
 
 @pytest.mark.parametrize("name,expected", [
