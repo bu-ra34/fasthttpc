@@ -48,10 +48,11 @@ from .models.response import Response
 from .sse import ServerSentEvent
 from .profile_check import ProfileStatus, check_profiles
 from .exceptions    import (
-    CertificateError, ConnectError, ConnectTimeout, DecodeError, HTTPError, HTTPStatusError,
+    CertificateError, ConnectError, ConnectTimeout, DecodeError, ECHError, HTTPError, HTTPStatusError,
     InvalidURL, NetworkError, PoolTimeout, ProtocolError, ProxyError, ReadTimeout, RequestError,
     TimeoutException, TLSError, TooManyRedirects, TotalTimeout, UnrewindableBodyError, WriteTimeout,
 )
+from .security.ech  import ECH
 from .streaming     import DecompressedSizeError, MissingDecoderError
 from .models.request  import Request
 from .models.headers  import Headers
@@ -105,6 +106,8 @@ __all__ = [
     "ProxyError",
     "TLSError",
     "CertificateError",
+    "ECH",
+    "ECHError",
     "ProtocolError",
     "TooManyRedirects",
     "InvalidURL",

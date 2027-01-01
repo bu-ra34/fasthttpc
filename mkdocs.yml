@@ -52,6 +52,7 @@ nav:
       - Streaming responses: features/streaming.md
       - Auth and hooks: features/auth-hooks.md
       - Client certificates (mTLS): features/client-certs.md
+      - Encrypted Client Hello (ECH): features/ech.md
       - Legacy TLS: features/legacy-tls.md
       - HTTP/3 (experimental): features/http3.md
       - Trio support: features/trio.md

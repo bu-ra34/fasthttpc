@@ -296,4 +296,5 @@ def tls_info(state: Optional[dict]) -> dict:
         "secure_renegotiation": st.get("secure_renegotiation", True),
         "forward_secret": st.get("forward_secret", True),
         "legacy_tls": st.get("legacy_tls", False),
+        "ech": st.get("ech", False),
     }

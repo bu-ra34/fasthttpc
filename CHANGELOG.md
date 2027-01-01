@@ -20,6 +20,11 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
   sıkıştırma varsayılan önerilir (`compression=False` kapatır).
 
 ### Eklendi
+- **Encrypted Client Hello (RFC 9849):** `Session(ech="require", resolver=DoHResolver())`.
+  Site adı şifreli gider; anahtar DNS HTTPS kaydından (DoH) ya da `ECH(configs=...)` ile
+  gelir, eskimişse sunucunun doğrulanmış yanıtından yenilenir. `"require"` iken ECH
+  kullanılamıyorsa `ECHError` verilir, ad hiçbir yolda açık gönderilmez; `"prefer"` ECH'siz
+  sürer, günlüğe yazar. `response.tls_info["ech"]`. Yeni sayfa: docs/features/ech.md.
 - **Ortak hata sınıfları** (`fasthttpc.HTTPError` ağacı, adlar httpx ile aynı):
   `ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`, `TotalTimeout`,
   `ConnectError`, `ProxyError`, `TLSError`, `CertificateError`, `ProtocolError`,
@@ -49,7 +54,13 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
   sonsuz döngüye girebiliyordu; RFC 6455'e aykırı çerçeveler artık doğru kodla kapatılır.
 - Senkron `pre_warm()` HTTP/2 seçilen bağlantıya HTTP/1.1 isteği yazıyordu.
 - Async tarafta HTTP/1.1 sunucuya giden ilk istek dalgası bağlantıları sırayla açıyordu.
+- HelloRetryRequest'ten sonraki ikinci ClientHello'nun TLS kayıt sürümü 0x0301'di (RFC 8446
+  §5.1: 0x0303): Go ile yazılmış sunucular bağlantıyı reddediyordu. ECH GREASE uzantısı da
+  artık tarayıcılardaki gibi aynen tekrarlanır.
 - Sertifika hatası hiçbir yoldan yeniden denenmez.
+
+### Kaldırıldı
+- `fasthttpc.tls_tools.ECHManager`: şifreleme yapmayan taslaktı, yerini `ech=` aldı.
 
 ### Güvenlik
 - **FHC-10:** sunucunun seçtiği şifre takımı, grup ve ALPN teklifle karşılaştırılır.

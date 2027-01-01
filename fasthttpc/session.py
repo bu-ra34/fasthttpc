@@ -43,6 +43,7 @@ from .timeout    import Timeout
 from .protocol.websocket import DEFAULT_MAX_MESSAGE
 from .config     import Limits, environ_ca_bundle, resolve_verify
 from .security.client_cert import ClientCert
+from .security.ech import ECH, ECHPolicy
 from .retry      import Retry
 from .multipart  import encode_multipart
 from .cookies    import CookieJar
@@ -53,7 +54,7 @@ from . import _api
 from ._api       import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                           ParamsArg, ProxyArg, TimeoutArg)
 from ._body      import StreamingBody
-from .exceptions import (NetworkError, ProtocolError, ProxyError, TLSError, TooManyRedirects,
+from .exceptions import (ECHError, NetworkError, ProtocolError, ProxyError, TLSError, TooManyRedirects,
                          UnrewindableBodyError, raise_translated, translate)
 from .auth       import resolve_auth, netrc_credentials, BasicAuth
 from .plugins    import Plugin, RetryPlugin, call_sync
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from .cache import CacheEntry
     from .http3.manager import SyncHttp3
     from .protocol.dns_over_https import DoHResolver
+    from .security.ech import ECHConfig
     from .protocol.http2_parser import H2ClientStream, WebSocketConnection
     from .transport.connection_pool import HTTPConnection
     from .transport.mock import BaseTransport
@@ -382,6 +384,9 @@ class Session:
                          ``fasthttpc[http3]`` (aioquic) gerektirir.
         legacy_tls:      ``True`` -> TLS 1.2 CBC / statik RSA eski sunucu modu
                          (varsayılan ``False``; TLS 1.0/1.1 hiçbir zaman).
+        ech:             Encrypted Client Hello: ``"require"`` (ya da ``True``; kullanılamıyorsa
+                         ``ECHError``, site adı açık gönderilmez), ``"prefer"`` (yoksa ECH'siz)
+                         ya da :class:`~fasthttpc.ECH`. ``resolver=`` ister.
 
     Örnek::
 
@@ -416,6 +421,7 @@ class Session:
         *,
         cert:            "ClientCert | str | os.PathLike[str] | tuple[Any, ...] | None" = None,
         base_url:        "str | URL"     = "",
+        ech:             "bool | str | ECH | None" = None,
     ) -> None:
         # Eski sunucu uyumluluk modu: YALNIZCA açıkça True verilirse TLS 1.2 CBC/statik RSA/EMS'siz
         # sunucular kabul edilir (sertifika doğrulaması ve DOWNGRD kontrolü AYNEN sürer).
@@ -450,11 +456,12 @@ class Session:
             self._ca_path = environ_ca_bundle()
         self.retries       = Retry.from_value(retries)
         self.transport     = transport
+        self._ech = ECHPolicy.from_option(ech, resolver=resolver, impersonate=impersonate, http3=http3)
         self.limits        = limits if limits is not None else Limits(max_connections=max_connections)
         self.pool          = ConnectionPool(
             max_connections=self.limits.max_connections,
             timeout=self.timeout.connect_timeout,
-            resolver=resolver,
+            resolver=self._ech.dns(resolver) if self._ech is not None else resolver,
             proxy=_proxy_spec(proxy, proxies),
             tls_scope=self.client_cert.identity if self.client_cert is not None else None,
             env_proxies=_env_proxies(proxy, proxies, trust_env),
@@ -497,13 +504,35 @@ class Session:
         "transfer-encoding", "upgrade",
     })
 
-    def _negotiate(self, sock: Any, host: str, port: int) -> Any:
+    def _open_tls(self, conn: "HTTPConnection", host: str, port: int,
+                  alpn: "list[str] | None" = None) -> Any:
+        """Yeni bağlantının TLS'i. ECH reddedilirse sunucunun gönderdiği yapılandırmayla yeni
+        TCP bağlantısında bir kez daha denenir (RFC 9849 §6.1.6)."""
+        if self._ech is None:
+            return self._negotiate(conn.socket, host, port, alpn=alpn)
+        config, retried = self._ech.config_for(host, port, conn.proxied), False
+        while True:
+            try:
+                return self._negotiate(conn.socket, host, port, alpn=alpn, ech=config)
+            except ECHError as e:
+                config, retried = self._ech.after_rejection(host, e, retried), True
+                conn.reconnect()
+
+    def _negotiate(self, sock: Any, host: str, port: int, alpn: "list[str] | None" = None,
+                   ech: "ECHConfig | None" = None) -> Any:
         """TLS el sıkışması: tarayıcı profiliyle kendi yığınımız, ``impersonate=None`` iken
         sistem OpenSSL'i (security/openssl.py)."""
         if self.impersonate is None:
             from .security.openssl import negotiate
             return negotiate(sock, host, ca_path=self._ca_path, port=port,
                              **self._legacy_kw(), **self._cert_kw())
+        if ech is not None:
+            from .tls13.sync_socket import SyncTLSSocket
+            return SyncTLSSocket.negotiate(sock, host, self.impersonate, ca_path=self._ca_path, port=port,
+                                           ech=ech, alpn=alpn, **self._legacy_kw(), **self._cert_kw())
+        if alpn is not None:
+            return TLSAdapter.negotiate(sock, host, self.impersonate, ca_path=self._ca_path, port=port,
+                                        alpn=alpn, **self._legacy_kw(), **self._cert_kw())
         return TLSAdapter.negotiate(sock, host, self.impersonate, ca_path=self._ca_path, port=port,
                                     **self._legacy_kw(), **self._cert_kw())
 
@@ -968,6 +997,8 @@ class Session:
 
     def _network(self, req: Request, metrics: "RequestMetrics | None", stream: bool) -> Response:
         """Hazır isteği telde gönderir (h3 denemesi, havuz, bayat bağlantı yeniden denemesi)."""
+        if self._ech is not None:
+            self._ech.check_scheme(req.url.scheme, req.url.host)
         if (self._h3 is not None and req.url.scheme == "https"      # h3 yalnızca https
                 and req.stream is None):                            # akış: yukarıda belleğe alındı
             h3_resp = self._h3_attempt(req, metrics)
@@ -1028,7 +1059,7 @@ class Session:
                     if metrics: metrics.tls_start = time.perf_counter()
                     logger.debug("starting a TLS handshake with profile %s (%s)",
                                  self.impersonate, req.url.host)
-                    conn.socket = self._negotiate(conn.socket, req.url.host, req.url.port)
+                    conn.socket = self._open_tls(conn, req.url.host, req.url.port)
                     conn.socket.raw_socket.settimeout(self._tmo().read_timeout)
                     conn.tls_established = True
                     if metrics: metrics.tls_end = time.perf_counter()
@@ -1669,8 +1700,14 @@ class Session:
     def pre_warm(self, hosts: list[str], count: int = 2) -> dict[str, int]:
         return self.pool.prewarm(
             hosts, count=count,
-            tls_negotiate_fn=lambda sock, host, _profile, port: self._negotiate(sock, host, port),
+            tls_negotiate_fn=self._warm_tls,
         )
+
+    def _warm_tls(self, sock: Any, host: str, _profile: Any, port: int) -> Any:
+        if self._ech is None:
+            return self._negotiate(sock, host, port)
+        proxied = self.pool.proxy_for(URL(f"https://{host}:{port}/")) is not None
+        return self._negotiate(sock, host, port, ech=self._ech.config_for(host, port, proxied))
 
     def pool_stats(self) -> "dict[str, Any]":
         return self.pool.stats()

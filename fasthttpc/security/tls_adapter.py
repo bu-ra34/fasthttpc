@@ -36,6 +36,7 @@ from .._log import get_logger
 from ..exceptions import TLSError
 from ..transport.iotimeout import send_all
 from .alerts import describe_alert
+from .ech import retry_configs
 from .keyshare import (
     is_hello_retry_request,
     parse_hrr,
@@ -1065,6 +1066,10 @@ class TLSAdapter:
                     send_client_ee = alps_accepted(
                         impersonator.alps_advertised, hs_payload, state["alpn"],
                         impersonator.alps_codepoint)
+                    try:
+                        retry_configs(hs_payload)       # ECH GREASE yanıtı: yalnızca biçim denetimi
+                    except ValueError as e:
+                        raise TLSProtocolError(f"decode_error: malformed retry_configs: {e}") from e
                     rsl = _parse_record_size_limit(hs_payload)
                     if rsl:
                         if rsl < 64:  # RFC 8449 §4

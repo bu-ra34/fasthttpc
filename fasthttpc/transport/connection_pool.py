@@ -75,7 +75,7 @@ class HTTPConnection:
     """Tek bir TCP/TLS soket bağlantısını ve durumunu sarmalayan sınıf."""
 
     __slots__ = (
-        "origin", "socket", "is_closed", "tls_established",
+        "origin", "socket", "_dial", "is_closed", "tls_established",
         "conn_data", "ttfb_ms", "_lock", "in_use", "h2_conn", "idle_since", "pool_key",
         "leased",
     )
@@ -85,6 +85,7 @@ class HTTPConnection:
         # Ham ``socket.socket``; TLS el sıkışmasından sonra ``EncryptedSocket`` (TLS 1.3)
         # ya da legacy TLS 1.2 soketi ile değiştirilir — ortak bir taban tipi yok.
         self.socket: Any            = None
+        self._dial: "tuple[Any, ...] | None" = None     # connect() argümanları (bkz. reconnect)
         self.is_closed: bool        = True
         self.tls_established: bool  = False
         self.conn_data: dict        = {}
@@ -115,6 +116,7 @@ class HTTPConnection:
                 ``io.write`` (kalan ``total`` ile kısaltılmış) ile sınırlanır.
         """
         scheme, host, port = self.origin
+        self._dial = (timeout, resolver, proxy, io)
 
         if proxy is not None:
             if scheme == "http" and proxy.scheme == "http":
@@ -132,6 +134,8 @@ class HTTPConnection:
                     logger.debug("DoH: %s -> %s", host, ip)
                     host = ip
             except Exception as e:
+                if getattr(resolver, "strict", False):      # ech="require": şifresiz DNS'e düşülmez
+                    raise
                 logger.debug("DoH lookup failed (%s), falling back to the OS resolver: %s",
                              host, e)
 
@@ -160,6 +164,17 @@ class HTTPConnection:
             raise cls(f"Could not connect to '{host}:{port}': {e}") from e
         self.socket = raw
         self.is_closed = False
+
+    @property
+    def proxied(self) -> bool:
+        return self._dial is not None and self._dial[2] is not None
+
+    def reconnect(self) -> None:
+        """Ham soketi kapatıp aynı yoldan yenisini açar (TLS henüz kurulmamışken)."""
+        assert self._dial is not None
+        if self.socket is not None:
+            self.socket.close()
+        self.connect(*self._dial)
 
     @staticmethod
     def _apply_socket_options(raw: socket.socket) -> None:
