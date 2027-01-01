@@ -22,6 +22,7 @@ import struct
 import socket
 import hashlib
 import hmac
+from typing import Iterable
 
 from ..crypto_math import (
     PureCryptoEngine,
@@ -137,6 +138,39 @@ def suite_params(cipher_suite: int):
         f"illegal_parameter: Sunucu desteklenmeyen bir cipher suite seçti: 0x{cipher_suite:04x}. "
         f"Bu istemci yalnızca TLS 1.3 suite'lerini destekler."
     )
+
+
+def check_offered_suite(cipher_suite: int, client_hello: bytes) -> None:
+    """Sunucunun seçtiği suite ClientHello'da teklif edilmiş olmalı (RFC 8446 §4.1.3)."""
+    sid = client_hello[38]
+    off = 39 + sid
+    n = struct.unpack("!H", client_hello[off:off + 2])[0]
+    offered = struct.unpack(f"!{n // 2}H", client_hello[off + 2:off + 2 + n])
+    if cipher_suite not in offered:
+        raise TLSProtocolError(
+            f"illegal_parameter: Sunucu teklif etmediğimiz cipher suite'i seçti: 0x{cipher_suite:04x}.")
+
+
+def check_offered_alpn(ee_msg: bytes, offered: "Iterable[str]") -> str:
+    """EncryptedExtensions'taki ALPN seçimi; teklif edilenlerden tam olarak biri olmalı
+    (RFC 7301 §3.1-3.2). Uzantı yoksa ``""``."""
+    total = struct.unpack("!H", ee_msg[4:6])[0] if len(ee_msg) >= 6 else 0
+    cur, end = 6, min(6 + total, len(ee_msg))
+    while cur + 4 <= end:
+        et, el = struct.unpack("!HH", ee_msg[cur:cur + 4])
+        data = ee_msg[cur + 4:cur + 4 + el]
+        cur += 4 + el
+        if et != 16:
+            continue
+        if len(data) < 4 or struct.unpack("!H", data[:2])[0] != len(data) - 2 \
+                or data[2] != len(data) - 3:
+            raise TLSProtocolError("decode_error: bozuk ALPN uzantısı (tek protokol beklenir).")
+        proto = data[3:].decode("latin-1")
+        if proto not in offered:
+            raise TLSProtocolError(
+                f"illegal_parameter: Sunucu teklif etmediğimiz ALPN protokolünü seçti: {proto!r}.")
+        return proto
+    return ""
 
 
 def parse_server_hello(sh_msg: bytes, sent_session_id: bytes | None = None) -> dict:
@@ -662,26 +696,6 @@ def _parse_record_size_limit(hs_payload: bytes) -> int:
     return 0
 
 
-def _parse_alpn_from_encrypted_extensions(hs_payload: bytes) -> str:
-    """EncryptedExtensions (hs_type=8) içinden ALPN sonucunu çıkarır."""
-    try:
-        if len(hs_payload) < 6:
-            return ""
-        ext_total_len = struct.unpack("!H", hs_payload[4:6])[0]
-        curr = 6
-        end = min(6 + ext_total_len, len(hs_payload))
-        while curr + 4 <= end:
-            ext_type, ext_len = struct.unpack("!HH", hs_payload[curr:curr + 4])
-            curr += 4
-            if ext_type == 16 and ext_len >= 3:
-                proto_len = hs_payload[curr + 2]
-                return hs_payload[curr + 3: curr + 3 + proto_len].decode("ascii", errors="ignore")
-            curr += ext_len
-    except (struct.error, IndexError):
-        pass
-    return ""
-
-
 def _read_server_hello(raw_socket: socket.socket, allow_ccs: bool = True,
                        state: dict | None = None) -> bytes:
     """Düz (şifresiz) handshake record'larından tam ServerHello mesajını toplar.
@@ -952,6 +966,7 @@ class TLSAdapter:
             state["handshake_messages"] += server_hello_payload
 
         cipher_suite = sh["cipher_suite"]
+        check_offered_suite(cipher_suite, record_bytes[5:])
         state["cipher_name"], state["key_len"], hash_func = suite_params(cipher_suite)
         state["hash_func"] = hash_func
 
@@ -1044,7 +1059,8 @@ class TLSAdapter:
                 state["handshake_messages"] += hs_payload
 
                 if hs_type == _HS_ENCRYPTED_EXTENSIONS:
-                    state["alpn"] = _parse_alpn_from_encrypted_extensions(hs_payload)
+                    state["alpn"] = check_offered_alpn(
+                        hs_payload, impersonator.profile.get("alpn", ()))
                     send_client_ee = alps_accepted(
                         impersonator.alps_advertised, hs_payload, state["alpn"],
                         impersonator.alps_codepoint)

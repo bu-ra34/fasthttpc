@@ -30,6 +30,8 @@ try:  # pragma: no cover - faz1 merge edilince
     from ..security.tls_adapter import (  # type: ignore
         MAX_PLAINTEXT,
         MAX_CIPHERTEXT,
+        check_offered_alpn,
+        check_offered_suite,
         parse_server_hello,
         suite_params,
         next_traffic_secret,

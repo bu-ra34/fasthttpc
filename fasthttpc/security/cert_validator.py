@@ -20,6 +20,7 @@ import datetime
 import ipaddress
 import warnings
 
+from . import os_trust
 from ..streaming import DecodeError, DecompressedSizeError, MissingDecoderError, decode_body
 
 # cryptography import'undan ÖNCE (bkz. __init__.py'deki açıklama).
@@ -218,7 +219,12 @@ def _parse_tls13_certificate_message(hs_payload: bytes) -> list[bytes]:
 # dosya değişirse (ör. testlerde yeniden yazılan ca.pem) yeniden yüklenir.
 # ---------------------------------------------------------------------------
 
-_SYSTEM_CA_PATHS = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")
+_SYSTEM_CA_PATHS = (
+    "/etc/ssl/certs/ca-certificates.crt",                 # Debian/Ubuntu, Arch, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",                   # Fedora/RHEL
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",                             # SUSE
+)
 
 
 def _default_ca_paths() -> tuple:
@@ -240,8 +246,24 @@ def _file_fingerprint(path: str) -> tuple:
         return (os.path.abspath(path), None, None)
 
 
+@functools.lru_cache(maxsize=1)
+def os_roots() -> tuple:
+    """Windows/macOS deposundaki kökler (DER); süreç boyunca bir kez okunur."""
+    return tuple(os_trust.load_os_roots())
+
+
+def _load_os_certs(ders: tuple) -> list:
+    out = []
+    for der in ders:
+        try:
+            out.append(x509.load_der_x509_certificate(der))
+        except ValueError:            # cryptography'nin ayrıştıramadığı tek kök hepsini düşürmesin
+            continue
+    return out
+
+
 @functools.lru_cache(maxsize=16)
-def _build_store(file_keys: tuple):
+def _build_store(file_keys: tuple, os_ders: tuple = ()):
     """(yol, mtime, boyut) üçlülerinden Store kurar. lru_cache kendi içinde thread-safe'tir;
     yarış durumunda en kötü ihtimalle aynı Store iki kez kurulur (doğruluk etkilenmez)."""
     pem = b""
@@ -254,13 +276,15 @@ def _build_store(file_keys: tuple):
         # bir uyarı, güvenlik açığı değil — CA'nın kendisi hâlâ geçerli.
         warnings.simplefilter("ignore")
         certs = x509.load_pem_x509_certificates(pem)
+        certs += _load_os_certs(os_ders)
     return Store(certs)
 
 
 def load_trust_store(ca_path: str | None = None):
     """Güven deposunu (önbellekli) döner.
 
-    ca_path=None -> certifi + sistem CA bundle'ı.
+    ca_path=None -> certifi + sistem CA'ları (Linux'ta dağıtımın PEM dosyası, Windows ve
+    macOS'ta işletim sisteminin deposu; bkz. os_trust).
     ca_path="ca.pem" -> YALNIZCA o PEM dosyası (requests'in verify="ca.pem" semantiği).
     """
     if not _CERT_VALIDATION_AVAILABLE:
@@ -270,7 +294,8 @@ def load_trust_store(ca_path: str | None = None):
         )
     paths = _default_ca_paths() if ca_path is None else (os.fspath(ca_path),)
     try:
-        return _build_store(tuple(_file_fingerprint(p) for p in paths))
+        return _build_store(tuple(_file_fingerprint(p) for p in paths),
+                            os_roots() if ca_path is None else ())
     except Exception as e:
         raise CertificateValidationError(f"CA bundle yüklenemedi ({', '.join(paths)}): {e}") from e
 
@@ -280,8 +305,10 @@ _load_trust_store = load_trust_store
 
 
 def clear_trust_store_cache() -> None:
-    """Önbelleğe alınmış tüm güven depolarını atar (test/benchmark için)."""
+    """Önbelleğe alınmış tüm güven depolarını atar. Süreç çalışırken makineye yeni bir
+    kök eklendiyse (Windows/macOS deposu süreç başına bir kez okunur) bunu çağırın."""
     _build_store.cache_clear()
+    os_roots.cache_clear()
 
 
 def _validity_error(leaf) -> str | None:

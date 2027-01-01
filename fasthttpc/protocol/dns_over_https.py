@@ -12,6 +12,7 @@ import struct
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlencode
 
 from ..transport.happy_eyeballs import create_connection
 
@@ -94,7 +95,7 @@ class DoHResolver:
 
         try:
             req = (
-                f"GET {self._path}?name={name}&type={qtype} HTTP/1.1\r\n"
+                f"GET {self._path}?{urlencode({'name': name, 'type': qtype})} HTTP/1.1\r\n"
                 f"Host: {self._host}\r\n"
                 f"Accept: application/dns-json\r\n"
                 f"Connection: close\r\n\r\n"

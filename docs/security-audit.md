@@ -28,13 +28,13 @@ No Critical or High findings were identified.
 | FHC-07 | Low | No limit on decompressed response size | Fixed |
 | FHC-08 | Low | No Public Suffix List for multi-label suffixes | Fixed |
 | FHC-09 | Low | Conflicting `Transfer-Encoding` / `Content-Length` responses are not handled per RFC 9112 | Fixed |
-| FHC-10 | Info | TLS 1.3 cipher suite and ALPN not checked against what was offered | Open |
+| FHC-10 | Info | TLS 1.3 cipher suite and ALPN not checked against what was offered | Fixed |
 | FHC-11 | Info | Sync TLS 1.3 record layer accepts compatibility CCS after the handshake | Fixed |
 | FHC-12 | Info | Unbounded count of TLS 1.2 warning alerts / TLS 1.3 handshake CCS records | Partially fixed (CCS) |
 | FHC-13 | Info | `rsa_pss_pss_*` CertificateVerify schemes accepted with rsaEncryption keys | Open |
 | FHC-14 | Info | Low-level `TLSClientConnection(cert_validator=...)` hook can replace validation | Open |
 | FHC-15 | Info | Legacy CBC (MAC-then-encrypt) Lucky13 mitigation is best effort | Open (by design) |
-| FHC-16 | Info | DoH query string is built without URL-encoding the host name | Open |
+| FHC-16 | Info | DoH query string is built without URL-encoding the host name | Fixed |
 | FHC-17 | Info | PSK resumption reuses the ticket's peer certificate without re-checking validity | Open |
 | FHC-18 | Low | TLS 1.3 `CompressedCertificate` decompressed without a size limit, before authentication | Fixed |
 | — | — | Async TLS handshake failure sends no alert to the server | Fixed separately in 0.6.1 |
@@ -322,7 +322,7 @@ above, sync and async, buffered and streamed, including that the connection is
 not reused after `Transfer-Encoding` + `Content-Length` and is reused after
 `Content-Length: 5, 5`).
 
-### FHC-10 — Negotiated suite / ALPN not checked against the offer (Info, Open)
+### FHC-10 — Negotiated suite / ALPN not checked against the offer (Info, Fixed)
 
 **Location:** `fasthttpc/security/tls_adapter.py:897`,
 `fasthttpc/tls13/connection.py:626` (`_set_suite`) and `:78` (`parse_alpn`).
@@ -332,7 +332,11 @@ without checking that the ClientHello offered them (RFC 8446 section 4.1.3,
 RFC 7301 section 3.2). The transcript is authenticated, so an on-path attacker
 cannot change these values. Only the authenticated server itself can pick
 something unexpected. (The TLS 1.2 path already checks both.)
-**Recommendation:** compare against the parsed ClientHello, as `tls12.py` does.
+
+**Fix (0.9.0):** both TLS 1.3 paths share `check_offered_suite` (against the
+ClientHello that was actually sent) and `check_offered_alpn` (exactly one name, and
+one that was offered). Anything else ends the handshake with `illegal_parameter` or
+`decode_error`. Regression tests: `tests/test_offer_check.py`.
 
 ### FHC-11 — CCS tolerated after the TLS 1.3 handshake (Info, Fixed)
 
@@ -393,14 +397,16 @@ but pure Python cannot give constant-time guarantees. This is documented, and
 the mode is off by default. **Recommendation:** keep it opt-in, and consider
 refusing MtE CBC unless the user opts in a second time.
 
-### FHC-16 — DoH query built without encoding (Info, Open)
+### FHC-16 — DoH query built without encoding (Info, Fixed)
 
 **Location:** `fasthttpc/protocol/dns_over_https.py:97`.
 
 The host name is put into `?name=...` without percent-encoding. A host name that
 contains `&` or `#` can change the query. Certificate validation for the real
 target still runs against the original host name, so a wrong answer cannot lead
-to an unauthenticated connection. **Recommendation:** use `urllib.parse.quote`.
+to an unauthenticated connection.
+
+**Fix (0.9.0):** the query is built with `urllib.parse.urlencode`.
 
 ### FHC-17 — Resumed sessions reuse the stored peer certificate (Info, Open)
 

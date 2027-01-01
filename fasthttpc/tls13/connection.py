@@ -642,6 +642,7 @@ class TLSClientConnection:
 
     def _set_suite(self, suite: int) -> None:
         try:
+            C.check_offered_suite(suite, self._ch1)
             self.cipher_name, self.key_len, self._hash = C.suite_params(suite)
         except C.TLSProtocolError as e:
             raise TLSError(str(e)) from e
@@ -661,7 +662,10 @@ class TLSClientConnection:
         self._transcript += msg
 
         if hs_type == HS_ENCRYPTED_EXTENSIONS:
-            self.alpn = parse_alpn(msg)
+            try:
+                self.alpn = C.check_offered_alpn(msg, self._imp.profile.get("alpn", ()))
+            except C.TLSProtocolError as e:
+                raise TLSError(str(e)) from e
             self._send_client_ee = alps_accepted(
                 getattr(self._imp, "alps_advertised", False), msg, self.alpn,
                 self._imp.alps_codepoint)
