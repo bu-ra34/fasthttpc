@@ -107,6 +107,10 @@ class DuplexSocket:
             except (BlockingIOError, InterruptedError, ssl.SSLWantReadError):
                 if self._woken:                 # Windows: kapatılan yönde okuma hata vermeyebilir
                     return b""
+            except OSError:
+                if self._woken:                 # kendi kapattığımız yönde (ör. Python 3.14: EPIPE)
+                    return b""
+                raise
 
     def _wait_readable(self, mask: int, end: Optional[float]) -> int:
         """``end``'e kadar bekler. Windows'ta ``select`` başka iş parçacığının ``shutdown``'ı ile
