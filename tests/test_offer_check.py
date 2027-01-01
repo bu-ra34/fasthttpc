@@ -105,7 +105,7 @@ def test_doh_sorgusu_kodlanir(monkeypatch):
     class Ctx:
         def wrap_socket(self, raw, server_hostname):
             return Sock()
-    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: Ctx())
+    monkeypatch.setattr("fasthttpc.security.openssl.client_context", lambda *a, **k: Ctx())
     monkeypatch.setattr(doh, "create_connection", lambda *a, **k: None)
     r = doh.DoHResolver(cache=False, fallback=False)
     assert r.resolve("a.test&type=TXT#x y\r\nX: 1") == ["192.0.2.7"]

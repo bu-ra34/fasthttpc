@@ -36,6 +36,7 @@ idi; yeni sınıflar onların ALT sınıfıdır, eski ``except`` blokları aynen
 from __future__ import annotations
 
 import asyncio
+import ssl
 import sys
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -177,7 +178,7 @@ def _certificate_failed(e: "BaseException | None") -> bool:
     for _ in range(8):
         if e is None:
             return False
-        if getattr(e, "_certificate_failure", False):
+        if getattr(e, "_certificate_failure", False) or isinstance(e, ssl.SSLCertVerificationError):
             return True
         e = e.__cause__ or getattr(e, "cause", None)
     return False
@@ -193,6 +194,8 @@ def translate(e: Exception, connecting: bool = False) -> Exception:
         return e
     elif isinstance(e, (TimeoutError, asyncio.TimeoutError)):
         cls = ConnectTimeout if connecting else ReadTimeout
+    elif isinstance(e, ssl.SSLError):           # impersonate=None: sistem OpenSSL'i
+        cls = TLSError
     elif isinstance(e, OSError):
         cls = ConnectError if connecting else NetworkError
     else:

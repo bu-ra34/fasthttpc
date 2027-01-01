@@ -7,7 +7,6 @@ Thread-safe TTL cache dahil.
 from __future__ import annotations
 import json
 import socket
-import ssl
 import struct
 import threading
 import time
@@ -86,10 +85,8 @@ class DoHResolver:
 
     def _query_https(self, name: str, qtype: str = "A") -> list[str]:
         """DoH sunucusuna HTTPS GET isteği atar, A/AAAA kayıtları döner."""
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = True
-        ctx.verify_mode    = ssl.CERT_REQUIRED
-
+        from ..security.openssl import client_context
+        ctx = client_context(alpn=("http/1.1",))
         raw = create_connection((self._host, 443), timeout=self._timeout)
         sock = ctx.wrap_socket(raw, server_hostname=self._host)
 

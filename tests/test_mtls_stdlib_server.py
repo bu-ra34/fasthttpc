@@ -8,6 +8,7 @@ import ssl
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -91,25 +92,26 @@ class Srv:
 VERS = {"tls13": ssl.TLSVersion.TLSv1_3, "tls12": ssl.TLSVersion.TLSv1_2}
 
 
-def _sync(port, ca, cert):
-    with Session(impersonate="chrome_131", verify=ca, timeout=10, cert=cert) as s:
+def _sync(port, ca, cert, imp):
+    with Session(impersonate=imp, verify=ca, timeout=10, cert=cert) as s:
         return s.get(f"https://localhost:{port}/")
 
 
-def _async(port, ca, cert):
+def _async(port, ca, cert, imp):
     async def run():
-        async with AsyncSession(impersonate="chrome_131", verify=ca, timeout=10, cert=cert) as s:
+        async with AsyncSession(impersonate=imp, verify=ca, timeout=10, cert=cert) as s:
             return await s.get(f"https://localhost:{port}/")
     return asyncio.run(run())
 
 
+@pytest.mark.parametrize("imp", ["chrome_131", None])       # None: sistem OpenSSL'i
 @pytest.mark.parametrize("fn", [_sync, _async], ids=["sync", "async"])
 @pytest.mark.parametrize("key", ["rsa2048", "p256", "ed25519"])
 @pytest.mark.parametrize("ver", list(VERS))
-def test_uctan_uca(env, ver, key, fn):
+def test_uctan_uca(env, ver, key, fn, imp):
     srv = Srv(env, VERS[ver])
     try:
-        r = fn(srv.port, env.sca_path, env.cl[key])
+        r = fn(srv.port, env.sca_path, env.cl[key], imp)
         assert r.status_code == 200
         assert r.content == f"kimlik-{key}".encode()           # sunucu doğru kimliği gördü
         assert srv.version == ("TLSv1.3" if ver == "tls13" else "TLSv1.2")
@@ -117,15 +119,16 @@ def test_uctan_uca(env, ver, key, fn):
         srv.close()
 
 
+@pytest.mark.parametrize("imp", ["chrome_131", None])       # None: sistem OpenSSL'i
 @pytest.mark.parametrize("fn", [_sync, _async], ids=["sync", "async"])
 @pytest.mark.parametrize("ver", list(VERS))
-def test_sertifikasiz_ve_yanlis_ca_reddedilir(env, ver, fn):
+def test_sertifikasiz_ve_yanlis_ca_reddedilir(env, ver, fn, imp):
     srv = Srv(env, VERS[ver])
     try:
         for cert in (None, env.rogue_files):
             ok = False
             try:
-                fn(srv.port, env.sca_path, cert)
+                fn(srv.port, env.sca_path, cert, imp)
                 ok = True
             except Exception:
                 pass                           # (TLS 1.3'te hata okuma sırasında gelir)
@@ -143,8 +146,29 @@ def test_session_cert_parametre_hatalari(env):
     from fasthttpc.security.client_cert import ClientCertError
     with pytest.raises(ClientCertError):
         Session(cert=("yok.pem", "yok.key"))
-    with pytest.raises(ValueError, match="impersonate"):
-        AsyncSession(impersonate=None, cert=env.cl["p256"])
+
+
+def test_openssl_yolunda_anahtar_diske_acik_yazilmaz(env, monkeypatch):
+    """``ssl`` anahtarı yalnız dosyadan okur: geçici dosya şifreli, 0600 ve hemen silinir."""
+    from fasthttpc.security import openssl
+    from fasthttpc.security.client_cert import ClientCert, ClientCertError
+    seen = []
+    real = ssl.SSLContext.load_cert_chain
+
+    def spy(self, path, *a, **kw):
+        seen.append((path, Path(path).read_bytes(), os.stat(path).st_mode & 0o777))
+        return real(self, path, *a, **kw)
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", spy)
+    cc = ClientCert.from_pem(*env.cl["p256"])
+    ctx = openssl.client_context(env.sca_path, client_cert=cc)
+    assert openssl.client_context(env.sca_path, client_cert=cc) is ctx          # bir kez kurulur
+    assert openssl.client_context(env.sca_path) is not ctx                      # sertifikasızla karışmaz
+    (path, pem, mode), = seen
+    assert b"BEGIN ENCRYPTED PRIVATE KEY" in pem and b"BEGIN PRIVATE KEY" not in pem
+    assert not os.path.exists(path) and (os.name == "nt" or mode == 0o600)
+    cc.close()
+    with pytest.raises(ClientCertError, match="closed"):
+        openssl.client_context(env.sca_path, client_cert=cc)
 
 
 def test_havuz_anahtarina_cert_kimligi_girer(env):

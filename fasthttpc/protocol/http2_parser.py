@@ -1996,12 +1996,15 @@ class WebSocketConnection:
         try:
             if use_tls:
                 if not conn.tls_established:
-                    from ..security.tls_adapter import TLSAdapter
+                    if session.impersonate is None:
+                        from ..security.openssl import negotiate
+                    else:
+                        from ..security.tls_adapter import TLSAdapter
+                        negotiate = TLSAdapter.negotiate
                     # Profilin ALPN'i "h2, http/1.1"; sunucu h2 seçerse HTTP/1.1
                     # Upgrade yapılamaz — async yol gibi yalnızca http/1.1 öneriyoruz.
-                    conn.socket = TLSAdapter.negotiate(conn.socket, u.host, session.impersonate,
-                                                      alpn=["http/1.1"],
-                                                      **_tls_kw(session, u.port))
+                    conn.socket = negotiate(conn.socket, u.host, session.impersonate,
+                                            alpn=["http/1.1"], **_tls_kw(session, u.port))
                     conn.tls_established = True
                 alpn = (getattr(conn.socket, "state", None) or {}).get("alpn", "")
                 if alpn not in ("", "http/1.1") or getattr(conn, "h2_conn", None) is not None:

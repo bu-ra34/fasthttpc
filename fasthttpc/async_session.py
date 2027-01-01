@@ -404,7 +404,7 @@ class AsyncSession:
         # impersonate verilirse TLS, fasthttpc.tls13 çekirdeğiyle (tarayıcı
         # ClientHello'su) kurulur ve profilin ALPN'i (h2, http/1.1) kullanılır;
         # sunucu h2 seçerse HTTP/2 (multiplexing) konuşulur.
-        # impersonate=None -> stdlib ssl, yalnızca HTTP/1.1.
+        # impersonate=None -> sistem OpenSSL'i (security/openssl.py), h2 + HTTP/1.1.
         from .session import _env_proxies, _proxy_spec
         self.impersonate   = impersonate
         # requests/httpx uyumu (Session ile aynı): kimlik, hook'lar, varsayılan params.
@@ -419,9 +419,6 @@ class AsyncSession:
         from .security.client_cert import ClientCert
         self.client_cert   = ClientCert.coerce(cert)
         self._owns_cert    = self.client_cert is not None and not isinstance(cert, ClientCert)
-        if self.client_cert is not None and impersonate is None:
-            # impersonate=None yolu stdlib ssl kullanır; sertifikayı SESSİZCE yok saymak yerine reddet.
-            raise ValueError("cert= (mTLS) requires impersonate (impersonate=None does not support it).")
         # Oturum düzeyi varsayılan başlıklar (mutable; Session ile aynı öncelik:
         # profil başlıkları < headers < istek başlıkları; None değer kaldırır).
         self.headers       = Headers(headers)
@@ -640,7 +637,7 @@ class AsyncSession:
         impersonate: tarayıcı ClientHello'su (ALPN = profilin h2, http/1.1
         listesi; ``alpn=`` ile geçersiz kılınabilir, ör. WebSocket için
         ``["http/1.1"]``); tünel varsa TLS tünelin İÇİNDE, hedef host'a karşı
-        kurulur. impersonate=None: stdlib ssl, yalnızca http/1.1.
+        kurulur. impersonate=None: sistem OpenSSL'i, aynı ALPN listesiyle.
         ``tls=False``: düz TCP (``ws://``, ``http://``), yine proxy tüneli üzerinden olabilir.
         ``forward=True`` (yalnızca ``tls=False`` ile): HTTP proxy'sine tünelsiz bağlanılır
         (düz ``http://`` istekleri proxy'ye mutlak biçimli gider; SOCKS5'te etkisi yok).
@@ -683,8 +680,9 @@ class AsyncSession:
                 from .security.tls12_legacy import tls_info as _tls_info
                 self._tls_infos[(sni, port, proxy)] = _tls_info(stream.conn.crypto_state())
                 return stream, stream, stream.conn.alpn
-            ctx = ssl.create_default_context(cafile=self._ca_path)
-            ctx.set_alpn_protocols(["http/1.1"])
+            from .security.openssl import ALPN_DEFAULT, client_context, connection_state
+            ctx = client_context(self._ca_path, ALPN_DEFAULT if alpn is None else alpn,
+                                 self.legacy_tls, self.client_cert)
             if proxy is None:
                 reader, writer = await B.open_connection(
                     host, port, ssl=ctx, server_hostname=sni)
@@ -698,7 +696,10 @@ class AsyncSession:
                 except BaseException:
                     writer.close()
                     raise
-            return reader, writer, "http/1.1"
+            from .security.tls12_legacy import tls_info as _tls_info
+            state = connection_state(writer.get_extra_info("ssl_object"), self.legacy_tls)
+            self._tls_infos[(sni, port, proxy)] = _tls_info(state)
+            return reader, writer, state["alpn"] or "http/1.1"
 
         try:
             opened: "tuple[Any, Any, str]" = await B.wait_for(_go(), connect_to)
@@ -911,7 +912,9 @@ class AsyncSession:
         return conn
 
     async def _start_h2(self, key: _ConnKey, opened: "_Opened") -> AsyncHttp2Connection:
-        stream = opened.writer          # AsyncTLSStream: read/write/drain/close/wait_closed
+        # read/write/drain/close/wait_closed tek nesnede (AsyncTLSStream, AnyioStream); asyncio'nun
+        # ssl bağlantısında okuyucu ve yazıcı ayrıdır.
+        stream = opened.writer if opened.reader is opened.writer else _Duplex(opened.reader, opened.writer)
         conn = AsyncHttp2Connection(
             stream, read_timeout=self._tmo().read, write_timeout=self._tmo().write,
             on_close=opened.release, profile=self.impersonate,
@@ -994,19 +997,23 @@ class AsyncSession:
                 if metrics:
                     metrics.connection_reused = True
                     metrics.connect_start = metrics.connect_end = time.perf_counter()
-            elif (self.impersonate is not None and u.scheme != "http"
+            elif (u.scheme != "http"
                   and self._origin_proto.get(key) != "h1"):
                 # Protokol henüz bilinmiyor: aynı kaynağa eşzamanlı gelen isteklerin
                 # tek bir h2 bağlantısını paylaşabilmesi için ilk el sıkışma serileşir.
                 async with self._origin_locks.setdefault(key, B.Lock()):
                     conn = self._h2_get(key)
-                    if conn is None:
+                    if conn is None and self._origin_proto.get(key) != "h1":
                         opened = await self._open(u, proxy, metrics)
                         if opened.alpn == "h2":
                             conn = await self._start_h2(key, opened)
                             opened = None
                         else:
                             self._origin_proto[key] = "h1"
+                if conn is None and opened is None:
+                    # İlk el sıkışma beklenirken kaynağın yalnızca HTTP/1.1 konuştuğu anlaşıldı:
+                    # bekleyenler sırayla değil, eşzamanlı bağlanır.
+                    opened = await self._open(u, proxy, metrics)
             else:
                 opened = await self._open(u, proxy, metrics)
 
@@ -1951,6 +1958,15 @@ class AsyncSession:
                                                                                
                  
                                                                                
+
+class _Duplex:
+    """``StreamReader`` + ``StreamWriter`` -> :class:`AsyncHttp2Connection`'ın beklediği tek akış."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.read = reader.read
+        self.write, self.drain = writer.write, writer.drain
+        self.close, self.wait_closed = writer.close, writer.wait_closed
+
 
 class AsyncWebSocket:
     """asyncio tabanlı WebSocket bağlantısı (``ws://`` ve ``wss://``).

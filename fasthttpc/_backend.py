@@ -630,6 +630,9 @@ class AnyioStream:
                 return tuple(addr)[:2] if isinstance(addr, tuple) else addr
             if name == "sockname":
                 return self._s.extra(anyio.abc.SocketAttribute.local_address)
+            if name == "ssl_object":
+                from anyio.streams.tls import TLSAttribute
+                return self._s.extra(TLSAttribute.ssl_object, None)
             if name == "alpn":
                 from anyio.streams.tls import TLSAttribute
                 return self._s.extra(TLSAttribute.alpn_protocol, None)

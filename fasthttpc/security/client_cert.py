@@ -27,7 +27,7 @@ import logging
 import os
 import stat
 import threading
-from typing import Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger("fasthttpc.security.client_cert")
 
@@ -89,7 +89,7 @@ def _pw(password) -> "Optional[bytearray]":
 class ClientCert:
     """Yüklenmiş istemci kimliği: sertifika zinciri (leaf ilk) + özel anahtar."""
 
-    __slots__ = ("_chain", "_key", "_kind", "_curve", "_lock", "identity",
+    __slots__ = ("_chain", "_key", "_kind", "_curve", "_lock", "_contexts", "identity",
                  "_issuer_dns", "_chain_sigs")
 
     def __init__(self, chain_der: "list[bytes]", private_key, *, _validated: bool = False):
@@ -125,6 +125,7 @@ class ClientCert:
         self._kind = kind
         self._curve = curve
         self._lock = threading.Lock()
+        self._contexts: "dict[Any, Any]" = {}        # impersonate=None: kurulmuş ssl bağlamları
         self.identity = "cert:" + hashlib.sha256(self._chain[0]).hexdigest()
         # CA filtresi için: zincirdeki her sertifikanın issuer ve subject DN'leri (DER)
         dns: list = []
@@ -301,6 +302,32 @@ class ClientCert:
         """Özel anahtar referansını bırakır (ardından sign() başarısız olur)."""
         with self._lock:
             self._key = None
+            self._contexts.clear()
+
+    # ------------------------------------------------- impersonate=None (sistem OpenSSL'i)
+    def _openssl_context(self, key: Any, build: "Callable[[], Any]") -> Any:
+        """Bu sertifikayla kurulmuş ``ssl.SSLContext`` (aynı ayarlar için bir kez kurulur)."""
+        ctx = self._contexts.get(key)
+        if ctx is None:
+            ctx = build()
+            with self._lock:
+                if self._key is not None:
+                    self._contexts[key] = ctx
+        return ctx
+
+    def _export_pem(self, password: bytes) -> bytes:
+        """Parolayla şifrelenmiş anahtar + zincir (PEM)."""
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import (BestAvailableEncryption, Encoding,
+                                                                  PrivateFormat)
+        with self._lock:
+            key = self._key
+        if key is None:
+            raise ClientCertError("The client certificate is closed (close()).")
+        out: bytes = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(password))
+        for der in self._chain:
+            out += x509.load_der_x509_certificate(der).public_bytes(Encoding.PEM)
+        return out
 
     def __repr__(self) -> str:
         return f"<ClientCert {self._kind} {self.identity[:17]}…{' closed' if self._key is None else ''}>"

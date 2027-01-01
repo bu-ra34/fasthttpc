@@ -420,6 +420,7 @@ def test_max_keepalive_connections_uygulanir(pki, ca, tmp_path):
         srv = await H1Server(pki, tmp_path).start()
         async with sess(ca, limits=Limits(max_connections=5, max_keepalive_connections=2),
                         timeout=Timeout(5, read=3)) as s:
+            await s.get(f"{srv.base}/protokol")     # kaynağın h1 konuştuğu öğrenilir
             # 5 eşzamanlı istek -> 5 bağlantı; bitince yalnızca 2'si havuzda kalır
             await asyncio.gather(*[s.get(f"{srv.base}/{i}") for i in range(5)])
             assert srv.conns == 5

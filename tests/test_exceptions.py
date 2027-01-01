@@ -208,7 +208,7 @@ def test_eklenti_yeni_sinifi_gorur():
 @pytest.mark.parametrize("raw,connecting,cls", [
     (BrokenPipeError(32, "Broken pipe"), False, fh.NetworkError),
     (ConnectionRefusedError(111, "refused"), True, fh.ConnectError),
-    (ssl.SSLError(1, "bad"), True, fh.ConnectError),
+    (ssl.SSLError(1, "bad"), True, fh.TLSError),
     (TimeoutError(), False, fh.ReadTimeout),
     (asyncio.TimeoutError(), True, fh.ConnectTimeout),
 ])

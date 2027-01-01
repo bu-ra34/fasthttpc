@@ -146,6 +146,6 @@ files = [
     "fasthttpc/multipart.py",
     "fasthttpc/_body.py",
     "fasthttpc/api.py",
-    "fasthttpc/exceptions.py", "fasthttpc/sse.py", "fasthttpc/protocol/websocket.py",
+    "fasthttpc/exceptions.py", "fasthttpc/sse.py", "fasthttpc/security/openssl.py", "fasthttpc/protocol/websocket.py",
     "fasthttpc/security/os_trust.py",
 ]

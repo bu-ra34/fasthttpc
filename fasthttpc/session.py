@@ -495,6 +495,16 @@ class Session:
         "transfer-encoding", "upgrade",
     })
 
+    def _negotiate(self, sock: Any, host: str, port: int) -> Any:
+        """TLS el sıkışması: tarayıcı profiliyle kendi yığınımız, ``impersonate=None`` iken
+        sistem OpenSSL'i (security/openssl.py)."""
+        if self.impersonate is None:
+            from .security.openssl import negotiate
+            return negotiate(sock, host, ca_path=self._ca_path, port=port,
+                             **self._legacy_kw(), **self._cert_kw())
+        return TLSAdapter.negotiate(sock, host, self.impersonate, ca_path=self._ca_path, port=port,
+                                    **self._legacy_kw(), **self._cert_kw())
+
     def _legacy_kw(self) -> _LegacyKw:
         """legacy_tls kapalıyken HİÇ kwarg geçirilmez (varsayılan çağrılar bit bit aynı kalır)."""
         return {"legacy_tls": True} if self.legacy_tls else {}
@@ -1016,22 +1026,14 @@ class Session:
                     if metrics: metrics.tls_start = time.perf_counter()
                     logger.debug("starting a TLS handshake with profile %s (%s)",
                                  self.impersonate, req.url.host)
-                    conn.socket = TLSAdapter.negotiate(
-                        conn.socket, req.url.host, self.impersonate,
-                        ca_path=self._ca_path, port=req.url.port,
-                        **self._legacy_kw(),
-                        **self._cert_kw(),
-                    )
+                    conn.socket = self._negotiate(conn.socket, req.url.host, req.url.port)
                     conn.socket.raw_socket.settimeout(self._tmo().read_timeout)
                     conn.tls_established = True
                     if metrics: metrics.tls_end = time.perf_counter()
-                    alpn = conn.socket.state.get("alpn", "")
-                    if alpn == "h2":
-                        logger.debug("TLS 1.3 established (ALPN: h2)")
-                        new_h2 = Http2Connection(conn.socket, profile=self.impersonate)
-                        conn.h2_conn = new_h2
-                    else:
-                        logger.debug("TLS 1.3 established (ALPN: http/1.1)")
+                    logger.debug("TLS established (ALPN: %s)", conn.socket.state.get("alpn") or "none")
+                if conn.h2_conn is None and (conn.socket.state or {}).get("alpn") == "h2":
+                    # Yeni ya da pre_warm ile el sıkışması önceden yapılmış bağlantı.
+                    new_h2 = conn.h2_conn = Http2Connection(conn.socket, profile=self.impersonate)
 
                 # Yeni ya da yeniden kullanılan bağlantı: zaman aşımı HER istekte.
                 self._arm_timeouts(conn, attempt_start)
@@ -1664,10 +1666,7 @@ class Session:
     def pre_warm(self, hosts: list[str], count: int = 2) -> dict[str, int]:
         return self.pool.prewarm(
             hosts, count=count,
-            tls_negotiate_fn=functools.partial(TLSAdapter.negotiate, ca_path=self._ca_path,
-                                               **self._legacy_kw(),
-                                               client_cert=self.client_cert),
-            impersonate=self.impersonate,
+            tls_negotiate_fn=lambda sock, host, _profile, port: self._negotiate(sock, host, port),
         )
 
     def pool_stats(self) -> "dict[str, Any]":
