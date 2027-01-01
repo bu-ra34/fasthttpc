@@ -48,6 +48,7 @@ from .multipart  import encode_multipart
 from .cookies    import CookieJar
 from .fingerprint import drop_h2_only_defaults, merge_default_headers, order_h1
 from ._log       import get_logger
+from .profile_check import warn_if_old
 from . import _api
 from ._api       import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                           ParamsArg, ProxyArg, TimeoutArg)
@@ -422,6 +423,7 @@ class Session:
         from .security.tls12_legacy import normalize_legacy
         self.legacy_tls    = normalize_legacy(legacy_tls)
         self.impersonate   = impersonate
+        warn_if_old(impersonate)
         # requests/httpx uyumu: oturum düzeyi kimlik, hook'lar ve varsayılan params.
         self.auth          = auth
         self.hooks         = _api.normalize_hooks(hooks)

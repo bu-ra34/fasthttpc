@@ -12,6 +12,7 @@ import warnings
 
 from . import _backend as B
 from ._log import get_logger
+from .profile_check import warn_if_old
 from . import _api
 from ._api import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                    ParamsArg, ProxyArg, TimeoutArg)
@@ -407,6 +408,7 @@ class AsyncSession:
         # impersonate=None -> sistem OpenSSL'i (security/openssl.py), h2 + HTTP/1.1.
         from .session import _env_proxies, _proxy_spec
         self.impersonate   = impersonate
+        warn_if_old(impersonate)
         # requests/httpx uyumu (Session ile aynı): kimlik, hook'lar, varsayılan params.
         self.auth          = auth
         self.hooks         = _api.normalize_hooks(hooks)

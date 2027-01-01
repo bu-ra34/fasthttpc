@@ -14,9 +14,11 @@ Kullanım:
     from fasthttpc.fingerprint import get_profile, ja3_hash
     profile = get_profile("chrome_131")
 """
+import copy
 import os
 import struct
 import hashlib
+from typing import Any
 
 
                                                                                 
@@ -86,6 +88,19 @@ def _random_grease() -> int:
 #        safari270, firefox155 kısmi imzaları).
 #  [WK]  webkit.org "WebKit Features for Safari 27.2" (2026-10-26): güncel
 #        kararlı Safari 27.2.
+#
+# 0.9.0 profilleri (edge_159 / chrome_158_android / safari_27_ios):
+#  [CC2] clearcotelabs.com/ja4-fingerprint: Edge 153.0.4234.48 / Windows 11 ölçümü
+#        (2026-09-25) t13d1516h2_8daaf6152771_806a8c22fdea; "Edge leaves out 0xca34".
+#  [SF]  scrapfly.io JA4 veri tabanı (2027-01-01): aynı değer "Edge Windows" (10.199
+#        gözlem); safari_27'nin JA4'ü "Safari iOS" (6.654 gözlem).
+#  [CI3] curl-impersonate 1b9e99a7 (2026-12-30) tests/signatures: edge_120.0.2210.61_linux
+#        (Chrome 120 ile aynı h2 ve aynı başlık sırası; fark marka + UA), safari270_ios
+#        (TLS ve h2 safari270 ile AYNI; UA iPhone), safari_26.0_iOS (gerçek gezinme isteği).
+#  [CR2] Chromium 158.0.8127.37 net/base/features.cc, net/ssl/ssl_config_service.cc ve
+#        ssl_client_socket_impl.cc'de ClientHello'yu etkileyen Android dalı YOK;
+#        user_agent_utils.cc: "Linux; Android 10; K", "Mobile", UA-CH mobile=?1. Chrome 131
+#        sonrası gerçek bir Android yakalaması BULUNAMADI: TLS masaüstüyle aynı varsayıldı.
 # ---------------------------------------------------------------------------
 
 
@@ -749,6 +764,50 @@ PROFILES = {
 }
 
 
+def _variant(base: str, *, drop_extensions: "tuple[str, ...]" = (), headers: "dict[str, str]",
+             **fields: Any) -> "dict[str, Any]":
+    """Aynı ağ yığınını paylaşan tarayıcı: ``base`` profili + değişen alanlar."""
+    p = copy.deepcopy(PROFILES[base])
+    p["extensions_order"] = [e for e in p["extensions_order"] if e not in drop_extensions]
+    for e in drop_extensions:
+        p.pop(e, None)
+    p["http_headers"]["default"] = [(k, headers.get(k, v)) for k, v in p["http_headers"]["default"]]
+    p.update(fields)
+    return p
+
+
+# Edge 159 (Windows; kararlı, 2026-12-10). Chromium'un ağ yığını, trust_anchors OLMADAN
+# (Edge kendi kök deposunu kullanır) [CC2][SF]. h2 ve başlık sırası Chrome'unki [CI3].
+PROFILES["edge_159"] = _variant(
+    "chrome_158", drop_extensions=("trust_anchors",),
+    headers={"sec-ch-ua": chrome_sec_ch_ua(159, "Microsoft Edge")},
+    user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
+
+# Chrome 158 (Android telefon) [CR2]: TLS/h2 masaüstüyle aynı, kimlik başlıkları mobil.
+PROFILES["chrome_158_android"] = _variant(
+    "chrome_158", headers={"sec-ch-ua-mobile": "?1", "sec-ch-ua-platform": '"Android"'},
+    user_agent=("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/158.0.0.0 Mobile Safari/537.36"))
+
+# Safari 27 (iPhone) [CI3]: TLS/h2 macOS ile aynı [SF]; iOS sürümü UA'da 18_7'de donuktur.
+PROFILES["safari_27_ios"] = _variant(
+    "safari_27", headers={},
+    user_agent=("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 "
+                "(KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1"))
+
+# Profilin karşılık geldiği tarayıcı sürümü ve bu sürümün kararlı olduğunun bilindiği gün.
+# Yalnızca GÜNCEL tutulan profiller; eski adlar (chrome_131 ...) bilerek seçilir, uyarılmaz.
+PROFILE_BROWSERS: "dict[str, tuple[str, int, str]]" = {
+    "chrome_158": ("chrome", 158, "2026-11-16"),
+    "chrome_158_android": ("chrome_android", 158, "2026-11-16"),
+    "edge_159": ("edge", 159, "2026-12-10"),
+    "firefox_160": ("firefox", 160, "2026-11-16"),
+    "safari_27": ("safari", 27, "2026-11-16"),
+    "safari_27_ios": ("safari", 27, "2026-11-16"),
+}
+
+
 # Eski/yaygın yazımlar için takma adlar. Yeni isim eklerken buraya da ekle.
 PROFILE_ALIASES = {
     "chrome": "chrome_158",
@@ -758,6 +817,9 @@ PROFILE_ALIASES = {
     "safari": "safari_27",
     "safari_17": "safari_18",
     "safari_27_2": "safari_27",
+    "edge": "edge_159",
+    "chrome_android": "chrome_158_android",
+    "safari_ios": "safari_27_ios",
 }
 
 

@@ -46,6 +46,7 @@ from .transport.mock import MockTransport, BaseTransport
 from .multipart     import encode_multipart
 from .models.response import Response
 from .sse import ServerSentEvent
+from .profile_check import ProfileStatus, check_profiles
 from .exceptions    import (
     CertificateError, ConnectError, ConnectTimeout, DecodeError, HTTPError, HTTPStatusError,
     InvalidURL, NetworkError, PoolTimeout, ProtocolError, ProxyError, ReadTimeout, RequestError,
@@ -120,6 +121,8 @@ __all__ = [
     "enable_debug_logging",
     "get_profile",
     "available_profiles",
+    "check_profiles",
+    "ProfileStatus",
     "ja3_from_client_hello",
     "ja3_for_profile",
     "RequestMetrics",
