@@ -12,7 +12,6 @@ Düzeltmeler:
   - response.elapsed otomatik doldurulur
 """
 from __future__ import annotations
-import copy
 import functools
 import os
 import select
@@ -37,7 +36,7 @@ from .streaming  import IncrementalDecoder, decode_body
 from .protocol.http2_parser     import (Http2Connection, Http2StreamError, Http2ConnectionError,
                                          Http2RefusedError)
 from .metrics    import RequestMetrics
-from .cache      import ResponseCache
+from .cache      import CacheExchange, ResponseCache, serve
 from .buffer     import AdaptiveReceiver, get_pool
 from .timeout    import Timeout
 from .config     import Limits, environ_ca_bundle, resolve_verify
@@ -146,17 +145,16 @@ def _discard_stream(resp: Response) -> None:
 
 
 def _from_cache(entry: "CacheEntry", req: Request, metrics: "RequestMetrics | None") -> Response:
-    """304 yanıtı için önbellekteki yanıtın BU isteğe ait kopyası.
+    """Önbellekteki yanıtın BU isteğe ait kopyası.
 
     Önbellekteki Response birden çok iş parçacığına paylaşılır; ``request``/``metrics``/
     ``history`` doğrudan ona yazılsaydı istekler birbirinin alanlarını ezerdi."""
-    cached = copy.copy(entry.response)
-    cached.headers = Headers(entry.response.headers)
-    cached.history = []
-    cached.next = None
+    cached = serve(entry)
     cached.request = req
     if metrics:
         cached.metrics = metrics
+        if metrics.request_start:
+            cached.elapsed = time.perf_counter() - metrics.request_start
     return cached
 
 
@@ -337,7 +335,8 @@ class Session:
         timeout:         Zaman aşımı — float (saniye) veya :class:`Timeout` objesi.
         max_redirects:   Maksimum redirect sayısı.
         cache:           ``True`` → yerleşik cache, ``ResponseCache`` objesi → özel cache.
-        cache_ttl:       Yerleşik cache için varsayılan TTL (saniye).
+        cache_ttl:       Sunucunun süre bildirmediği yanıtlar kaç saniye taze sayılsın (``None``: sayılmaz;
+                         yalnızca ETag/Last-Modified ile doğrulanır).
         resolver:        Opsiyonel :class:`~fasthttpc.protocol.dns_over_https.DoHResolver`.
                          Verilirse host adları DNS-over-HTTPS ile çözülür.
         verify:          ``True`` (varsayılan; certifi + sistem CA'ları) veya özel CA
@@ -394,7 +393,7 @@ class Session:
         timeout:         Union[float, int, Timeout]   = 30.0,
         max_redirects:   int                          = 10,
         cache:           "bool | ResponseCache"       = False,
-        cache_ttl:       float                        = 300.0,
+        cache_ttl:       "float | None"               = None,
         resolver:        "DoHResolver | None"         = None,
         verify:          "bool | str"                 = True,
         retries:         "int | Retry | None"         = None,
@@ -506,8 +505,7 @@ class Session:
         return tls_info(state) if isinstance(state, dict) else None
 
     def _send_h2_request(self, conn: "HTTPConnection", req: Request,
-                         metrics: "RequestMetrics | None", cache_entry: "CacheEntry | None",
-                         method: str, url: "str | URL", stream: bool = False) -> Response:
+                         metrics: "RequestMetrics | None", stream: bool = False) -> Response:
         """HTTP/2 üzerinden tek bir isteği gönderir ve Response nesnesi döner."""
         # HTTP header değerleri RFC 7230 gereği ISO-8859-1 (latin-1) alfabesindedir;
         # ascii decode, Türkçe/aksanlı karakter içeren Accept-Language, Cookie vb.
@@ -589,10 +587,6 @@ class Session:
             resp.metrics = metrics
 
         self._update_cookies(resp_headers, req.url)
-
-        if self._cache and method.upper() == "GET":
-            self._cache.store(str(url), method, resp)
-
         return resp
 
     def _h3_may_try(self, u: URL) -> bool:
@@ -601,9 +595,7 @@ class Session:
         return (h3 is not None and u.scheme == "https" and self._rotator is None
                 and self.pool.proxy_for(u) is None and h3.state.target_for(u.host, u.port) is not None)
 
-    def _h3_attempt(self, req: Request, metrics: "RequestMetrics | None",
-                    cache_entry: "CacheEntry | None", method: str,
-                    url: "str | URL") -> "Response | None":
+    def _h3_attempt(self, req: Request, metrics: "RequestMetrics | None") -> "Response | None":
         """HTTP/3 denemesi: Response ya da None (h2/h1'e düş). Ayrıntı: fasthttpc.http3."""
         h3 = self._h3
         assert h3 is not None    # yalnızca http3= etkinken çağrılır
@@ -619,7 +611,7 @@ class Session:
                       if k != "host" and k not in self._H2_FORBIDDEN_HEADERS]
         if metrics:
             metrics.bytes_sent = len(req.body) + sum(len(k) + len(v) for k, v in h3_headers)
-        r = h3.exchange(req.url.host, req.url.port, method,
+        r = h3.exchange(req.url.host, req.url.port, req.method,
                               req.url.raw_path.decode("latin-1"), h3_headers, req.body, timeout)
         if r is None:
             return None
@@ -639,10 +631,6 @@ class Session:
             if metrics.request_start:
                 resp.elapsed = time.perf_counter() - metrics.request_start
         self._update_cookies(resp_headers, req.url)
-        if status_code == 304 and cache_entry:
-            return _from_cache(cache_entry, req, metrics)
-        if self._cache and method.upper() == "GET":
-            self._cache.store(str(url), method, resp)
         return resp
 
     def _arm_timeouts(self, conn: "HTTPConnection", start: float) -> None:
@@ -932,14 +920,13 @@ class Session:
             req.headers["Cookie"] = cookie_header
 
                         
-        cache_entry = None
-        if self._cache and method.upper() == "GET":
-            url_str = str(url)
-            cache_entry = self._cache.get(url_str, method)
-            if cache_entry:
-                cond = self._cache.build_conditional_headers(cache_entry)
-                for k, v in cond.items():
-                    req.headers[k] = v
+        cx: "CacheExchange | None" = None
+        if self._cache is not None:
+            cx = CacheExchange(self._cache, str(url), method, req.headers, stream)
+            if cx.hit is not None:
+                return _from_cache(cx.hit, req, metrics)      # taze: ağa çıkılmaz
+            for k, v in cx.conditional.items():
+                req.headers[k] = v
 
         # Telde yazılmadan (bağlantı açılmadan) ÖNCE: CR/LF/NUL içeren başlık ya da
         # bozuk metot/hedef, HTTP/1.1'de istek enjeksiyonuna yol açar (h2/h3'te malformed).
@@ -947,9 +934,18 @@ class Session:
         for raw_k, raw_v in req.headers.raw:
             check_header_field(raw_k, raw_v)
 
+        resp = self._network(req, metrics, stream)
+        if cx is not None:
+            entry = cx.complete(resp)
+            if entry is not None:                             # 304: gövde önbellekten
+                return _from_cache(entry, req, metrics)
+        return resp
+
+    def _network(self, req: Request, metrics: "RequestMetrics | None", stream: bool) -> Response:
+        """Hazır isteği telde gönderir (h3 denemesi, havuz, bayat bağlantı yeniden denemesi)."""
         if (self._h3 is not None and req.url.scheme == "https"      # h3 yalnızca https
                 and req.stream is None):                            # akış: yukarıda belleğe alındı
-            h3_resp = self._h3_attempt(req, metrics, cache_entry, method, url)
+            h3_resp = self._h3_attempt(req, metrics)
             if h3_resp is not None:
                 return h3_resp
 
@@ -1024,8 +1020,7 @@ class Session:
                     new_h2.send_preface_and_settings()     # gönderim: write ile sınırlı
 
                 if conn.h2_conn is not None:
-                    resp = self._send_h2_request(conn, req, metrics, cache_entry, method, url,
-                                                 stream=stream)
+                    resp = self._send_h2_request(conn, req, metrics, stream=stream)
                     # Başlıklar (akışsızsa gövde de) geldi: total burada biter; akış
                     # gövdesi h1'deki gibi her okumada isteğin read süresiyle sınırlıdır.
                     self._end_deadline(conn)
@@ -1181,15 +1176,6 @@ class Session:
                     resp.metrics = metrics                              
 
                 self._update_cookies(resp_headers, req.url)
-
-                                     
-                if status_code == 304 and cache_entry:
-                    self.pool.release(conn)
-                    return _from_cache(cache_entry, req, metrics)
-
-                             
-                if self._cache and method.upper() == "GET":
-                    self._cache.store(str(url), method, resp)
 
                 if ("close" in conn_hdr or no_reuse
                         or (http10 and "keep-alive" not in conn_hdr)):

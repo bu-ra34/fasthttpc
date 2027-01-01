@@ -28,7 +28,7 @@ from .models.headers  import Headers, check_header_field, check_request_line
 from .fingerprint     import drop_h2_only_defaults, merge_default_headers, order_h1
 from .models.response import AsyncBodyStream, Response, HTTPStatusError
 from .metrics         import RequestMetrics
-from .cache           import ResponseCache
+from .cache           import CacheEntry, CacheExchange, ResponseCache, serve
 from .cookies         import CookieJar
 from .multipart       import encode_multipart
 from .protocol.http1_parser import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
@@ -360,7 +360,7 @@ class AsyncSession:
         max_redirects:   int   = 10,
         max_connections: int   = 100,
         cache:           "bool | ResponseCache" = False,
-        cache_ttl:       float = 300.0,
+        cache_ttl:       "float | None" = None,
         verify:          "bool | str" = True,
         retries:         "int | Retry | None" = None,
         transport:       "BaseTransport | None" = None,
@@ -1354,6 +1354,17 @@ class AsyncSession:
             if not finished:
                 await self._h1_finish(opened, reusable, abort=failed)
 
+    def _from_cache(self, entry: CacheEntry, url: object,
+                    metrics: Optional[RequestMetrics]) -> Response:
+        """Önbellekteki yanıtın bu isteğe ait kopyası (bkz. session._from_cache)."""
+        resp = serve(entry)
+        resp.url = str(url)
+        if metrics:
+            resp.metrics = metrics
+            if metrics.request_start:
+                resp.elapsed = time.perf_counter() - metrics.request_start
+        return resp
+
     async def _raw_request(
         self,
         method:  str,
@@ -1385,12 +1396,13 @@ class AsyncSession:
         if cookie_header and not any(k.lower() == "cookie" for k in req_headers):
             req_headers["Cookie"] = cookie_header
 
-        cache_entry = None
-        if self._cache and method.upper() == "GET":
-            cache_entry = self._cache.get(url, method)
-            if cache_entry:
-                cond = self._cache.build_conditional_headers(cache_entry)
-                req_headers.update(cond)
+        cx: "Optional[CacheExchange]" = None
+        if self._cache is not None:
+            cx = CacheExchange(self._cache, str(url), method, Headers(req_headers), stream)
+            if cx.hit is not None:                     # taze: ağa çıkılmaz
+                return await self._run_response_hooks(
+                    self._from_cache(cx.hit, url, metrics))
+            req_headers.update(cx.conditional)
 
         raw_body: Body = req_dict.get("body") or b""
         if isinstance(raw_body, StreamingBody) and self._h3_may_try(u, proxy_cfg):
@@ -1415,7 +1427,6 @@ class AsyncSession:
             status_code, resp_headers, body_raw, send_time, http_version = await self._timed_exchange(
                 method, u, proxy_cfg, req_headers, raw_body, metrics, stream=stream)
 
-            is_stream = not isinstance(body_raw, (bytes, bytearray))
             if metrics:
                 metrics.transfer_end   = time.perf_counter()
                 metrics.bytes_received = len(body_raw) if isinstance(body_raw, (bytes, bytearray)) else 0
@@ -1444,11 +1455,10 @@ class AsyncSession:
             if metrics:
                 resp.metrics = metrics
 
-            if status_code == 304 and cache_entry:
-                resp = cache_entry.response
-
-            if self._cache and method.upper() == "GET" and not is_stream:
-                self._cache.store(url, method, resp)
+            if cx is not None:
+                entry = cx.complete(resp)
+                if entry is not None:                  # 304: gövde önbellekten
+                    resp = self._from_cache(entry, url, metrics)
 
             if proxy and self._rotator and metrics and metrics.first_byte_time:
                 ttfb = (metrics.first_byte_time - send_time) * 1000

@@ -23,7 +23,7 @@ def _sync_h2(url, pairs=None):
     fake = _FakeH2(pairs or [("content-type", "text/plain")])
     conn = SimpleNamespace(h2_conn=fake)
     req = Request("GET", url)
-    resp = s._send_h2_request(conn, req, None, None, "GET", url)
+    resp = s._send_h2_request(conn, req, None)
     return s, fake, resp
 
 
