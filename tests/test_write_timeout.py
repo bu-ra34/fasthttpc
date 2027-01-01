@@ -31,11 +31,10 @@ def _frame(ftype: int, flags: int, sid: int, payload: bytes) -> bytes:
 
 
 _W = 2 ** 31 - 1
-# Sunucu ön eki: dev başlangıç penceresi + bağlantı ve stream 1 için WINDOW_UPDATE. İstemci
+# Sunucu ön eki: dev stream penceresi (SETTINGS) + bağlantı için WINDOW_UPDATE. İstemci
 # akış kontrolünde takılmaz, gövdeyi soket tamponları dolana dek gönderir.
 H2_OPEN_WINDOW = (_frame(0x4, 0, 0, struct.pack("!HI", 0x4, _W))
-                  + _frame(0x8, 0, 0, struct.pack("!I", _W - 65535))
-                  + _frame(0x8, 0, 1, struct.pack("!I", _W - 65535)))
+                  + _frame(0x8, 0, 0, struct.pack("!I", _W - 65535)))
 
 
 def _stall(kind: str, **kw) -> StallServer:
@@ -252,21 +251,29 @@ def test_h1_okuma_total_belirleyiciyse_kaba_saatte_de_total():
     assert "Timeout.total" not in str(ei.value)
 
 
-def test_h2_pencere_beklemesi_ve_okuma_total_kaba_saatte_de_total(monkeypatch):
-    from fasthttpc.protocol import http2_parser
-    from fasthttpc.protocol.http2_parser import Http2Connection
-    clock = _FrozenClock()
-    monkeypatch.setattr(http2_parser, "time", clock)
-    conn = Http2Connection(_TimeoutSock())
-    conn.read_timeout, conn.write_timeout, conn.deadline = 10.0, 10.0, clock.now + 0.8
-    conn._stream_windows[1] = 0
-    with pytest.raises(TimeoutError, match="Timeout.total"):
-        conn._await_window(1, 16384)                # akış kontrolü beklemesi (gönderim)
-    with pytest.raises(TimeoutError, match="Timeout.total"):
-        conn._recv_record()                         # yanıt okuması
-    conn.write_timeout = 0.5                        # write belirleyici
-    with pytest.raises(TimeoutError, match="Timeout.write=0.5"):
-        conn._await_window(1, 16384)
+class _Clock(_FrozenClock):
+    """Her okunuşta ilerleyen kaba saat (16 ms: Windows'un varsayılan adımı)."""
+
+    def perf_counter(self) -> float:
+        self.now += 0.016
+        return self.now
+
+
+def test_h2_pencere_beklemesi_ve_okuma_nedeni(monkeypatch):
+    from fasthttpc.protocol import sync_h2
+    clock = _Clock()
+    monkeypatch.setattr(sync_h2, "time", clock)
+    conn = sync_h2.Http2Connection(_TimeoutSock())
+
+    def stream(read, write, total):
+        return conn._open(IOTimeouts(read, write, None if total is None else clock.now + total), True)
+    for read, write, total, sending, match in (
+            (10.0, 10.0, 0.8, True, "Timeout.total"),       # akış kontrolü beklemesi (gönderim)
+            (10.0, 10.0, 0.8, False, "Timeout.total"),      # yanıt okuması
+            (10.0, 0.5, 0.8, True, "Timeout.write=0.5"),
+            (0.3, 10.0, 0.8, False, "read timeout")):
+        with pytest.raises(TimeoutError, match=match):
+            conn._wait(stream(read, write, total), lambda: False, sending)
 
 
 def test_async_total_nedeni_saatten_bagimsiz(monkeypatch):

@@ -22,7 +22,7 @@ import struct
 import socket
 import hashlib
 import hmac
-from typing import Iterable
+from typing import Callable, Iterable
 
 from ..crypto_math import (
     PureCryptoEngine,
@@ -416,6 +416,9 @@ class EncryptedSocket:
         # İsteğin süreleri (transport.iotimeout.IOTimeouts; Session her istekte ayarlar).
         # None iken gönderim soketin o anki zaman aşımıyla yapılır (el sıkışma: connect).
         self.io = None
+        # HTTP/2 çoklamasında okuyan ve yazan ayrı iş parçacıklarıdır: okurken doğan gönderimler
+        # (KeyUpdate yanıtı) hemen yapılmaz, yazma sırasına girer (defer(işlev)).
+        self.defer: "Callable[[Callable[[], None]], None] | None" = None
 
     def _cipher(self, key: bytes):
         is_aes = self.state["cipher_name"].startswith("AES")
@@ -444,6 +447,12 @@ class EncryptedSocket:
             if not chunk:
                 raise ConnectionResetError(eof_msg)
             buf += chunk
+
+    def record_ready(self) -> bool:
+        """Tamponda tam bir kayıt var mı (``recv_record`` soketi beklemeden döner)?"""
+        buf, off = self.read_buffer, self._rbuf_off
+        n = len(buf) - off
+        return n >= 5 and n >= 5 + ((buf[off + 3] << 8) | buf[off + 4])
 
     def _read_raw_record(self) -> tuple[int, bytes, bytes]:
         """Telden bir ham TLS record'u okur: (rec_type, 5 baytlık header, payload)."""
@@ -625,7 +634,7 @@ class EncryptedSocket:
             # Post-handshake auth desteklenmiyor; post_handshake_auth extension'ı İLAN EDİLMEZ
             # (RFC 8446 §4.2.6) -> unexpected_message alert'i ile kapat (§4.6.2).
             try:
-                self.send_record(b"\x02\x0a", content_type=0x15, use_app_keys=True)
+                self._send_from_reader(lambda: self.send_record(b"\x02\x0a", content_type=0x15, use_app_keys=True))
             except Exception:  # best-effort
                 pass
             raise _unexpected("CertificateRequest after the handshake: post_handshake_auth was not announced.")
@@ -650,7 +659,13 @@ class EncryptedSocket:
         logger.debug("Server KeyUpdate processed (update_requested=%s)", update_requested)
 
         if update_requested:
-            self.send_key_update(request_update=False)
+            self._send_from_reader(lambda: self.send_key_update(request_update=False))
+
+    def _send_from_reader(self, send: "Callable[[], None]") -> None:
+        if self.defer is None:
+            send()
+        else:
+            self.defer(send)
 
     def send_key_update(self, request_update: bool = False) -> None:
         """Kendi KeyUpdate'imizi ESKİ anahtarla gönderir, sonra c_ats'yi yeniler."""

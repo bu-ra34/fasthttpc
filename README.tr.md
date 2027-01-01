@@ -60,7 +60,7 @@ pytest        # ağ gerektirmez (canlı testler FASTHTTPC_LIVE=1 olmadan atlanı
 | Auth ve hook'lar | Basic, Digest (RFC 7616), Bearer, `.netrc`, özel auth (requests veya httpx tarzı); requests tarzı `hooks=`, httpx tarzı `event_hooks=`; `Session` ve `AsyncSession`'da plugin'ler |
 | Proxy | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), istek ya da oturum düzeyinde, rotasyon; `trust_env=True` ile `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`; TLS her zaman tünelin içinde kurulur |
 | Zaman aşımı / sınır / yeniden deneme | `Timeout` (`total` dahil), `Limits`, urllib3 tarzı `Retry` (`Retry-After` ile) |
-| İş parçacıkları | Tek `Session` birden çok iş parçacığından paylaşılabilir: bağlantılar özel kiralanır, `max_connections` eşzamanlılıkta da korunur, istek düzeyi ayarlar sızmaz, `close()` belirlenimlidir ([ayrıntı](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
+| İş parçacıkları | Tek `Session` birden çok iş parçacığından paylaşılabilir: HTTP/2'de tek bağlantıdan aynı anda gönderirler, HTTP/1.1'de bağlantılar özel kiralanır, `max_connections` eşzamanlılıkta da korunur, istek düzeyi ayarlar sızmaz, `close()` belirlenimlidir ([ayrıntı](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
 | Çerez, cache, yönlendirme | RFC 6265 cookie jar (Public Suffix List denetimiyle; `cookies.txt` kaydetme ve yükleme), RFC 9111 yanıt önbelleği (`cache=True`), yönlendirme geçmişi, `base_url=` |
 | Hatalar | Hepsi `fasthttpc.HTTPError` altında, adlar httpx ile aynı; her sınıf karşılık gelen yerleşik hatanın da alt sınıfıdır ([liste](https://bu-ra34.github.io/fasthttpc/errors/)) |
 | DNS | İsteğe bağlı DNS-over-HTTPS çözücü; çok adresli host'larda Happy Eyeballs (RFC 8305) |
@@ -541,9 +541,6 @@ verir veya belgelenmiştir:
   içindeki ClientHello aioquic'indir (tarayıcı parmak izi yok). Gerçek
   sunuculara (Cloudflare, nginx, Google) karşı canlı testler her push/PR'da değil,
   yalnızca haftalık ve elle tetiklenen ayrı bir iş akışında çalışır.
-- Senkron tarafta bir HTTP/2 bağlantısı aynı anda tek isteği taşır (`Session`
-  thread-safe'tir; eşzamanlı iş parçacıkları origin başına `max_connections`'a kadar
-  ayrı havuz bağlantıları kullanır).
 - **`verify=False` yok** (bilinçli; yukarıya bakın).
 - `Timeout.total`, başlıklar geldikten sonra akış (`stream=True`) gövdesinin
   okunmasını sınırlamaz (oradaki her okuma `read` ile sınırlıdır).

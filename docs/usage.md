@@ -151,16 +151,21 @@ with Session(max_connections=8) as s:
 
 What is guaranteed:
 
-- **Connections are exclusive.** A pooled connection, HTTP/1.1 or HTTP/2, is used
-  by one request (one thread) at a time. It goes back to the pool when the
-  response body has been read, or when a streamed response is closed. On the
-  sync side an HTTP/2 connection carries one stream at a time; concurrent
-  streams on one connection are an `AsyncSession` feature.
+- **HTTP/2 connections are shared, HTTP/1.1 connections are exclusive.** Over
+  HTTP/2 the threads send their requests at the same time on one connection
+  ([details](http2.md)). Over HTTP/1.1 a connection belongs to one request until
+  the response body has been read or a streamed response is closed.
+- **One slow request does not hold up the others.** A timeout, a cancelled
+  download or an unread streamed response affects only that request. If the
+  connection itself breaks, every request on it gets an error.
 - **Pool limits hold under contention.** At most `Limits.max_connections`
-  connections per origin are in use or being opened at the same time. A thread
-  takes an idle connection if one is free and otherwise opens a new one while
-  the origin is below the limit. At the limit it waits up to `Timeout.pool` for
-  a connection to be released, then raises `TimeoutError`. Locks are only held
+  connections per origin are in use or being opened at the same time (HTTP/2
+  connections that the server is retiring with GOAWAY do not count). A thread
+  joins an HTTP/2 connection that has room, takes an idle connection if one is
+  free, and otherwise opens a new one while the origin is below the limit. At the
+  limit it waits up to `Timeout.pool`, then raises `PoolTimeout`. When the
+  protocol of an origin is not known yet, the first burst of threads waits for
+  one TLS handshake instead of opening a connection each. Locks are only held
   for short bookkeeping, never during network I/O, and a thread holds at most
   one pool slot per request. Waiting therefore cannot deadlock: the wait is
   bounded by `Timeout.pool` even when another thread keeps a streamed response

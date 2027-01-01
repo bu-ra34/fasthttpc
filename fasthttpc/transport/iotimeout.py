@@ -15,6 +15,7 @@ süresine) döner, böylece okumalar ``read`` ile sınırlı kalır.
 """
 from __future__ import annotations
 
+import copy
 import socket
 import time
 from typing import Callable, Optional, Union
@@ -100,6 +101,16 @@ class IOTimeouts:
         return f"IOTimeouts(read={self.read}, write={self.write}, deadline={self.deadline})"
 
 
+def bare_copy(e: BaseException) -> BaseException:
+    """Saklanacak hata: iz kaydı (traceback) olmadan, yoksa kullanıcının yerel değişkenlerini
+    (ör. yarım bırakılmış akışları) bağlantı yaşadıkça canlı tutar."""
+    try:
+        new = copy.copy(e)
+    except Exception:  # noqa: BLE001 - kopyalanamayan üçüncü taraf istisnası
+        new = ConnectionError(f"{type(e).__name__}: {e}")
+    return new.with_traceback(None)
+
+
 def send_all(sock: socket.socket, data: _Data, io: Optional[IOTimeouts]) -> None:
     """``sock.sendall(data)``; ``io`` verilmişse her parça ``io.write`` (kalan ``total`` ile
     kısaltılmış) içinde gönderilmeli, sonra soketin zaman aşımı okuma süresine (``io.read``)
@@ -109,6 +120,10 @@ def send_all(sock: socket.socket, data: _Data, io: Optional[IOTimeouts]) -> None
     okumadan hemen önce yeniden hesaplanan değer); bu yüzden ``gettimeout()`` çağrılmaz ve
     ``write == read`` iken (``total`` yokken) hiç ``settimeout`` sistem çağrısı yapılmaz.
     ``io`` yoksa davranış eskisiyle aynıdır (soketin o anki zaman aşımı)."""
+    duplex = getattr(sock, "send_io", None)
+    if duplex is not None:            # DuplexSocket: okuma ve yazma süreleri ayrıdır
+        duplex(data, io)
+        return
     if io is None:
         sock.sendall(data)
         return

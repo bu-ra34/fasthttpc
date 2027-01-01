@@ -14,6 +14,8 @@ from fasthttpc.protocol.http2_parser import (
     Http2Connection,
 )
 
+from fasthttpc.transport.iotimeout import IOTimeouts
+
 
 class SahteSoket:
     """send_record/recv_record arayüzünü taklit eden test sahtesi."""
@@ -81,8 +83,7 @@ def test_pencere_asilmadan_veri_gonderilmiyor():
         _window_update(1, 100_000),
     ])
     conn = Http2Connection(sock)
-    stream_id = conn._next_id()
-    conn._send_data(stream_id, govde)
+    conn._send_data(conn._open(IOTimeouts(None, None), True), govde)
 
     data_frames = [f for f in sock.gonderilen_frameler() if f.type == FrameType.DATA]
     toplam = sum(len(f.payload) for f in data_frames)
@@ -101,19 +102,19 @@ def test_pencere_asilmadan_veri_gonderilmiyor():
 def test_pencere_gonderim_sonrasi_azaliyor():
     sock = SahteSoket()
     conn = Http2Connection(sock)
-    stream_id = conn._next_id()
+    st = conn._open(IOTimeouts(None, None), True)
     baslangic = conn._conn_window_send
 
-    conn._send_data(stream_id, b"y" * 1000)
+    conn._send_data(st, b"y" * 1000)
     assert conn._conn_window_send == baslangic - 1000
-    assert conn._stream_windows[stream_id] == baslangic - 1000
+    assert st.send_window == baslangic - 1000
 
 
 def test_max_frame_size_a_uyuluyor():
     sock = SahteSoket(gelen_frameler=[_window_update(0, 100_000), _window_update(1, 100_000)])
     conn = Http2Connection(sock)
-    conn._peer_settings["max_frame_size"] = 1024
-    conn._send_data(conn._next_id(), b"z" * 5000)
+    conn._peer_max_frame = 1024
+    conn._send_data(conn._open(IOTimeouts(None, None), True), b"z" * 5000)
 
     for f in sock.gonderilen_frameler():
         if f.type == FrameType.DATA:
@@ -123,14 +124,14 @@ def test_max_frame_size_a_uyuluyor():
 def test_bos_govde_end_stream_ile_gonderilir():
     sock = SahteSoket()
     conn = Http2Connection(sock)
-    conn._send_data(conn._next_id(), b"")
+    conn._send_data(conn._open(IOTimeouts(None, None), True), b"")
     data = [f for f in sock.gonderilen_frameler() if f.type == FrameType.DATA]
     assert len(data) == 1 and data[0].end_stream
 
 
 def test_stream_idleri_tek_ve_artan():
     conn = Http2Connection(SahteSoket())
-    assert [conn._next_id() for _ in range(3)] == [1, 3, 5]
+    assert [conn._open(IOTimeouts(None, None), True).stream_id for _ in range(3)] == [1, 3, 5]
 
 
 def test_padded_headers_frame_ayiklanir():
@@ -316,7 +317,7 @@ def test_session_goaway_islenmeyen_istegi_yeni_baglantida_tekrarlar(monkeypatch)
         def __init__(self, red):
             self.tls_established = True
             self.h2_conn = FakeH2(red)
-            self.closed = False
+            self.closed = self.opening = False
             # Session her istekte zaman aşımını bağlantıya uygular (_arm_timeouts)
             self.conn_data = {}
             self.is_closed = False

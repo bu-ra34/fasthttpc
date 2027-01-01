@@ -44,7 +44,6 @@ from .http2_parser import (
     HpackDecoder,
     HpackDecodingError,
     HpackEncoder,
-    Http2Connection,
     Http2ConnectionError,
     Http2StreamError,
     _window_update_frame,
@@ -57,6 +56,7 @@ from .http2_parser import (
     _strip_data_frame_padding,
     _strip_headers_frame_fields,
 )
+from .sync_h2 import Http2Connection
 
 logger = get_logger("async_h2")
 

@@ -211,5 +211,5 @@ def test_h2_stream_pencere_tablosu_sizdirmaz():
         sock.gelen += HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, sid, struct.pack("!I", 10)).serialize()
         durum, _, govde = conn.request("GET", "a.example", "/", [])
         assert (durum, govde) == (200, b"ok")
-    conn._handle_window_update(HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, 1, struct.pack("!I", 5)))
-    assert len(conn._stream_windows) <= 1
+    conn._dispatch(HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, 1, struct.pack("!I", 5)))
+    assert not conn._streams and not conn._waiting

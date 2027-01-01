@@ -19,7 +19,14 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
 - **WebSocket `recv()` bütün mesaj döner** (parçalar birleştirilir, PONG gösterilmez) ve
   sıkıştırma varsayılan önerilir (`compression=False` kapatır).
 
+- **`max_connections` senkron HTTP/2'de artık istek sayısını sınırlamaz** (bkz. Eklendi):
+  aynı anda kaç istek gideceğini iş parçacığı sayınızla sınırlayın.
+
 ### Eklendi
+- **Senkron `Session`'da HTTP/2 çoklama:** iş parçacıkları aynı bağlantıdan aynı anda istek
+  gönderir, arka planda iş parçacığı açılmaz. Sunucunun stream sınırı dolunca ikinci
+  bağlantı açılır. Bir isteğin zaman aşımı ya da iptali öbürlerini etkilemez; yaşayan
+  bağlantı koparsa işlenmiş olabilecek `POST` ikinci kez gönderilmez.
 - **Ortak hata sınıfları** (`fasthttpc.HTTPError` ağacı, adlar httpx ile aynı):
   `ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`, `TotalTimeout`,
   `ConnectError`, `ProxyError`, `TLSError`, `CertificateError`, `ProtocolError`,

@@ -42,8 +42,6 @@
   0.6.2, `http://` URLs were fetched over TLS.)
 - HTTP/2 server push is disabled (`ENABLE_PUSH=0`). PRIORITY frames are not
   sent; the HEADERS priority field follows the profile.
-- Concurrent HTTP/2 streams on one connection are an `AsyncSession` feature;
-  `Session` runs one request at a time on an HTTP/2 connection.
 - HTTP/3 is experimental: it is not used through proxies or with `cert=`, is
   not used under trio (`http3=True` falls back, `"force"` raises
   `Http3ConnectError`), buffers whole response bodies, never uses resumption or
@@ -54,10 +52,10 @@
 
 ## Client
 
-- `Session` is thread-safe (see [using one `Session` from many threads](usage.md#using-one-session-from-many-threads)),
-  but on the sync side an HTTP/2 connection carries one request at a time: threads
-  use separate connections, up to `Limits.max_connections` per origin. A closed
-  `Session` cannot be reopened.
+- `Session` is thread-safe (see [using one `Session` from many threads](usage.md#using-one-session-from-many-threads)).
+  `Limits.max_connections` limits connections, not requests: over HTTP/2 many
+  requests share one connection. To limit how many requests run at once, limit
+  your threads. A closed `Session` cannot be reopened.
 - `Timeout.total` does not bound reading a streamed (`stream=True`) body after
   the headers have arrived; each read there is bounded by `read`.
 - On PyPy, zstd decoding needs `pip install "fasthttpc[zstd]"` (zstandard has no

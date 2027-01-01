@@ -1,30 +1,23 @@
 """
-FAZ 2 — Akıllı Connection Pool
-Yenilikler:
-  - TTFB bazlı bağlantı sıralama (en hızlı bağlantı önce)
-  - Semaphore ile concurrency limiti
-  - Bağlantı ön ısıtma (pre-warming) — ThreadPoolExecutor ile paralel handshake
-  - Pipelining desteği için bağlantı kilitleme (item 13)
-  - TCP_NODELAY zaten vardı; TCP Fast Open eklendi (Linux)
-  - SO_KEEPALIVE eklendi
+Senkron bağlantı havuzu (``Session``; birden çok iş parçacığından kullanılır).
 
-İş parçacığı güvenliği (senkron ``Session`` birden çok iş parçacığından kullanılır):
+- **HTTP/1.1** bağlantısı ``acquire()`` ile ÖZEL olarak kiralanır; ``release()``'e kadar başka
+  iş parçacığına verilmez.
+- **HTTP/2** bağlantısı paylaşılır: her ``acquire()`` aynı sokete bakan ayrı bir görünüm
+  (:meth:`HTTPConnection.view`) döner. Bağlantı, sunucunun eşzamanlı stream sınırı dolunca
+  ikincisiyle desteklenir; son kullanıcı da bırakınca boşa çıkar.
+- Origin (ve proxy/mTLS kapsamı) başına kullanımda + kurulmakta olan bağlantı sayısı
+  ``max_connections``'ı aşmaz. Yer yoksa ``timeout`` (``Timeout.pool``) kadar beklenir,
+  sonra ``PoolTimeout``.
+- Sunucunun HTTP/2 konuşup konuşmadığı bilinmiyorken ilk istek dalgası tek el sıkışmayı
+  bekler: h2 çıkarsa hepsi onu paylaşır, HTTP/1.1 çıkarsa (ya da bağlantı kurulamazsa)
+  kalanlar paralel bağlanır.
+- ``release()`` idempotenttir. ``close()`` havuzu kalıcı kapatır: boştakiler hemen, kiradakiler
+  iade edilince kapanır; ``on_drained`` son iadede BİR kez çalışır.
 
-  - Bir bağlantı (HTTP/1.1 ya da HTTP/2) ``acquire()`` ile ÖZEL olarak kiralanır ve
-    ``release()`` edilene kadar başka hiçbir iş parçacığına verilmez. HTTP/2
-    bağlantısı da senkron tarafta tek isteğe aittir (stream çoğullama AsyncSession'da).
-  - Origin (ve proxy/mTLS kapsamı) başına ``max_connections`` slotluk bir semaphore,
-    kiralanmış + kurulmakta olan bağlantı sayısını sınırlar. Boş bağlantı yoksa ve
-    sınıra ulaşılmışsa iş parçacığı ``timeout`` (``Timeout.pool``) kadar bekler,
-    sonra ``TimeoutError``. Kilit sırası tek yönlüdür (önce semaphore, sonra kısa
-    süreli havuz kilidi; havuz kilidi tutulurken G/Ç yapılmaz ve başka kilit
-    beklenmez), bu yüzden kilitlenme (deadlock) olmaz.
-  - ``release()`` idempotenttir: aynı kiralama için ikinci çağrı semaphore'u bir daha
-    artırmaz (artırsaydı sınır sessizce aşılırdı).
-  - ``close()`` havuzu kalıcı kapatır: boştaki bağlantılar hemen kapanır, kiradaki
-    bağlantılar iade edildiklerinde kapatılır (havuza dönmez); sonraki ``acquire()``
-    ``RuntimeError`` verir. Kiradaki son bağlantı da iade edilince ``on_drained``
-    geri çağrısı (ör. mTLS özel anahtarını bırakma) BİR kez çalışır.
+Tek kilit vardır (``_lock``); tutulurken G/Ç yapılmaz ve başka kilit beklenmez. ``__del__``
+yolları kilidi beklemeden dener, alamazsa ``_orphans`` kuyruğuna bırakır: çöp toplayıcı,
+kilidi tutan iş parçacığının içinde çalışıyor olabilir.
 """
 from __future__ import annotations
 import socket
@@ -77,7 +70,7 @@ class HTTPConnection:
     __slots__ = (
         "origin", "socket", "is_closed", "tls_established",
         "conn_data", "ttfb_ms", "_lock", "in_use", "h2_conn", "idle_since", "pool_key",
-        "leased",
+        "leased", "opening", "users", "parent",
     )
 
     def __init__(self, origin: tuple[str, str, int]):
@@ -97,6 +90,19 @@ class HTTPConnection:
         # Havuzda boşta DEĞİLSE True: yeni oluşturulan bağlantı yaratanındır; havuza
         # dönünce False olur. release() yalnızca True iken iş yapar (çift iade koruması).
         self.leased: bool           = True
+        # Kurulmakta ve HTTP/2 olup olmayacağı henüz bilinmiyor (bkz. ConnectionPool.established).
+        self.opening: bool          = False
+        # Paylaşılan HTTP/2: asıl bağlantıda kullanıcı sayısı, görünümde asıl bağlantı.
+        self.users: int             = 0
+        self.parent: "HTTPConnection | None" = None
+
+    def view(self) -> "HTTPConnection":
+        """Paylaşılan HTTP/2 bağlantısının tek isteğe ait görünümü."""
+        v = HTTPConnection(self.origin)
+        v.socket, v.h2_conn, v.conn_data = self.socket, self.h2_conn, self.conn_data
+        v.pool_key, v.parent, v.in_use = self.pool_key, self, True
+        v.is_closed, v.tls_established = False, True
+        return v
 
     def connect(self, timeout: float = 30.0, resolver=None,
                 proxy: "ProxyConfig | None" = None, io: "IOTimeouts | None" = None) -> None:
@@ -189,6 +195,13 @@ class HTTPConnection:
                 self.ttfb_ms = 0.7 * self.ttfb_ms + 0.3 * ms
 
     def close(self) -> None:
+        if self.parent is not None:
+            # Görünüm: bu isteğin işi bitti; bağlantıda başka istekler olabilir. Bağlantı
+            # kendisi bozulduysa (h2_conn.usable) son kullanıcı bırakınca kapatılır.
+            self.is_closed = True
+            return
+        if self.h2_conn is not None:
+            self.h2_conn.close()
         target = self.socket
         if hasattr(target, "raw_socket"):
             target = target.raw_socket
@@ -207,15 +220,24 @@ class HTTPConnection:
         return self.ttfb_ms < other.ttfb_ms
 
 
-class ConnectionPool:
-    """
-    Bağlantıları origin bazında saklayan akıllı havuz.
+class _Origin:
+    """Bir havuz anahtarının sayaçları (``ConnectionPool._lock`` altında)."""
 
-    - TTFB sıralaması: en hızlı bağlantı önce seçilir
-    - Semaphore: max_connections limiti zorunlu tutulur
-    - Pre-warming: paralel TLS handshake ile bağlantı önceden kurulur
-    - Auto-evict: ölü bağlantılar acquire sırasında otomatik atılır
-    """
+    __slots__ = ("busy", "opening", "http1", "failures", "shared", "max_streams", "cond")
+
+    def __init__(self, lock: threading.Lock):
+        self.busy = 0                   # kullanımda + kurulmakta olan bağlantı
+        self.opening = 0                # bunlardan, protokolü henüz bilinmeyenler
+        self.http1 = False              # son el sıkışma HTTP/1.1 seçti: dalga bekletilmez
+        self.failures = 0               # kurulamayan bağlantı sayısı (bekleyenler fark etsin)
+        self.shared: "list[HTTPConnection]" = []     # kullanıcısı olan HTTP/2 bağlantıları
+        # Sunucunun son bildirdiği stream sınırı: yeni bağlantıda SETTINGS gelene kadar kullanılır.
+        self.max_streams: "Optional[int]" = None
+        self.cond = threading.Condition(lock)
+
+
+class ConnectionPool:
+    """Bağlantıları origin bazında saklayan havuz (bkz. modül açıklaması)."""
 
     def __init__(self, max_connections: int = 10, timeout: float = 30.0,
                  idle_timeout: float = DEFAULT_IDLE_TIMEOUT, resolver=None,
@@ -232,9 +254,10 @@ class ConnectionPool:
         self.idle_timeout    = idle_timeout
         self.resolver        = resolver
         self._pools: dict[tuple, list[HTTPConnection]] = collections.defaultdict(list)
-        self._semaphores: dict[tuple, threading.Semaphore] = {}
-        # Kısa süreli kilit: _pools/_semaphores/_in_use/_closed. Tutulurken G/Ç yapılmaz.
+        self._origins: "dict[tuple, _Origin]" = {}
+        # Kısa süreli kilit; tutulurken G/Ç yapılmaz. RLock DEĞİL (bkz. _orphans).
         self._lock = threading.Lock()
+        self._orphans: "collections.deque[HTTPConnection]" = collections.deque()
         self._in_use: set[HTTPConnection] = set()      # acquire() ile verilmiş, iade edilmemiş
         self._closed = False
         self._on_drained: list = []                     # close() sonrası, son iadede çalışır
@@ -247,15 +270,11 @@ class ConnectionPool:
             key += (("mtls", self.tls_scope),)
         return key
 
-    def _semaphore_locked(self, key: tuple) -> threading.Semaphore:
-        sem = self._semaphores.get(key)
-        if sem is None:
-            sem = self._semaphores[key] = threading.Semaphore(self.max_connections)
-        return sem
-
-    def _get_semaphore(self, origin: tuple) -> threading.Semaphore:
-        with self._lock:
-            return self._semaphore_locked(origin)
+    def _origin_locked(self, key: tuple) -> _Origin:
+        st = self._origins.get(key)
+        if st is None:
+            st = self._origins[key] = _Origin(self._lock)
+        return st
 
     @property
     def closed(self) -> bool:
@@ -266,63 +285,31 @@ class ConnectionPool:
     def acquire(self, url: URL, block: bool = True, timeout: Optional[float] = None,
                 proxy: "str | ProxyConfig | None" = None,
                 connect_timeout: Optional[float] = None,
-                io: "IOTimeouts | None" = None) -> HTTPConnection:
-        """
-        URL için en hızlı canlı bağlantıyı döner.
-        Yoksa yeni bağlantı kurar. Concurrency limiti Semaphore ile korunur.
+                io: "IOTimeouts | None" = None, multiplex: bool = False) -> HTTPConnection:
+        """URL için bir bağlantı: paylaşılan HTTP/2 görünümü, boştaki bağlantı ya da yenisi.
 
-        Dönen bağlantı çağırana ÖZELDİR (``release()`` edilene kadar başka iş
-        parçacığına verilmez). Havuz kapatılmışsa ``RuntimeError``.
+        ``multiplex``: çağıran HTTP/2 konuşabiliyor ve yeni bağlantının protokolü belli olunca
+        :meth:`established` çağıracak (``Session`` istekleri). Kapalıyken (WebSocket) bağlantı
+        her zaman özeldir. Havuz kapatılmışsa ``RuntimeError``.
 
         ``proxy``: istek başına proxy (rotasyon ya da istek düzeyi ``proxy=``; ``self.proxy``'yi
         geçersiz kılar; bağlantılar proxy başına ayrı havuzlanır), ``DIRECT`` proxy'siz. ``io``: proxy
         tüneli gönderimlerinin süresi (bkz. :meth:`HTTPConnection.connect`).
         """
-        if self._closed:
-            raise RuntimeError(POOL_CLOSED_MESSAGE)
         origin = (url.scheme, url.host, url.port)
         key = self._key(origin, proxy)
-        sem = self._get_semaphore(key)
-
-        if block:
-            acquired = sem.acquire(timeout=timeout or self.timeout)
-        else:
-            acquired = sem.acquire(blocking=False)
-        if not acquired:
-            raise PoolTimeout(f"Connection pool is full ({self.max_connections}), timed out.")
-
-        now = time.monotonic()
+        end = time.monotonic() + (timeout or self.timeout)
         stale: list[HTTPConnection] = []
-        conn: Optional[HTTPConnection] = None
-        with self._lock:
-            if self._closed:
-                # close() semaphore beklenirken geldi: slotu geri ver, istek başlamaz.
-                sem.release()
-                raise RuntimeError(POOL_CLOSED_MESSAGE)
-            pool = self._pools[key]
-            pool.sort()  # en düşük TTFB önce
-            while pool:
-                c = pool.pop(0)
-                if c.is_closed or c.in_use:
-                    continue
-                if self.idle_timeout and (now - c.idle_since) > self.idle_timeout:
-                    # Sunucu bunu çoktan kapatmış olabilir; kullanıcıya kesin
-                    # başarısız olacak bir bağlantı vermektense yenisini kur.
-                    stale.append(c)
-                    continue
-                conn = c
-                break
-            fresh = conn is None
-            if conn is None:
-                conn = HTTPConnection(origin)
-                conn.pool_key = key
-            conn.in_use = True
-            conn.leased = True
-            self._in_use.add(conn)
-        for c in stale:
-            logger.debug("Idle time exceeded, dropping the connection: %s", origin)
-            c.close()
-        if not fresh:
+        try:
+            if multiplex:
+                self._probe_suspects(key)
+            with self._lock:
+                conn = self._lease_locked(key, origin, block, end, multiplex, stale)
+        finally:
+            for c in stale:
+                logger.debug("Dropping an idle connection: %s", origin)
+                c.close()
+        if conn.parent is not None or conn.tls_established:
             return conn
 
         try:
@@ -332,54 +319,196 @@ class ConnectionPool:
                                 else resolve_proxy(proxy, url.scheme)),
                          **({"io": io} if io is not None else {}))
         except BaseException:
-            # Bağlantı kurulamadı: bu slot için hiç bağlantı verilmeyecek,
-            # semaphore'u serbest bırakmazsak kalıcı olarak sızar (havuz asla
-            # dolmaz gibi görünüp aslında hep dolu kalır).
+            # Yer iade edilmezse kalıcı sızar (havuz dolu görünür).
             conn.close()
             self.release(conn)
             raise
         return conn
 
+    def _probe_suspects(self, key: tuple) -> None:
+        """Ölmüş olabilecek HTTP/2 bağlantılarına yanıt gelmiş mi (beklemeden) bakar.
+
+        Bakarken bağlantı KİRALANIR: okunurken başkası kapatırsa dosya numarası yeni bir
+        bağlantıya verilebilir ve onun baytları buraya okunurdu."""
+        st = self._origins.get(key)
+        if st is None:
+            return
+        views: "list[HTTPConnection]" = []
+        with self._lock:
+            if self._closed:
+                return
+            for c in st.shared:
+                if c.h2_conn is not None and c.h2_conn.suspect:
+                    c.users += 1
+                    views.append(c.view())
+            pool = self._pools.get(key, [])
+            for c in [c for c in pool if c.h2_conn is not None and c.h2_conn.suspect]:
+                if st.busy < self.max_connections:
+                    pool.remove(c)
+                    views.append(self._share_locked(st, self._take_locked(st, c)))
+        for v in views:
+            try:
+                v.h2_conn.probe()       # type: ignore[union-attr]
+            finally:
+                self.release(v)
+
+    def _lease_locked(self, key: tuple, origin: tuple, block: bool, end: float, multiplex: bool,
+                      stale: "list[HTTPConnection]") -> HTTPConnection:
+        if self._closed:
+            raise RuntimeError(POOL_CLOSED_MESSAGE)
+        st = self._origin_locked(key)
+        failures = st.failures
+        while True:
+            self._reap_locked(stale)
+            # Kopmuş ya da sunucunun emekliye ayırdığı (GOAWAY) bağlantı sınırdan sayılmaz:
+            # üzerinde süren uzun bir akış yeni istekleri bekletmesin.
+            for c in [c for c in st.shared if c.h2_conn is not None and not c.h2_conn.usable]:
+                st.shared.remove(c)
+                st.busy -= 1
+            room = st.busy < self.max_connections
+            if multiplex:
+                for c in st.shared:
+                    h2 = c.h2_conn
+                    # Şüpheli bağlantı ancak yenisine yer yoksa kullanılır.
+                    if (h2 is not None and h2.usable and c.users < h2.max_streams
+                            and not (room and h2.suspect)):
+                        c.users += 1
+                        return c.view()
+            # İlk dalga: biri el sıkışırken sonucunu bekle; HTTP/1.1 ya da hata çıktıysa bekleme.
+            wait_first = (multiplex and st.opening > 0 and not st.http1
+                          and st.failures == failures)
+            if room and not wait_first:
+                break
+            left = end - time.monotonic()
+            if left <= 0 or not block:
+                if room:
+                    break
+                raise PoolTimeout(f"Connection pool is full ({self.max_connections}), timed out.")
+            st.cond.wait(min(left, 1.0))        # 1 s: _orphans'a düşenler için de uyan
+            if self._closed:
+                raise RuntimeError(POOL_CLOSED_MESSAGE)
+
+        conn: Optional[HTTPConnection] = None
+        now = time.monotonic()
+        pool = self._pools[key]
+        pool.sort()  # en düşük TTFB önce
+        while pool and conn is None:
+            c = pool.pop(0)
+            if c.is_closed or c.in_use:
+                continue
+            if (self.idle_timeout and (now - c.idle_since) > self.idle_timeout) or (
+                    c.h2_conn is not None and (not c.h2_conn.usable or c.h2_conn.suspect)):
+                stale.append(c)                 # sunucu çoktan kapatmış olabilir
+                continue
+            conn = c
+        if conn is None:
+            conn = HTTPConnection(origin)
+            conn.pool_key = key
+        self._take_locked(st, conn)
+        if conn.h2_conn is not None:
+            return self._share_locked(st, conn)
+        if multiplex and (not conn.tls_established
+                          or (getattr(conn.socket, "state", None) or {}).get("alpn") == "h2"):
+            conn.opening = True
+            st.opening += 1
+        return conn
+
+    def _take_locked(self, st: _Origin, conn: HTTPConnection) -> HTTPConnection:
+        conn.in_use = conn.leased = True
+        self._in_use.add(conn)
+        st.busy += 1
+        return conn
+
+    @staticmethod
+    def _share_locked(st: _Origin, conn: HTTPConnection) -> HTTPConnection:
+        conn.leased = False                     # kira görünümlerindir
+        conn.users = 1
+        st.shared.append(conn)
+        return conn.view()
+
+    def established(self, conn: HTTPConnection) -> HTTPConnection:
+        """Yeni bağlantının protokolü belli oldu. HTTP/2 ise paylaşıma açar ve çağıranın
+        kullanacağı görünümü döner; HTTP/1.1 ise bağlantının kendisini."""
+        with self._lock:
+            st = self._origin_locked(conn.pool_key)
+            if conn.opening:
+                conn.opening = False
+                st.opening -= 1
+            st.http1 = conn.h2_conn is None
+            if conn.h2_conn is not None and st.max_streams is not None and not conn.h2_conn.settings_received:
+                conn.h2_conn.max_streams = st.max_streams
+            st.cond.notify_all()
+            return conn if conn.h2_conn is None else self._share_locked(st, conn)
+
     def proxy_for(self, url: URL) -> "ProxyConfig | None":
         """Bu URL için oturum düzeyi proxy: ``proxy=``/``proxies=`` ya da ortam (NO_PROXY dahil)."""
         return select_proxy(url.scheme, url.host, url.port, self.proxy, self.env_proxies)
 
-    def release(self, conn: HTTPConnection) -> None:
-        """Bağlantıyı Keep-Alive amacıyla havuza geri koy (kapalıysa yalnızca slotu iade et).
+    def release(self, conn: HTTPConnection, nowait: bool = False) -> None:
+        """Bağlantıyı (ya da görünümü) iade eder; kapalıysa yalnızca yeri açılır.
 
-        İdempotent: zaten iade edilmiş bağlantı için hiçbir şey yapmaz. Havuz
-        kapatılmışsa bağlantı havuza konmaz, kapatılır."""
-        to_close: Optional[HTTPConnection] = None
-        drained: list = []
-        with self._lock:
-            if not conn.leased:
-                return
-            conn.leased = False
-            conn.in_use = False
-            self._in_use.discard(conn)
-            origin = conn.pool_key
-            sem = self._semaphore_locked(origin)
-            if not conn.is_closed:
-                keep = getattr(self, "max_keepalive_connections", None)
-                if keep is None:
-                    keep = self.max_connections
-                # keepalive_expiry=0: keep-alive KAPALI (AsyncSession/httpx ile aynı);
-                # None: süre sınırı yok.
-                no_keepalive = self.idle_timeout is not None and self.idle_timeout <= 0
-                if self._closed or no_keepalive or len(self._pools.get(origin, ())) >= keep:
-                    to_close = conn
-                else:
-                    conn.idle_since = time.monotonic()
-                    self._pools[origin].append(conn)
+        İdempotent: zaten iade edilmiş bağlantı için hiçbir şey yapmaz. ``nowait``: ``__del__``
+        yolları (bkz. modül açıklaması)."""
+        if not self._lock.acquire(not nowait):
+            self._orphans.append(conn)
+            return
+        to_close: "list[HTTPConnection]" = []
+        try:
+            self._release_locked(conn, to_close)
+            self._reap_locked(to_close)
+            drained: list = []
             if self._closed and not self._in_use and self._on_drained:
                 drained, self._on_drained = self._on_drained, []
-        if to_close is not None:
-            to_close.close()
-        sem.release()
+        finally:
+            self._lock.release()
+        for c in to_close:
+            c.close()
         for cb in drained:
             cb()
 
+    def _reap_locked(self, to_close: "list[HTTPConnection]") -> None:
+        while self._orphans:
+            self._release_locked(self._orphans.popleft(), to_close)
 
+    def _release_locked(self, conn: HTTPConnection, to_close: "list[HTTPConnection]") -> None:
+        if not conn.leased:
+            return
+        conn.leased = conn.in_use = False
+        st = self._origin_locked(conn.pool_key)
+        if conn.opening:                        # protokol belli olmadan vazgeçildi
+            conn.opening = False
+            st.opening -= 1
+            st.failures += 1
+            st.cond.notify_all()
+        if conn.parent is not None:
+            conn = conn.parent
+            conn.users -= 1
+            if conn.h2_conn is not None and conn.h2_conn.settings_received:
+                st.max_streams = conn.h2_conn.max_streams
+            if conn.users:
+                st.cond.notify()                # bir stream yeri açıldı
+                return
+            conn.in_use = False
+            if conn in st.shared:
+                st.shared.remove(conn)
+            else:
+                st.busy += 1                    # sınırdan zaten düşülmüştü (bkz. _lease_locked)
+        self._in_use.discard(conn)
+        st.busy -= 1
+        st.cond.notify()
+        if conn.is_closed:
+            return
+        keep = getattr(self, "max_keepalive_connections", None)
+        if keep is None:
+            keep = self.max_connections
+        # keepalive_expiry=0: keep-alive KAPALI (AsyncSession/httpx ile aynı); None: süre sınırı yok.
+        no_keepalive = self.idle_timeout is not None and self.idle_timeout <= 0
+        if (self._closed or no_keepalive or len(self._pools.get(conn.pool_key, ())) >= keep
+                or (conn.h2_conn is not None and not conn.h2_conn.usable)):
+            to_close.append(conn)
+        else:
+            conn.idle_since = time.monotonic()
+            self._pools[conn.pool_key].append(conn)
 
     def prewarm(
         self,
@@ -456,13 +585,15 @@ class ConnectionPool:
 
         Boştaki bağlantılar hemen kapanır; başka iş parçacıklarının kullandığı
         bağlantılar kesilmez, iade edildiklerinde kapatılır. Sonraki ``acquire()``
-        (semaphore bekleyen iş parçacıkları dahil) ``RuntimeError`` verir.
+        (yer bekleyen iş parçacıkları dahil) ``RuntimeError`` verir.
         ``on_drained``: kirada bağlantı kalmayınca bir kez çağrılır (hemen ya da son
         ``release()`` içinde)."""
         with self._lock:
             self._closed = True
             idle = [c for conns in self._pools.values() for c in conns]
             self._pools.clear()
+            for st in self._origins.values():
+                st.cond.notify_all()            # bekleyenler RuntimeError alsın
             run_now = not self._in_use
             if on_drained is not None and not run_now:
                 self._on_drained.append(on_drained)

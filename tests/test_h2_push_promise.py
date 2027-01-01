@@ -59,10 +59,10 @@ def test_sync_h2_push_promise_govde_sirasinda_stream_bozulur():
     sock = SahteSoket([_hdr(1), _data(1, b"aa"), _push_promise(1), _data(1, b"bb", end=True)])
     conn = Http2Connection(sock)
     st = conn.request_stream(**GET)
-    assert st.read_chunk() == b"aa"
+    assert st.read_chunk() == b"aa"                    # hatadan önce gelen veri kaybolmaz
     with pytest.raises(Http2ConnectionError, match="PROTOCOL_ERROR"):
         st.read_chunk()
-    assert st.broken                                   # bağlantı yeniden kullanılmaz
+    assert st.broken and not conn.usable               # bağlantı yeniden kullanılmaz
     assert _goaways(sock) == [(0, PROTOCOL_ERROR)]
     assert conn._lock.acquire(blocking=False)
     conn._lock.release()

@@ -27,6 +27,7 @@ from .models.response import Response
 from .transport.connection_pool import DIRECT, POOL_CLOSED_MESSAGE, ConnectionPool
 from .transport.iotimeout       import IOTimeouts, is_attributed, total_timeout_error
 from .transport.plain           import PlainSocket
+from .transport.duplex import DuplexSocket
 from .transport.proxy           import (ProxyConfig, absolute_form, authority, forward_proxy_headers,
                                          resolve_proxy)
 from .security.tls_adapter      import TLSAdapter
@@ -34,8 +35,8 @@ from .security.alerts          import describe_alert
 from .protocol.http1_parser     import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
                                          response_framing)
 from .streaming  import IncrementalDecoder, decode_body
-from .protocol.http2_parser     import (Http2Connection, Http2StreamError, Http2ConnectionError,
-                                         Http2RefusedError)
+from .protocol.http2_parser     import Http2ConnectionError, Http2RefusedError, Http2StreamError
+from .protocol.sync_h2 import Http2Connection
 from .metrics    import RequestMetrics
 from .cache      import CacheExchange, ResponseCache, serve
 from .buffer     import AdaptiveReceiver, get_pool
@@ -64,7 +65,8 @@ if TYPE_CHECKING:
     from .cache import CacheEntry
     from .http3.manager import SyncHttp3
     from .protocol.dns_over_https import DoHResolver
-    from .protocol.http2_parser import H2ClientStream, WebSocketConnection
+    from .protocol.http2_parser import WebSocketConnection
+    from .protocol.sync_h2 import H2ClientStream
     from .transport.connection_pool import HTTPConnection
     from .transport.mock import BaseTransport
     from .transport.proxy import EnvProxies, ProxySpec
@@ -205,7 +207,7 @@ class _H1BodyStream:
         self._received += len(chunk)
         return chunk
 
-    def _finish(self, reuse: bool) -> None:
+    def _finish(self, reuse: bool, nowait: bool = False) -> None:
         if self._done:
             return
         self._done = True
@@ -216,23 +218,23 @@ class _H1BodyStream:
             m.bytes_received = self._received
         if not reuse:
             conn.close()
-        self._s.pool.release(conn)    # kapalı bağlantıyı havuza koymaz, slotu iade eder
+        self._s.pool.release(conn, nowait)    # kapalı bağlantıyı havuza koymaz, yerini iade eder
 
-    def close(self) -> None:
+    def close(self, nowait: bool = False) -> None:
         self._gen.close()
-        self._finish(False)
+        self._finish(False, nowait)
 
     def __del__(self) -> None:
         try:
             if not self._done:
-                self.close()
+                self.close(nowait=True)
         except Exception:  # noqa: BLE001 - yorumlayıcı kapanışı
             pass
 
 
 class _H2BodyStream:
-    """HTTP/2 akış gövdesi. Bitince bağlantı havuza döner (GOAWAY varsa kapatılır);
-    erken ``close()`` stream'i RST_STREAM(CANCEL) ile iptal eder, bağlantı yaşar."""
+    """HTTP/2 akış gövdesi. Bitince bağlantıdaki yerini bırakır; erken ``close()`` stream'i
+    RST_STREAM(CANCEL) ile iptal eder, bağlantı yaşar."""
 
     def __init__(self, session: "Session", conn: "HTTPConnection", h2_stream: "H2ClientStream",
                  metrics: "RequestMetrics | None"):
@@ -256,29 +258,27 @@ class _H2BodyStream:
         self._received += len(chunk)
         return chunk
 
-    def _finish(self) -> None:
+    def _finish(self, nowait: bool = False) -> None:
         if self._done:
             return
         self._done = True
-        conn, st = self._conn, self._st
+        conn = self._conn
         m = self._metrics
         if m:
             m.transfer_end = m.total_end = time.perf_counter()
             m.bytes_received = self._received
-        if st.broken or (conn.h2_conn is not None and conn.h2_conn.goaway is not None):
-            conn.close()
-        self._s.pool.release(conn)
+        self._s.pool.release(conn, nowait)
 
-    def close(self) -> None:
+    def close(self, nowait: bool = False) -> None:
         if self._done:
             return
-        self._st.close()          # bitmediyse CANCEL; kilidi bırakır
-        self._finish()
+        self._st.close(nowait)    # bitmediyse CANCEL; bağlantıdaki öbür istekler sürer
+        self._finish(nowait)
 
     def __del__(self) -> None:
         try:
             if not self._done:
-                self.close()
+                self.close(nowait=True)
         except Exception:  # noqa: BLE001
             pass
 def _no_await(out: Any) -> Any:
@@ -523,8 +523,10 @@ class Session:
         return tls_info(state) if isinstance(state, dict) else None
 
     def _send_h2_request(self, conn: "HTTPConnection", req: Request,
-                         metrics: "RequestMetrics | None", stream: bool = False) -> Response:
-        """HTTP/2 üzerinden tek bir isteği gönderir ve Response nesnesi döner."""
+                         metrics: "RequestMetrics | None", stream: bool = False,
+                         io: "IOTimeouts | None" = None) -> Response:
+        """HTTP/2 üzerinden tek bir isteği gönderir ve Response nesnesi döner. Bağlantı başka
+        iş parçacıklarıyla paylaşılıyor olabilir; süreler (``io``) yalnız bu isteğindir."""
         # HTTP header değerleri RFC 7230 gereği ISO-8859-1 (latin-1) alfabesindedir;
         # ascii decode, Türkçe/aksanlı karakter içeren Accept-Language, Cookie vb.
         # değerlerde UnicodeDecodeError fırlatır. latin-1 hiçbir byte için başarısız olmaz.
@@ -554,7 +556,7 @@ class Session:
                 h2_stream = h2.request_stream(
                     method=req.method, authority=authority,
                     path=req.url.raw_path.decode("latin-1"),
-                    headers=h2_headers, body=h2_body,
+                    headers=h2_headers, body=h2_body, io=io,
                 )
                 status_code, resp_header_pairs, body_raw = (
                     h2_stream.status, list(h2_stream.headers), b"")
@@ -565,11 +567,14 @@ class Session:
                     path=req.url.raw_path.decode("latin-1"),
                     headers=h2_headers,
                     body=h2_body,
+                    io=io,
                 )
         except Http2RefusedError as e:
             raise _H2Refused(f"HTTP/2 request was not processed: {e}") from e
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
+            err = ProtocolError(f"HTTP/2 request failed: {e}")
+            err.__dict__.update(e.__dict__)          # _h2_silent: yeniden deneme güvenliği
+            raise err from e
 
         if metrics:
             if req.stream is not None:
@@ -658,51 +663,34 @@ class Session:
         self._update_cookies(resp_headers, req.url)
         return resp
 
-    def _arm_timeouts(self, conn: "HTTPConnection", start: float) -> None:
-        """Bu isteğin ETKİN zaman aşımını bağlantıya uygular (yeni ya da havuzdan).
+    def _arm_timeouts(self, conn: "HTTPConnection", start: float) -> IOTimeouts:
+        """Bu isteğin ETKİN zaman aşımları (istek düzeyi ``timeout=`` dahil).
 
-        Soket zaman aşımı bağlantıya değil İSTEĞE aittir: her istekte yeniden
-        ayarlanır. Eskiden yalnızca TLS el sıkışmasından sonra ayarlandığından,
-        yeniden kullanılan (keep-alive / HTTP/2) bağlantıda bağlantıyı açan ilk
-        isteğin süresi kalıyor; istek düzeyi ``timeout=`` ve ``Timeout.total``
-        yok sayılıyordu. ``total`` (``start``'tan, yani havuzdan alma/bağlanma
-        dahil sayılır) her okumadan/gönderimden önce kalan süreye göre kısaltılır
-        (h1: :meth:`_read_app_data`, h2: ``Http2Connection.deadline``).
+        Süreler bağlantıya değil İSTEĞE aittir: her istekte yeniden kurulur, yeniden kullanılan
+        ya da paylaşılan bağlantıda başka bir isteğe sızmaz. ``total`` ``start``'tan (havuzdan
+        alma/bağlanma dahil) sayılır ve her okumadan/gönderimden önce kalan süreye göre kısaltılır.
 
-        Süreler bağlantının soket sarmalayıcısına (``sock.io``) yazılır: bağlantı bu
-        isteğe (bu iş parçacığına) kiralıyken her gönderim ``write``, her okuma ``read``
-        ile sınırlıdır; akış gövdesi başka bir iş parçacığında okunsa da aynı süreler
-        geçerlidir ve başka bir isteğe sızmaz (sonraki kiracı kendininkini yazar).
-        """
+        HTTP/1.1'de bağlantı bu isteğe kiralıdır, süreler soket sarmalayıcısına (``sock.io``)
+        yazılır; akış gövdesi başka iş parçacığında okunsa da aynıdır. HTTP/2'de dönen nesne
+        isteğin stream'ine verilir."""
         tmo = self._tmo()
-        read = tmo.read_timeout
-        write = tmo.write_timeout
         total = tmo.total
-        deadline = None if total is None else start + total
-        io = IOTimeouts(read, write, deadline)
-        sock = conn.socket
-        sock.io = io
-        sock.raw_socket.settimeout(io.budget(read))     # total dolduysa TimeoutError
-        h2 = conn.h2_conn
-        if h2 is not None:
-            h2.read_timeout = read
-            h2.write_timeout = write
-            h2.deadline = deadline
+        io = IOTimeouts(tmo.read_timeout, tmo.write_timeout, None if total is None else start + total)
+        if conn.h2_conn is None:
+            conn.socket.io = io
+            conn.socket.raw_socket.settimeout(io.budget(io.read))     # total dolduysa TimeoutError
+        else:
+            io.budget(None)
+        return io
 
     def _end_deadline(self, conn: "HTTPConnection") -> None:
-        """Toplam süre sınırını kaldırır (akış gövdesi yalnızca ``read`` ile sınırlı;
+        """HTTP/1.1: toplam süre sınırını kaldırır (akış gövdesi yalnızca ``read`` ile sınırlı;
         istek bitti). Soket, isteğin tam ``read`` süresine döner."""
         io: "IOTimeouts | None" = getattr(conn.socket, "io", None)
-        had = False
         if io is not None and io.deadline is not None:
             io.deadline = None
-            had = True
-        h2 = conn.h2_conn
-        if h2 is not None and h2.deadline is not None:
-            h2.deadline = None
-            had = True
-        if had and not conn.is_closed:
-            conn.socket.raw_socket.settimeout(io.read if io is not None else self._tmo().read_timeout)
+            if not conn.is_closed:
+                conn.socket.raw_socket.settimeout(io.read)
 
     def _read_app_data(self, conn: "HTTPConnection") -> bytes:
         """Sadece Application Data döner; post-handshake handshake mesajları
@@ -976,7 +964,7 @@ class Session:
 
         retry_count = 0
         override = _api.proxy_override(self)
-        while retry_count < 2:
+        while True:
             if metrics:
                 metrics.connect_start = time.perf_counter()
 
@@ -1002,9 +990,9 @@ class Session:
                     # read: tünel okumalarının süresi (connect; gönderimden sonra geri yüklenir).
                     acq["io"] = IOTimeouts(self._tmo().connect_timeout, self._tmo().write_timeout,
                                            None if total is None else attempt_start + total)
-                conn = self.pool.acquire(req.url, timeout=self._tmo().pool, **acq)
+                conn = self.pool.acquire(req.url, timeout=self._tmo().pool,
+                                         multiplex=req.url.scheme == "https", **acq)
                 is_new_conn = not conn.tls_established
-                new_h2: "Http2Connection | None" = None
                 logger.debug("conn id=%s new=%s tls=%s h2=%s",
                              id(conn), is_new_conn, conn.tls_established,
                              conn.h2_conn is not None)
@@ -1034,35 +1022,29 @@ class Session:
                     if metrics: metrics.tls_end = time.perf_counter()
                     logger.debug("TLS established (ALPN: %s)", conn.socket.state.get("alpn") or "none")
                 if conn.h2_conn is None and (conn.socket.state or {}).get("alpn") == "h2":
-                    # Yeni ya da pre_warm ile el sıkışması önceden yapılmış bağlantı.
-                    new_h2 = conn.h2_conn = Http2Connection(
+                    # Yeni ya da pre_warm ile el sıkışması önceden yapılmış bağlantı. Birden çok
+                    # iş parçacığı paylaşacağından okuma ve yazma süreleri ayrılır (DuplexSocket).
+                    conn.socket.raw_socket = DuplexSocket(conn.socket.raw_socket)
+                    conn.h2_conn = Http2Connection(
                         conn.socket, profile=PLAIN if self.impersonate is None else self.impersonate)
+                    conn.h2_conn.send_preface_and_settings(self._arm_timeouts(conn, attempt_start))
+                if conn.opening:
+                    conn = self.pool.established(conn)
 
-                # Yeni ya da yeniden kullanılan bağlantı: zaman aşımı HER istekte.
-                self._arm_timeouts(conn, attempt_start)
-                if new_h2 is not None:
-                    new_h2.send_preface_and_settings()     # gönderim: write ile sınırlı
+                # Yeni, yeniden kullanılan ya da paylaşılan bağlantı: zaman aşımı HER istekte.
+                io = self._arm_timeouts(conn, attempt_start)
 
                 if conn.h2_conn is not None:
-                    resp = self._send_h2_request(conn, req, metrics, stream=stream)
+                    resp = self._send_h2_request(conn, req, metrics, stream=stream, io=io)
                     # Başlıklar (akışsızsa gövde de) geldi: total burada biter; akış
                     # gövdesi h1'deki gibi her okumada isteğin read süresiyle sınırlıdır.
-                    self._end_deadline(conn)
-                    if resp._stream is not None:
-                        # Bağlantıyı akış yönetir (bitince/close'ta havuza döner).
-                        if metrics and metrics.request_start:
-                            resp.elapsed = time.perf_counter() - metrics.request_start
-                        return resp
-                    if conn.h2_conn is not None and conn.h2_conn.goaway is not None:
-                        # Sunucu GOAWAY ile kapatıyor: yanıt tamam ama bağlantı
-                        # yeniden kullanılmaz (RFC 9113 §6.8).
-                        conn.close()
-                    self.pool.release(conn)
+                    io.deadline = None
+                    if resp._stream is None:
+                        self.pool.release(conn)       # akışta bağlantıyı akış bırakır
                     if metrics and metrics.request_start:
                         resp.elapsed = time.perf_counter() - metrics.request_start
                     return resp
 
-                                 
                 target = req.url.raw_path.decode("ascii")
                 fwd: "ProxyConfig | None" = conn.conn_data.get("forward_proxy")
                 if fwd is not None:      # http:// + HTTP proxy: mutlak biçim (CONNECT yok)
@@ -1224,13 +1206,14 @@ class Session:
                         and not isinstance(e, TimeoutError)):
                     self._rotator.mark_failed(rot_proxy)   # proxy'ye bağlanılamadı
                 connecting = conn is None or not conn.tls_established
+                is_h1 = conn is None or conn.h2_conn is None
                 if conn is not None:
                     conn.close()
                     self.pool.release(conn)  # close() semaphore'a dokunmaz
                     conn = None
+                    silent = not got_bytes if is_h1 else getattr(e, "_h2_silent", False)
                     if isinstance(e, _H2Refused) or (
-                            not is_new_conn and not got_bytes
-                            and not isinstance(e, TimeoutError)):
+                            not is_new_conn and silent and not isinstance(e, TimeoutError)):
                         # Yeniden kullanılan bağlantı sunucu tarafında kapanmış
                         # olabilir; yanıttan HİÇ bayt gelmediyse ve hata zaman aşımı
                         # değilse yeniden denemek güvenlidir. Zaman aşımı (sunucu
@@ -1239,6 +1222,10 @@ class Session:
                         # GOAWAY ile işlenmediği bildirilen h2 isteği (yeni
                         # bağlantıda bile) güvenle yeniden denenir. Akış gövdesi
                         # yalnızca başa sarılabiliyorsa (boş/yarım gövde gitmez).
+                        # Reddedilen h2 isteği (sunucu sınırını değiştirmiş olabilir) 3, öbürleri
+                        # 2 kez denenir.
+                        if retry_count >= (2 if isinstance(e, _H2Refused) else 1):
+                            raise_translated(e, connecting)
                         if _api.body_replayable(req.stream):
                             retry_count += 1
                             logger.debug("Stale connection, retrying (%s)", e)
@@ -1253,8 +1240,6 @@ class Session:
                     self.pool.release(conn)
                     conn = None
                 raise
-
-        raise NetworkError("All connection attempts failed.")
 
                                                                                 
 

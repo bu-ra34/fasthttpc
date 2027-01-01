@@ -6,7 +6,8 @@ state), böylece HTTP/1.1 ve HTTP/2 katmanı değişmeden kullanabilir.
 from __future__ import annotations
 
 import socket
-from typing import Optional
+import threading
+from typing import Callable, Optional
 
 from ..transport.iotimeout import IOTimeouts, send_all
 from ..transport.lingering import shutdown_and_drain
@@ -21,6 +22,10 @@ class SyncTLSSocket:
         self._records = RecordQueue()
         # İsteğin süreleri (Session her istekte ayarlar; bkz. transport.iotimeout).
         self.io: Optional[IOTimeouts] = None
+        # Bkz. EncryptedSocket.defer. Çekirdek (sıra numaraları, çıkış tamponu) iş parçacığı
+        # güvenli değildir: her çağrı bu kısa kilidin altındadır, soket G/Ç'si dışındadır.
+        self.defer: "Optional[Callable[[Callable[[], None]], None]]" = None
+        self._core = threading.Lock()
 
     # --------------------------------------------------------------- kurulum
     @classmethod
@@ -71,8 +76,16 @@ class SyncTLSSocket:
     def send_record(self, data: bytes, content_type: int = 0x17, use_app_keys: bool = True) -> None:
         # use_app_keys yalnızca imza uyumluluğu için: handshake sonrası çekirdek
         # her zaman güncel application anahtarını kullanır.
-        self.conn.send_record(data, content_type)
-        send_all(self.raw_socket, self.conn.data_to_send(), self.io)
+        with self._core:
+            self.conn.send_record(data, content_type)
+            out = self.conn.data_to_send()
+        send_all(self.raw_socket, out, self.io)
+
+    def _send_pending(self) -> None:
+        with self._core:
+            out = self.conn.data_to_send()
+        if out:
+            send_all(self.raw_socket, out, self.io)
 
     def recv_record(self, skip_post_handshake: bool = False) -> tuple[bytes, int]:
         while True:
@@ -84,6 +97,15 @@ class SyncTLSSocket:
             data = self.raw_socket.recv(65536)
             if not data:
                 raise ConnectionResetError("Connection lost while waiting for an encrypted TLS record!")
+            if self.defer is not None:
+                # Çıktı (KeyUpdate yanıtı, alert) yazanın sırasını bekler; veri karışmaz.
+                try:
+                    with self._core:
+                        events = self.conn.receive_data(data)
+                finally:
+                    self.defer(self._send_pending)
+                self._records.extend(events)
+                continue
             try:
                 self._records.extend(self.conn.receive_data(data))
             except Exception:

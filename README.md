@@ -100,7 +100,7 @@ with Session(transport=transport) as s:
 | Auth and hooks | Basic, Digest (RFC 7616), Bearer, `.netrc`, custom auth (requests or httpx style); requests-style `hooks=`, httpx-style `event_hooks=`; plugins on `Session` and `AsyncSession` |
 | Proxies | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), per request or per session, rotation; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with `trust_env=True`; TLS always terminates inside the tunnel |
 | Timeouts / limits / retries | `Timeout` (separate `read`/`write`, plus a `total` budget), applied per request also on reused keep-alive / HTTP/2 connections; `Limits` (including a decompressed body size limit against compression bombs, 256 MiB by default), urllib3-style `Retry` with `Retry-After` |
-| Threads | One `Session` can be shared by many threads: exclusive pooled connections, `max_connections` enforced under contention, per-request settings never leak, deterministic `close()` ([details](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
+| Threads | One `Session` can be shared by many threads: over HTTP/2 they send at the same time on one connection, over HTTP/1.1 connections are exclusive, `max_connections` enforced under contention, per-request settings never leak, deterministic `close()` ([details](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
 | Content decoding | gzip, deflate, brotli, zstd (chained encodings too), identical for streaming and non-streaming, sync and async |
 | Cookies, cache, redirects | RFC 6265 cookie jar (with Public Suffix List checks; `cookies.txt` save and load), RFC 9111 response cache (`cache=True`), redirect history, `base_url=` |
 | Errors | One tree under `fasthttpc.HTTPError`, with httpx's names; every class also derives from the built-in exception ([list](https://bu-ra34.github.io/fasthttpc/errors/)) |
@@ -225,9 +225,6 @@ privately via GitHub security advisories.
 - `https://` proxies (TLS to the proxy) are not supported; an explicit or
   environment proxy URL with such a scheme raises `ValueError`. Proxy and CA
   environment variables are read once, when the session is created.
-- On the sync side an HTTP/2 connection carries one request at a time (`Session`
-  is thread-safe; concurrent threads use separate pooled connections, up to
-  `max_connections` per origin).
 - `Timeout.total` does not bound reading a streamed body after the headers
   arrived (each read there is bounded by `read`).
 - Four browser families are modelled; profiles are snapshots and age. The

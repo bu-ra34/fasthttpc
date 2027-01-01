@@ -119,7 +119,8 @@ def test_varsayilan_profil_her_data_icin_tek_record():
     n_data, recs, wus = _download(None, body)
     assert len(recs) == n_data
     assert sum(n for sid, n in wus if sid == 0) == len(body)
-    assert all(len(_parse(r)) == 2 for r in recs)
+    # Son DATA stream'i kapatır: yalnız bağlantı kredisi.
+    assert [len(_parse(r)) for r in recs] == [2] * (n_data - 1) + [1]
 
 
 @pytest.mark.parametrize("profile", ["chrome_131", "firefox_133", "safari_18"])
