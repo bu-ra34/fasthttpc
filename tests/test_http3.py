@@ -12,7 +12,7 @@ from fasthttpc import AsyncSession, Session  # noqa: E402
 from fasthttpc.http3 import Http3Options, parse_alt_svc  # noqa: E402
 from fasthttpc.security.cert_validator import CertificateValidationError  # noqa: E402
 
-from h3_servers import HITS, H3TestServer, NoFqdnHTTPServer, make_ca, make_leaf  # noqa: E402
+from h3_servers import _REFUSED, HITS, H3TestServer, NoFqdnHTTPServer, make_ca, make_leaf  # noqa: E402
 
 
 # aioquic'in iç yapısına bakan ya da yalnızca onun davranışını deneyen testler.
@@ -26,6 +26,8 @@ _AIOQUIC_ICI = {
 @pytest.fixture(autouse=True, params=["kendi", "aioquic"])
 def motor(request, monkeypatch):
     """Her test iki QUIC yığınıyla da koşar: kendi istemcimiz ve aioquic."""
+    HITS.clear()            # sunucunun sayaçları yola göre: iki motor birbirinin sayısını görmesin
+    _REFUSED.clear()
     if request.param == "aioquic":
         monkeypatch.setattr("fasthttpc.http3.engine.browser_for", lambda impersonate: None)
     elif request.node.originalname in _AIOQUIC_ICI:
@@ -325,7 +327,8 @@ def test_server_goaway_with_invalid_id_closes_connection(pki, h3, goaway_id):
     from fasthttpc.http3.core import Http3Error
     with Session(http3="force", verify=pki["ca"]) as s:
         with pytest.raises(Http3Error, match="0x108"):     # H3_ID_ERROR ile kapatıldı
-            s.get(url(h3, f"/goaway={goaway_id}"))
+            # yanıt bekletilir: aksi halde GOAWAY ile aynı pakette gelip isteği başarıyla bitirebilir
+            s.get(url(h3, f"/goaway-hold={goaway_id}"))
         conn = next(iter(s._h3._conns.values()))
         assert conn.core.closed and conn.core.goaway_id is None and not conn.usable
         assert s.get(url(h3)).http_version == "HTTP/3"      # yeni bağlantı kuruldu
@@ -453,7 +456,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
     attempts = MAX_REFUSED_RETRIES + 1
     path = f"/reject-always-sync-{id(pki)}"
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3RequestRefused, match=rf"{attempts} in \d+ attempts: .*H3_REQUEST_REJECTED"):
+        with pytest.raises(Http3RequestRefused, match=rf"in {attempts} attempts: .*H3_REQUEST_REJECTED"):
             s.get(url(h3, path))
     assert HITS[path] == attempts                        # sınırlı: sonsuz döngü yok
 
@@ -461,7 +464,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
 
     async def go():
         async with AsyncSession(http3="force", verify=pki["ca"]) as a:
-            with pytest.raises(Http3RequestRefused, match=rf"{attempts} in \d+ attempts: .*H3_REQUEST_REJECTED"):
+            with pytest.raises(Http3RequestRefused, match=rf"in {attempts} attempts: .*H3_REQUEST_REJECTED"):
                 await a.get(url(h3, apath))
     asyncio.run(go())
     assert HITS[apath] == attempts
@@ -616,7 +619,7 @@ def test_multi_address_fallthrough(pki, h3, monkeypatch, kind):
 # --- Adres başına süre bütçesi (belirlenimli: sahte saat, ağ yok) ---------------------------
 
 def test_address_probe_window_sinirli_ve_son_adres_sinirsiz():
-    from fasthttpc.http3.core import ADDRESS_PROBE_TIMEOUT, address_probe_window
+    from fasthttpc.http3.base import ADDRESS_PROBE_TIMEOUT, address_probe_window
     assert address_probe_window(4.0, 2) == ADDRESS_PROBE_TIMEOUT == 1.0
     assert address_probe_window(1.0, 2) == 0.5            # kısa toplam sürede eşit pay
     assert address_probe_window(0.3, 3) == pytest.approx(0.1)

@@ -280,7 +280,8 @@ class FakeTLS13Server:
         if self.hrr_group is not None:
             group = self.hrr_group
         else:
-            group = 0x001D
+            # sistem OpenSSL'i (impersonate=None) X25519 anahtarı göndermeyebilir: P-256'ya düş
+            group = 0x001D if 0x001D in ch["shares"] else 0x0017
         peer = ch["shares"][group]
         if group == 0x001D:
             priv = x25519.X25519PrivateKey.generate()

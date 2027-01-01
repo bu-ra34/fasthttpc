@@ -487,7 +487,7 @@ def test_legacy_ems_reneg_sahte_sunucu(fpki, tmp_path):
 
 @pytest.mark.parametrize("tamper,pat", [
     ({"bad_finished"}, "Finished"),
-    ({"bad_cert_host"}, "sertifika"),
+    ({"bad_cert_host"}, "certificate"),
     ({"out_of_order"}, "unexpected_message|beklenmeyen"),
     ({"tls13_suite"}, "TLS 1.3"),
     ({"extra_ext"}, "extension"),

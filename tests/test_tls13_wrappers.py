@@ -206,3 +206,19 @@ def test_async_session_impersonate_tls13_cekirdegini_kullanir(tmp_path, monkeypa
             assert servers[0].requests[0].startswith(b"GET /yol HTTP/1.1\r\n")
             await s.close()
     asyncio.run(asyncio.wait_for(main(), 10))
+
+
+def test_async_olumcul_alert_okumada_connectionerror_olur(pki, trust):
+    """Sunucunun ölümcül alert'i NameError değil, açıklamalı ConnectionError verir."""
+    async def main():
+        srv, port, _ = await _start(pki, lambda server: server.send_alert(2, 80))
+        async with srv:
+            stream = await AsyncTLSStream.connect("127.0.0.1", port, "chrome_131",
+                                                  server_hostname=HOST, **trust)
+            stream.write(b"GET / HTTP/1.1\r\n\r\n")
+            await stream.drain()
+            with pytest.raises(ConnectionError, match="TLS alert from the server: .*internal_error"):
+                await stream.read(1024)
+            assert stream.at_eof() and await stream.read(1024) == b""
+            stream.close()
+    asyncio.run(asyncio.wait_for(main(), 10))

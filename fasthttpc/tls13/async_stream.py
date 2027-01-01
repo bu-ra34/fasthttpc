@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from .. import _backend as B
+from ..security.alerts import describe_alert
 from ..transport.lingering import async_send_and_drain
 from .connection import TLSClientConnection
 from ._records import RecordQueue
