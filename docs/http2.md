@@ -22,6 +22,8 @@ the HTTP/2 connection uses plain settings.
   breaks, a request that may already have been processed is not sent again: only
   `GET`, `HEAD`, `OPTIONS` and `TRACE` are, and only if nothing at all was
   received since they were sent.
+- A response body that does not match `content-length` raises `ProtocolError` (RFC
+  9113 section 8.1.1). `HEAD`, 204 and 304 responses are exempt.
 - Streaming responses (`stream=True`): WINDOW_UPDATE is only sent for data the
   caller has consumed.
 - The SETTINGS set and order, the connection WINDOW_UPDATE, the HEADERS priority

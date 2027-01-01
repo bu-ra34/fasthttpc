@@ -271,7 +271,8 @@ class Response:
     def _get_decoder(self) -> IncrementalDecoder:
         if self._decoder is None:
             self._decoder = IncrementalDecoder(self.headers.get("content-encoding", "") or "",
-                                               self._max_decompressed_size)
+                                               self._max_decompressed_size,
+                                               partial=self.status_code == 206)
         return self._decoder
 
     def _raw_chunks(self) -> Iterator[bytes]:

@@ -15,10 +15,11 @@ from ..exceptions import InvalidURL
 _HDR_ENCODING = "latin-1"
 
 # RFC 9110 §5.1 (field-name = token) ve §5.5 (field-value: CR/LF/NUL YASAK).
-# HTTP/2-3 pseudo-header'ları (":method" vb.) tek ':' önekiyle izinlidir.
-_TOKEN_RE = re.compile(r"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# HTTP/2-3 pseudo-header'ları (":method" vb.) tek ':' önekiyle izinlidir. ``\Z``: ``$`` sondaki
+# satır sonunu da kabul ederdi ("X-A\n").
+_TOKEN_RE = re.compile(r"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _BAD_VALUE_RE = re.compile(r"[\r\n\x00]")
-_TOKEN_BYTES_RE = re.compile(rb"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_TOKEN_BYTES_RE = re.compile(rb"^:?[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _BAD_BYTES_RE = re.compile(rb"[\r\n\x00]")
 _BAD_TARGET_RE = re.compile(r"[\x00-\x1f\x7f]")
 

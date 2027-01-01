@@ -1321,6 +1321,25 @@ def h2_wu_thresholds(h2: dict, acked: bool = False) -> "tuple[int, int]":
     return _wu_threshold(conn_win, acked), _wu_threshold(stream_win, acked)
 
 
+def h2_body_length(method: str, status: int, headers: "Iterable[tuple[str, str]]") -> Optional[int]:
+    """Yanıtın ``content-length``'i: gövde buna uymalıdır (RFC 9113 §8.1.1). Başlık yoksa ya da
+    yanıt tanımı gereği gövdesizse (HEAD, 204, 304: başlık yalnız bilgidir) ``None``."""
+    if method.upper() == "HEAD" or status in (204, 304):
+        return None
+    values = {part.strip() for k, v in headers if k == "content-length" for part in v.split(",")}
+    if not values:
+        return None
+    value = values.pop()
+    if values or not (value.isascii() and value.isdigit()) or len(value) > 19:
+        raise Http2StreamError("malformed response: invalid content-length")
+    return int(value)
+
+
+def h2_length_error(stream_id: int, got: int, want: int) -> "Http2StreamError":
+    return Http2StreamError(f"Stream {stream_id}: malformed response: the body has {got} bytes"
+                            f"{' or more' if got > want else ''}, content-length is {want}.")
+
+
 def _window_update_frame(stream_id: int, increment: int) -> bytes:
     return (b"\x00\x00\x04\x08\x00" + (stream_id & 0x7FFFFFFF).to_bytes(4, "big")
             + increment.to_bytes(4, "big"))

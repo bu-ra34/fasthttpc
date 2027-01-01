@@ -23,7 +23,8 @@ HTTPError
     │   └── ProtocolError           the server broke HTTP, HTTP/2 or WebSocket rules
     ├── TooManyRedirects            (ConnectionError)
     ├── InvalidURL                  (ValueError)
-    ├── DecodeError                 (ValueError) the body could not be decoded
+    ├── DecodeError                 (ValueError) the body could not be decoded, or the
+    │   │                           compressed data ended early
     │   ├── MissingDecoderError     brotli or zstandard is not installed
     │   └── DecompressedSizeError   decompression bomb limit
     └── UnrewindableBodyError       (RuntimeError) a used-up stream cannot be sent again

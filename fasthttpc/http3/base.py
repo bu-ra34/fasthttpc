@@ -56,6 +56,8 @@ class _Stream:
         self.stream_id = stream_id
         self.headers: "Optional[list[tuple[bytes, bytes]]]" = None
         self.chunks: "collections.deque[bytes]" = collections.deque()
+        self.method = ""
+        self.got = 0                # gelen gövde baytı
         self.ended = False
         self.error: "Optional[BaseException]" = None
         self.refused = False

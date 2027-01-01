@@ -82,10 +82,10 @@ FASTHTTPC_BENCH_SRC=/tmp/old python benchmarks/local_bench.py
 
 - **WINDOW_UPDATE batching.** The receive side returns credit in batches, as
   browsers do. A WINDOW_UPDATE goes out once the consumed but unreturned bytes
-  reach `min(window / 2, 32 KiB)`. Chromium uses `window / 2`. The 32 KiB cap
-  keeps a peer that ignores our SETTINGS and assumes a 65 535-byte window from
-  stalling. Connection credit that is still owed is always returned when a
-  stream ends. Credit is still only given for consumed data, so backpressure
+  reach half the window (Chromium does the same). Until the peer acknowledges our
+  SETTINGS the batch is capped at 32 KiB, because a peer that has not seen them
+  yet assumes a 65 535-byte window. Connection credit below the threshold stays
+  owed when a stream ends and is returned with the next streams. Credit is still only given for consumed data, so backpressure
   for streaming responses is unchanged. Connection and stream updates now go
   in **one** TLS record. With a 65 535-byte window (the `default` profile)
   updates are still sent for every DATA frame, as before. The advertised
@@ -99,7 +99,8 @@ FASTHTTPC_BENCH_SRC=/tmp/old python benchmarks/local_bench.py
   security checks are the same: the AEAD tag is verified before anything is
   used, record size limits, sequence-number overflow, CCS and padding rules.
 - **HTTP/2 framing:** frame fields are read straight from the buffer and the
-  payload is copied once. Bodies are joined once with `b"".join`. Debug
+  payload is copied once. Bodies are collected in a `BytesIO`, which grows in
+  place, so a large body is never in memory twice. Debug
   formatting only runs when debugging is on. The async reader task only
   drains when it has written something, and `AsyncTLSStream.read(n)` returns
   every record that is already decrypted, up to `n` bytes.
@@ -107,6 +108,14 @@ FASTHTTPC_BENCH_SRC=/tmp/old python benchmarks/local_bench.py
   `__setitem__` no longer rebuilds the list. `URL.params` is parsed lazily.
   The parsed `.netrc` is cached and re-read when its mtime, size or inode
   changes.
+- **Per-request work (0.9.0).** Plain URLs skip `urlsplit`. The default headers of
+  a profile and their HTTP/1.1 order are prepared once, and HPACK reuses the
+  indexed form of headers that did not change. Huffman decoding works per byte
+  instead of per bit. On asyncio, a timer is only created when a write really has
+  to wait, and HTTP/2 requests that start in the same loop turn leave in one
+  `send` (still one TLS record per HEADERS frame).
+- **Handshakes (0.9.0).** HKDF uses one-shot `hmac.digest`, and missing optional
+  packages are not searched for again on every handshake.
 
 `tests/test_perf_regresyon.py` guards the algorithmic part without timing
 thresholds. It counts `recv` calls per MiB of records, TLS records per DATA

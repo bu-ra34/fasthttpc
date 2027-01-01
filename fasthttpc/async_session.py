@@ -1487,7 +1487,8 @@ class AsyncSession:
 
             if isinstance(body_raw, (bytes, bytearray)):
                 ce  = resp_headers.get("content-encoding", "").lower()
-                body_final = decode_body(bytes(body_raw), ce, self.limits.max_decompressed_size)
+                body_final = decode_body(bytes(body_raw), ce, self.limits.max_decompressed_size,
+                                         partial=status_code == 206)
             else:
                 body_final = b""
 

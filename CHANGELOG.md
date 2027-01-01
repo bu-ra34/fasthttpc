@@ -60,7 +60,26 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
   docs/features/http3.md'de. Yalnızca yerel sunucularla denendi, gerçek sitelerle değil.
   Öteki profiller eskisi gibi aioquic ister. `fasthttpc.http3.available()` profil alır.
 
+### Hız
+Yerel sunucuda, 0.8.0'a göre ölçümler docs/performance.md'de.
+- İstek başına Python yükü azaldı: yalın URL'ler, profil başlıkları, başlık sırası, HPACK ve
+  Huffman çözümü hazır sonuçları kullanır; kurulu olmayan `brotli`/`zstandard` her el
+  sıkışmada yeniden aranmaz.
+- HTTP/2 indirmede WINDOW_UPDATE, karşı taraf SETTINGS'imizi onayladıktan sonra tarayıcıdaki
+  gibi pencerenin yarısı tüketilince gider (eskiden 32 KiB'de bir ve her yanıtın sonunda).
+- Büyük gövde bellekte iki kez tutulmaz; TLS kayıtları tampondan kopyalanmadan çözülür.
+- `AsyncSession`: aynı anda başlayan HTTP/2 istekleri tek gönderimde çıkar.
+
 ### Düzeltildi
+- **Kesik sıkıştırılmış gövde sessizce eksik dönüyordu** (gzip, deflate, br, zstd; `get()` ve akış).
+  Artık `DecodeError`; akışta eldeki veri verildikten sonra. 206 yanıtı hariç: istenen aralık zaten
+  bir parçadır. Baştan bozuk veride eski davranış sürer (ham gövde ve günlüğe uyarı).
+- **HTTP/2'de `content-length`'e uymayan gövde** 200 ile dönüyordu; artık `ProtocolError` (RFC 9113
+  §8.1.1). HEAD, 204 ve 304 etkilenmez; bağlantıdaki öbür istekler sürer.
+- aioquic kullanan profillerde HTTP/3 ile `HEAD` (ve 304) bağlantıyı koparıyordu.
+- **Güvenlik:** adı satır sonuyla biten başlık (`"X-A\n"`) ve `"GET\n"` gibi bir metot reddedilmeden
+  tele yazılıyordu; güvenilmeyen girdiden başlık adı alan kodda başlık enjeksiyonuna açıktı.
+- URL'nin son yol parçasındaki `;parametre` (`/sayfa;jsessionid=1`) isteğe yazılmıyordu.
 - **Önbellek:** `cache=True` hiçbir yanıtı saklamıyordu. RFC 9111'e göre yeniden yazıldı:
   `max-age`, `Expires`, `no-store`, `no-cache`, `Vary`, `Age`, 304 ile yenileme, değiştiren
   metotlarda silme; başka kimliğin yanıtı verilmez, bayat yanıt hata yerine dönmez.

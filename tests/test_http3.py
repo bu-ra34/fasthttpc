@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("aioquic")
 
-from fasthttpc import AsyncSession, Session  # noqa: E402
+from fasthttpc import AsyncSession, NetworkError, Session  # noqa: E402
 from fasthttpc.http3 import Http3Options, parse_alt_svc  # noqa: E402
 from fasthttpc.security.cert_validator import CertificateValidationError  # noqa: E402
 
@@ -1023,3 +1023,28 @@ def test_request_rejected_akis_govdesi_ayni_baytlarla_yeniden(pki, h3):
     r = asyncio.run(go())
     assert json.loads(r.body)["body"] == "async-govde" and HITS[apath] == 2
     assert not _replayable(StreamingBody.from_iterable(gen()))
+
+
+def test_h3_content_length_govdeyle_uyusmali(pki, h3):
+    """Uymayan gövde hata; HEAD ve 304'te content-length yalnız bilgidir."""
+    def target(status, cl, n):
+        return url(h3, f"/uzunluk?durum={status}&cl={cl}&n={n}")
+
+    with Session(http3="force", verify=pki["ca"]) as s:
+        for cl, n in ((100, 5), (3, 5), (7, 0)):
+            with pytest.raises(NetworkError):
+                s.get(target(200, cl, n))
+        assert s.get(target(200, 5, 5)).content == b"xxxxx"
+        r = s.head(target(200, 500, 0))
+        assert (r.status_code, r.headers["content-length"], r.content) == (200, "500", b"")
+        assert s.get(target(304, 500, 0)).status_code == 304
+        assert s.get(target(200, 5, 5)).content == b"xxxxx"
+
+    async def go():
+        async with AsyncSession(http3="force", verify=pki["ca"]) as a:
+            for cl, n in ((100, 5), (3, 5)):
+                with pytest.raises(NetworkError):
+                    await a.get(target(200, cl, n))
+            assert (await a.head(target(200, 500, 0))).headers["content-length"] == "500"
+            assert (await a.get(target(304, 500, 0))).status_code == 304
+    asyncio.run(go())

@@ -17,7 +17,7 @@ from cryptography.x509.oid import NameOID
 from fasthttpc import AsyncSession, MockTransport, Response, Session
 from fasthttpc.cookies import CookieJar
 from fasthttpc.models.urls import URL
-from fasthttpc.models.headers import check_header_field, check_request_line
+from fasthttpc.models.headers import Headers, check_header_field, check_headers, check_request_line
 from fasthttpc.protocol.http1_parser import HTTP1Parser, parse_chunk_size
 from fasthttpc.security.cert_validator import CertificateValidationError, validate_server_certificate
 from saha.yerel_sunucu import YerelSunucu
@@ -128,11 +128,14 @@ def test_certificate_message_with_trailing_bytes_rejected(pki):
     ("X-Test", "a\x00b"),
     ("X-Te st", "v"),
     ("X-Test\r\nInjected", "v"),
+    ("X-Test\n", "v"),
     ("", "v"),
 ])
 def test_check_header_field_rejects(name, value):
     with pytest.raises(ValueError):
         check_header_field(name, value)
+    with pytest.raises(ValueError):
+        check_headers(Headers([(name, value)]))
 
 
 def test_check_header_field_accepts_normal():
@@ -144,6 +147,7 @@ def test_check_header_field_accepts_normal():
 @pytest.mark.parametrize("method,target", [
     ("GET /x HTTP/1.1\r\nX:", "/"),
     ("GE T", "/"),
+    ("GET\n", "/"),
     ("GET", "/a\r\nX-Injected: 1"),
     ("GET", "/a\x00"),
 ])

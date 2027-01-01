@@ -52,6 +52,8 @@ from .http2_parser import (
     h2_headers_priority_field,
     h2_request_headers,
     h2_setting,
+    h2_body_length,
+    h2_length_error,
     h2_wu_thresholds,
     HPACK_DEFAULT_TABLE_SIZE,
     _strip_data_frame_padding,
@@ -102,7 +104,7 @@ class H2Response:
 class _Stream:
     __slots__ = ("id", "fut", "status", "headers", "body", "headers_done",
                  "send_window", "activity", "first_byte_time",
-                 "streaming", "chunks", "hdr_fut", "waiter", "unacked")
+                 "streaming", "chunks", "hdr_fut", "waiter", "unacked", "method", "expect", "got")
 
     def __init__(self, sid: int, fut: "asyncio.Future", send_window: int):
         self.id = sid
@@ -122,6 +124,9 @@ class _Stream:
         self.chunks: "collections.deque[tuple[bytes, int]]" = collections.deque()
         self.hdr_fut: "Optional[asyncio.Future]" = None
         self.waiter: "Optional[asyncio.Future]" = None
+        self.method = ""
+        self.expect: Optional[int] = None      # content-length (h2_body_length)
+        self.got = 0                           # gelen gövde baytı
         self.unacked = 0          # tüketilmiş, stream WINDOW_UPDATE'i ile geri verilmemiş bayt
 
     def notify(self) -> None:
@@ -512,6 +517,9 @@ class AsyncHttp2Connection:
         # PRIORITY ve bilinmeyen frame türleri yok sayılır (RFC 7540 §4.1)
 
     def _finish(self, st: _Stream) -> None:
+        if st.expect is not None and st.got != st.expect:      # eksik gövde sessizce verilmez
+            self._fail_stream(st.id, h2_length_error(st.id, st.got, st.expect))
+            return
         self._streams.pop(st.id, None)
         self.last_used = time.perf_counter()
         if not st.fut.done():
@@ -542,12 +550,18 @@ class AsyncHttp2Connection:
         st = self._streams.get(f.stream_id)
         if st is not None:
             st.activity = True
+            data = _strip_data_frame_padding(f)
+            st.got += len(data)
             if st.streaming:
-                data = _strip_data_frame_padding(f)
-                st.chunks.append((bytes(data), raw_len))
+                st.chunks.append((data, raw_len))
                 st.notify()
             else:
-                st.body.write(_strip_data_frame_padding(f))
+                st.body.write(data)
+            if st.expect is not None and st.got > st.expect:
+                if not f.end_stream:
+                    self._rst(st.id, 1)
+                self._fail_stream(st.id, h2_length_error(st.id, st.got, st.expect))
+                st = None
         if raw_len:
             # Bağlantı kredisi alındığı anda (diğer stream'ler aç kalmasın), eşiğe
             # ulaşınca TOPLU geri verilir; bkz. h2_wu_thresholds. Kalan sonraki stream'lerinkiyle
@@ -618,6 +632,12 @@ class AsyncHttp2Connection:
             st.headers_done = True
             st.status = status
             st.headers.extend(hdrs)
+            try:
+                st.expect = h2_body_length(st.method, status, hdrs)
+            except Http2StreamError as e:
+                self._rst(sid, 1)
+                self._fail_stream(sid, e)
+                return
             st.first_byte_time = time.perf_counter()
             if st.hdr_fut is not None and not st.hdr_fut.done():
                 st.hdr_fut.set_result(None)
@@ -831,6 +851,7 @@ class AsyncHttp2Connection:
         # await YOK: stream id tahsisi ile HEADERS yazımı sıralı kalmalı
         # (stream id'ler artan sırada gönderilmek zorunda; RFC 7540 §5.1.1).
         st = self._alloc_stream()
+        st.method = method
         self.last_used = time.perf_counter()
         in_memory = isinstance(body, (bytes, bytearray, memoryview))
         try:
@@ -890,6 +911,7 @@ class AsyncHttp2Connection:
 
         full = h2_request_headers(self._h2, method, authority, scheme, path, headers)
         st = self._alloc_stream()
+        st.method = method
         st.streaming = True
         st.hdr_fut = B.new_future()
         self.last_used = time.perf_counter()

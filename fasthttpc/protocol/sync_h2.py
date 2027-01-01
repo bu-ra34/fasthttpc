@@ -36,7 +36,7 @@ from .http2_parser import (
     HpackDecodingError, HpackEncoder, HTTP2Frame, Http2ConnectionError, Http2RefusedError,
     Http2StreamError, _frame_bytes, _strip_data_frame_padding, _strip_headers_frame_fields,
     _window_update_frame, build_client_preface, h2_for_profile, h2_headers_priority_field,
-    h2_request_headers, h2_setting, h2_wu_thresholds,
+    h2_body_length, h2_length_error, h2_request_headers, h2_setting, h2_wu_thresholds,
 )
 
 __all__ = ["H2ClientStream", "Http2Connection"]
@@ -70,7 +70,7 @@ class H2ClientStream:
 
     __slots__ = ("_conn", "stream_id", "status", "headers", "headers_done", "ended", "cancelled",
                  "error", "io", "streaming", "send_window", "cond", "progress", "sent_at",
-                 "first_byte_time", "_chunks", "_body", "_unacked", "__weakref__")
+                 "first_byte_time", "_chunks", "_body", "method", "_expect", "_got", "_unacked", "__weakref__")
 
     def __init__(self, conn: "Http2Connection", stream_id: int, window: int, io: IOTimeouts,
                  streaming: bool):
@@ -90,6 +90,9 @@ class H2ClientStream:
         self.sent_at = self.progress
         self.first_byte_time = 0.0
         self._chunks: "collections.deque[bytes]" = collections.deque()
+        self.method = ""
+        self._expect: Optional[int] = None      # content-length (h2_body_length)
+        self._got = 0                           # gelen gövde baytı
         self._body = BytesIO()                  # streaming=False: getvalue() kopyasızdır
         self._unacked = 0                       # tüketilmiş, WINDOW_UPDATE ile verilmemiş bayt
 
@@ -493,11 +496,14 @@ class Http2Connection:
             if st is not None:
                 st.progress = time.perf_counter()
                 if data:
+                    st._got += len(data)
                     if st.streaming:
                         st._chunks.append(bytes(data))
                     else:
                         st._body.write(data)
-                if f.end_stream:
+                if st._expect is not None and (st._got > st._expect or (f.end_stream and st._got != st._expect)):
+                    self._bad_length(st, f.end_stream)
+                elif f.end_stream:
                     st.ended = True
                     self._end(st)
                 else:
@@ -508,6 +514,13 @@ class Http2Connection:
                         out += self._stream_credit(st, n)
             if out:
                 self._control.append(out)
+
+    def _bad_length(self, st: H2ClientStream, closed: bool) -> None:
+        """Gövde ``content-length``'e uymuyor: eksik ya da fazla içerik sessizce verilmez."""
+        err = h2_length_error(st.stream_id, st._got, st._expect or 0)
+        if not closed:
+            self._control.append(_frame_bytes(FrameType.RST_STREAM, 0, st.stream_id, struct.pack("!I", 1)))
+        self._end(st, lambda: bare_copy(err))
 
     def _stream_credit(self, st: H2ClientStream, n: int) -> bytes:
         st._unacked += n
@@ -561,7 +574,16 @@ class Http2Connection:
             elif not 100 <= status < 200:       # 1xx ara yanıt: nihai yanıt bekleniyor
                 st.headers_done, st.status, st.first_byte_time = True, status, now
                 st.headers.extend(headers)
-            if self._hblock_end:
+                try:
+                    st._expect = h2_body_length(st.method, status, headers)
+                except Http2StreamError as e:
+                    err = e
+                    self._control.append(_frame_bytes(FrameType.RST_STREAM, 0, sid, struct.pack("!I", 1)))
+                    self._end(st, lambda: bare_copy(err))
+                    return
+            if self._hblock_end and st._expect is not None and st._got != st._expect:
+                self._bad_length(st, True)
+            elif self._hblock_end:
                 st.ended = True
                 self._end(st)
             else:
@@ -705,6 +727,7 @@ class Http2Connection:
             if self._control:                   # önce bekleyenler (tablo sınırı, SETTINGS ACK)
                 self._send_control(io)
             st = self._open(io, streaming)
+            st.method = method
             self._transmit(self._headers_bytes(st.stream_id, full, end), io)
             st.sent_at = time.perf_counter()
         finally:

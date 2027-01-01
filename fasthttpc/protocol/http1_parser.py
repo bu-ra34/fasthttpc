@@ -14,7 +14,7 @@ from ..models.response import Response
 from ..buffer import ZeroCopyReader
 from .._log import get_logger
 from ..streaming import (_DECODER_PACKAGES, DEFAULT_MAX_DECOMPRESSED_SIZE, DecodeError,
-                         DecompressedSizeError, MissingDecoderError, decode_body)
+                         DecompressedSizeError, MissingDecoderError, TruncatedBodyError, decode_body)
 
 logger = get_logger("http1")
 
@@ -238,7 +238,7 @@ class HTTP1Parser:
             raise _missing("zstd")
         try:
             return decode_body(data, enc, max_size, strict=True)
-        except (DecompressedSizeError, MissingDecoderError):
+        except (DecompressedSizeError, MissingDecoderError, TruncatedBodyError):
             raise
         except DecodeError as e:
             logger.warning("could not decode %s, returning the raw body: %s",

@@ -36,6 +36,7 @@ except ImportError:     # pragma: no cover - aioquic < 1.9 never refuses; nothin
     class InvalidConnectionStateError(Exception):     # type: ignore[no-redef]
         pass
 
+from ..protocol.http2_parser import Http2StreamError, h2_body_length
 from ..security.cert_validator import CertificateValidationError
 
 from . import fingerprint as fp
@@ -55,6 +56,12 @@ def make_h3_class(profile: fp.QuicProfile):
     class _H3(H3Connection):
         def _get_local_settings(self):
             return dict(settings) if settings else super()._get_local_settings()
+
+        def _check_content_length(self, stream):
+            # aioquic HEAD ve 304'ü bilmez: gövdesiz yanıtta bağlantıyı kapatırdı. O durumu
+            # H3Core denetler; gövde geldiyse denetim aioquic'indir.
+            if stream.content_length:
+                super()._check_content_length(stream)
 
         def __init__(self, quic):
             super().__init__(quic)
@@ -255,6 +262,8 @@ class H3Core:
                 if st.headers is None:
                     st.headers = ev.headers
                 # sonraki HEADERS (trailer) yok sayılır
+                if ev.stream_ended and not st.ended:
+                    st.error = self._length_error(st)
                 st.ended = st.ended or ev.stream_ended
                 st.wake()
             elif isinstance(ev, DataReceived):
@@ -262,7 +271,10 @@ class H3Core:
                 if st is None:
                     continue
                 if ev.data:
+                    st.got += len(ev.data)
                     st.chunks.append(ev.data)
+                if ev.stream_ended and not st.ended:
+                    st.error = self._length_error(st)
                 st.ended = st.ended or ev.stream_ended
                 st.wake()
             elif isinstance(ev, GoAwayReceived):
@@ -273,6 +285,19 @@ class H3Core:
                         st.error = Http3RequestRefused("server sent GOAWAY: request was not processed")
                         st.ended = True
                         st.wake()
+
+    @staticmethod
+    def _length_error(st: _Stream) -> "Optional[BaseException]":
+        """content-length denetimi (bkz. make_h3_class)."""
+        fields = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in st.headers or []]
+        status = dict(fields).get(":status", "")
+        try:
+            want = h2_body_length(st.method, int(status) if status.isdigit() else 0, fields)
+        except Http2StreamError as e:
+            return Http3Error(str(e))
+        if want is not None and want != st.got:
+            return Http3Error("malformed HTTP/3 response: the body does not match content-length")
+        return None
 
     def _fail_all(self, exc: BaseException, *, mark_closed: bool) -> None:
         if mark_closed:
@@ -296,6 +321,7 @@ class H3Core:
         for k, v in headers:
             hdrs.append((k.lower().encode("latin-1"), v.encode("latin-1")))
         st = _Stream(sid)
+        st.method = method
         try:
             self.h3.send_headers(sid, hdrs, end_stream=not body)
         except InvalidConnectionStateError as e:
