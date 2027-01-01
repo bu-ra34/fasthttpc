@@ -764,6 +764,12 @@ PROFILES = {
 }
 
 
+# impersonate=None (sistem OpenSSL'i) ile HTTP/2: parmak izi değildir. RFC'nin 64 KB'lık
+# varsayılan penceresi her 16 KB DATA'da bir WINDOW_UPDATE demekti; büyük gövdede ~5 kat yavaş.
+PLAIN: "dict[str, Any]" = {"h2": {**PROFILES["default"]["h2"], "window_update": 15663105,
+                                  "settings": [(1, 65536), (2, 0), (4, 4194304), (6, 262144)]}}
+
+
 def _variant(base: str, *, drop_extensions: "tuple[str, ...]" = (), headers: "dict[str, str]",
              **fields: Any) -> "dict[str, Any]":
     """Aynı ağ yığınını paylaşan tarayıcı: ``base`` profili + değişen alanlar."""

@@ -46,7 +46,7 @@ from .security.client_cert import ClientCert
 from .retry      import Retry
 from .multipart  import encode_multipart
 from .cookies    import CookieJar
-from .fingerprint import drop_h2_only_defaults, merge_default_headers, order_h1
+from .fingerprint import PLAIN, drop_h2_only_defaults, merge_default_headers, order_h1
 from ._log       import get_logger
 from .profile_check import warn_if_old
 from . import _api
@@ -1035,7 +1035,8 @@ class Session:
                     logger.debug("TLS established (ALPN: %s)", conn.socket.state.get("alpn") or "none")
                 if conn.h2_conn is None and (conn.socket.state or {}).get("alpn") == "h2":
                     # Yeni ya da pre_warm ile el sıkışması önceden yapılmış bağlantı.
-                    new_h2 = conn.h2_conn = Http2Connection(conn.socket, profile=self.impersonate)
+                    new_h2 = conn.h2_conn = Http2Connection(
+                        conn.socket, profile=PLAIN if self.impersonate is None else self.impersonate)
 
                 # Yeni ya da yeniden kullanılan bağlantı: zaman aşımı HER istekte.
                 self._arm_timeouts(conn, attempt_start)

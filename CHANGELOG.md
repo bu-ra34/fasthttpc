@@ -2,6 +2,60 @@
 
 ## [Unreleased]
 
+0.9.0 için hazırlanıyor. Bir istekten çıkan bütün hataların ortak ağacı, İngilizce
+mesajlar, gerçekten çalışan bir yanıt önbelleği, `impersonate=None` için sistemin
+OpenSSL'i, Windows ve macOS güven depoları, `fasthttpc.get()` ailesi, SSE, sıkıştırmalı
+WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
+
+### Uyumluluğu etkileyen değişiklikler
+- **Hata ve günlük mesajları İngilizce.** `str(e)` içinde Türkçe metin arayan kod artık
+  eşleşmez; sınıfa bakın (aşağıdaki ağaç). Eski `except ConnectionError`,
+  `TimeoutError`, `ValueError` blokları aynen çalışır.
+- **`Session(impersonate=None)` artık sistemin OpenSSL'ini kullanır** (HTTP/2 dahil).
+  Eskiden kendi TLS yığınımız sade `default` profiliyle kullanılıyordu; o davranış
+  `impersonate="default"` ile sürer. `AsyncSession(impersonate=None)` artık HTTP/2
+  önerir ve `cert=` kabul eder.
+- **`cache_ttl` varsayılanı `None`:** sunucunun süre vermediği yanıt taze sayılmaz.
+- **WebSocket `recv()` bütün mesaj döner** (parçalar birleştirilir, PONG gösterilmez) ve
+  sıkıştırma varsayılan önerilir (`compression=False` kapatır).
+
+### Eklendi
+- **Ortak hata sınıfları** (`fasthttpc.HTTPError` ağacı, adlar httpx ile aynı):
+  `ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`, `TotalTimeout`,
+  `ConnectError`, `ProxyError`, `TLSError`, `CertificateError`, `ProtocolError`,
+  `TooManyRedirects`, `InvalidURL` ... Her biri eskiden fırlatılan yerleşik hatanın da
+  alt sınıfıdır. Yeni sayfa: docs/errors.md.
+- **`fasthttpc.get()`, `post()` ... `request()`, `stream()`:** tek seferlik istekler.
+- **`base_url=`**, **istek başına `proxy=`**, **`r.cookies`** ve çerezleri Netscape
+  `cookies.txt` biçiminde **`s.cookies.save()` / `load()`** ile saklama (dosya 0600).
+- **Windows sertifika deposu ve macOS anahtar zinciri** `certifi`'nin yanında güven
+  köküdür; sistemin güvensiz işaretledikleri çıkarılır. Yalnızca taklitlerle sınandı,
+  gerçek Windows/macOS makinesinde denenmedi.
+- **SSE:** `Response.iter_sse()` / `aiter_sse()` ve `ServerSentEvent` (WHATWG kuralları).
+- **WebSocket sıkıştırması** (RFC 7692 `permessage-deflate`) ve `max_size` sınırı
+  (açılmış mesaj, varsayılan 64 MiB).
+- **Profiller:** `edge_159` (`edge`), `chrome_158_android` (`chrome_android`),
+  `safari_27_ios` (`safari_ios`). Kaynaklar docs/profiles.md'de; Android profili
+  Chromium kaynağına dayanır, güncel gerçek kayıt bulunamadı.
+- **Profil eskidi uyarısı:** `python -m fasthttpc profiles`, `check_profiles()` ve 120
+  günden eski profilde günlüğe tek uyarı.
+- **Python 3.14 ve 3.15.**
+
+### Düzeltildi
+- **Önbellek:** `cache=True` hiçbir yanıtı saklamıyordu. RFC 9111'e göre yeniden yazıldı:
+  `max-age`, `Expires`, `no-store`, `no-cache`, `Vary`, `Age`, 304 ile yenileme, değiştiren
+  metotlarda silme; başka kimliğin yanıtı verilmez, bayat yanıt hata yerine dönmez.
+- **WebSocket:** parçalı mesajlar parça parça geliyordu; kapanan bağlantıda `recv()`
+  sonsuz döngüye girebiliyordu; RFC 6455'e aykırı çerçeveler artık doğru kodla kapatılır.
+- Senkron `pre_warm()` HTTP/2 seçilen bağlantıya HTTP/1.1 isteği yazıyordu.
+- Async tarafta HTTP/1.1 sunucuya giden ilk istek dalgası bağlantıları sırayla açıyordu.
+- Sertifika hatası hiçbir yoldan yeniden denenmez.
+
+### Güvenlik
+- **FHC-10:** sunucunun seçtiği şifre takımı, grup ve ALPN teklifle karşılaştırılır.
+- **FHC-16:** DoH sorgusundaki ad kodlanır.
+- Proxy rotasyonu hata mesajında ve günlükte proxy parolasını yazmaz.
+
 ## [0.8.0] — 2026-11-27
 
 Güvenlik sertleştirmeleri (sıkıştırma bombası ve sıkıştırılmış sertifika

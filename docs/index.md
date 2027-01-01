@@ -1,7 +1,7 @@
 # fasthttpc
 
 A pure-Python HTTP client with its own **TLS 1.3 / TLS 1.2** stack, **browser
-TLS and HTTP/2 fingerprint impersonation** (Chrome, Firefox, Safari),
+TLS and HTTP/2 fingerprint impersonation** (Chrome, Edge, Firefox, Safari),
 **HTTP/2 multiplexing**, and both a synchronous (`Session`) and an async
 (`AsyncSession`, asyncio or trio) API. Streaming, auth, hooks, client
 certificates (mTLS) and an opt-in legacy TLS mode are included; HTTP/3 is
@@ -21,10 +21,9 @@ pip install "fasthttpc[http3]"   # optional: experimental HTTP/3
 ```
 
 ```python
-from fasthttpc import Session
+import fasthttpc
 
-with Session(impersonate="chrome_158") as s:
-    print(s.get("https://httpbin.org/get").json())
+print(fasthttpc.get("https://httpbin.org/get").json())
 ```
 
 ## Where to go next
@@ -33,5 +32,5 @@ with Session(impersonate="chrome_158") as s:
 - Coming from another library? [requests](migration-requests.md), [httpx](migration-httpx.md).
 - Fingerprinting: [profiles](profiles.md). Networking: [proxies](proxy.md), [TLS](tls.md), [HTTP/2](http2.md), [HTTP/3](features/http3.md).
 - Features: [streaming](features/streaming.md), [auth and hooks](features/auth-hooks.md), [client certificates](features/client-certs.md), [legacy TLS](features/legacy-tls.md), [trio](features/trio.md).
-- Robustness: [timeouts, limits, retries](timeouts-limits-retries.md); offline tests: [MockTransport](testing.md).
+- Robustness: [timeouts, limits, retries](timeouts-limits-retries.md); [errors](errors.md); offline tests: [MockTransport](testing.md).
 - Every public name: [API reference](reference/api.md).

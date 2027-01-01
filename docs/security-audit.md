@@ -488,7 +488,7 @@ and sans-IO paths send the alert).
   that is neither `True` nor a path. An empty or missing path raises
   `FileNotFoundError`. No environment variable or hidden flag disables
   validation. The stdlib-ssl paths (`impersonate=None`, DoH) use
-  `ssl.create_default_context()` with hostname checking. aioquic's
+  an `ssl.SSLContext` with `CERT_REQUIRED` and hostname checking. aioquic's
   `CERT_NONE` is compensated by fasthttpc's own validation, and aioquic always
   verifies the CertificateVerify signature. See FHC-14 for the low-level hook.
 

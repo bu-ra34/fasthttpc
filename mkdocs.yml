@@ -46,6 +46,7 @@ nav:
       - TLS: tls.md
       - HTTP/2: http2.md
       - Timeouts, limits, retries: timeouts-limits-retries.md
+      - Errors: errors.md
       - Testing with MockTransport: testing.md
   - Features:
       - Streaming responses: features/streaming.md

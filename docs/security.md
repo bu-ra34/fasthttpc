@@ -8,8 +8,10 @@ Every TLS connection authenticates the server with three mandatory checks:
 | **CertificateVerify** | The peer holds the certificate's private key (RFC 8446 section 4.4.3) |
 | **Server Finished** | The handshake transcript was not altered (section 4.4.4) |
 
-Trust anchors: `certifi` plus the system store, or exactly the PEM given as
-`verify=`. With `trust_env=True` (default) and `verify=True`, a PEM named by
+Trust anchors: `certifi` plus the system store (the CA files on Linux, the
+certificate store on Windows, the keychain on macOS), or exactly the PEM given as
+`verify=`. A certificate that the system marks as distrusted is not used, and it
+also removes the same root from `certifi`. With `trust_env=True` (default) and `verify=True`, a PEM named by
 `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE` or `CURL_CA_BUNDLE` takes the place of the
 default store (this only changes which CAs are trusted; an explicit
 `verify="..."` always wins). `verify=False` raises `ValueError`. Certificate errors are never
@@ -17,10 +19,11 @@ retried. TLS 1.2 additionally requires EMS and `renegotiation_info`, detects
 downgrade sentinels and rejects weak suites (unless `legacy_tls=True`, see
 [legacy TLS](features/legacy-tls.md)).
 
-The table describes fasthttpc's own TLS stack. Two paths use Python's `ssl`
-module with `ssl.create_default_context()` instead, which also always verifies
-the chain and hostname: `AsyncSession(impersonate=None)` and the DNS-over-HTTPS
-resolver. For HTTP/3, fasthttpc runs the same certificate validator on the
+The table describes fasthttpc's own TLS stack. Two paths use OpenSSL through
+Python's `ssl` module instead, with the same trust anchors, which also always
+verifies the chain and hostname: `impersonate=None` (`Session` and `AsyncSession`)
+and the DNS-over-HTTPS resolver. If you need no browser fingerprint, prefer
+`impersonate=None`: OpenSSL is far more widely reviewed than this package. For HTTP/3, fasthttpc runs the same certificate validator on the
 QUIC handshake before any request is sent.
 
 ## Plain `http://`

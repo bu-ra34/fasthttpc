@@ -78,7 +78,7 @@ from .auth import Auth, BasicAuth, BearerAuth, DigestAuth
 from ._api import USE_CLIENT_DEFAULT
 from .api import delete, get, head, options, patch, post, put, request, stream
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 __author__  = "Buğra"
 __all__ = [
     "Session",

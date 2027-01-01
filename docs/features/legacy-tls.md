@@ -13,8 +13,9 @@ with Session(legacy_tls=True) as s:       # AsyncSession(legacy_tls=True) works 
 ```
 
 `legacy_tls` is a boolean parameter of `Session` / `AsyncSession` (not a profile).
-It applies to fasthttpc's own TLS stack: with `AsyncSession(impersonate=None)`,
-which uses Python's `ssl` module, the flag has no effect.
+The list below is for fasthttpc's own TLS stack. With `impersonate=None` the flag
+adds the same kind of TLS 1.2 suites to OpenSSL's list, as far as the installed
+OpenSSL still has them.
 
 ## What it enables (TLS 1.2 only)
 

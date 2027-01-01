@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Iterable, Optio
 from urllib.parse import urlsplit
 from .models.urls     import URL
 from .models.headers  import Headers, check_header_field, check_request_line
-from .fingerprint     import drop_h2_only_defaults, merge_default_headers, order_h1
+from .fingerprint     import PLAIN, drop_h2_only_defaults, merge_default_headers, order_h1
 from .models.response import AsyncBodyStream, Response
 from .metrics         import RequestMetrics
 from .cache           import CacheEntry, CacheExchange, ResponseCache, serve
@@ -919,7 +919,7 @@ class AsyncSession:
         stream = opened.writer if opened.reader is opened.writer else _Duplex(opened.reader, opened.writer)
         conn = AsyncHttp2Connection(
             stream, read_timeout=self._tmo().read, write_timeout=self._tmo().write,
-            on_close=opened.release, profile=self.impersonate,
+            on_close=opened.release, profile=PLAIN if self.impersonate is None else self.impersonate,
         )
         try:
             await B.wait_for(conn.start(), self._tmo().connect)

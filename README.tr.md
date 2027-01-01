@@ -3,7 +3,7 @@
 [English](README.md) | **Türkçe**
 
 Pure-Python HTTP istemcisi: kendi TLS 1.3 / TLS 1.2 yığını, tarayıcı TLS ve
-HTTP/2 parmak izi taklidi (Chrome, Firefox, Safari), HTTP/2 multiplexing,
+HTTP/2 parmak izi taklidi (Chrome, Edge, Firefox, Safari), HTTP/2 multiplexing,
 senkron ve async API (asyncio ya da anyio üzerinden trio). Deneysel HTTP/3
 isteğe bağlı bir ek paket olarak gelir. Kendine ait C eklentisi yoktur:
 derlenmiş çalışma zamanı bağımlılıkları primitifler (AEAD, X25519, ML-KEM,
@@ -25,7 +25,7 @@ pip install "fasthttpc[trio]"          # AsyncSession'ı trio altında çalışt
 pip install "fasthttpc[http3]"         # deneysel HTTP/3 (aioquic)
 ```
 
-Python 3.10+. CI testleri Linux'ta Python 3.10 - 3.13, Windows ve macOS'ta
+Python 3.10+. CI testleri Linux'ta Python 3.10 - 3.15, Windows ve macOS'ta
 Python 3.12 ile çalıştırır.
 
 Tarayıcı profilleri `Accept-Encoding`'de `br` (Chrome/Firefox ayrıca `zstd`)
@@ -50,18 +50,19 @@ pytest        # ağ gerektirmez (canlı testler FASTHTTPC_LIVE=1 olmadan atlanı
 
 | Alan | Destek |
 |---|---|
-| Protokoller | HTTP/1.1 (keep-alive, chunked; düz `http://` dahil), HTTP/2 (akış kontrolü, GOAWAY; eşzamanlı akışlar `AsyncSession`'da), WebSocket (`ws://`, `wss://`), HTTP/3 (**deneysel**, isteğe bağlı, aşağıya bakın) |
-| TLS | Kendi TLS 1.3'ümüz (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072 ve `cryptography` ML-KEM sunuyorsa hibrit post-kuantum X25519MLKEM768) ve TLS 1.2'nin güvenli bir alt kümesi (ECDHE + AEAD, EMS zorunlu). TLS 1.3 PSK oturum devamı var ama varsayılan kapalı; 0-RTT yok |
-| Sunucu doğrulaması | Zincir + hostname, CertificateVerify, Finished, hepsi zorunlu; `verify=` ile özel CA bundle |
+| Protokoller | HTTP/1.1 (keep-alive, chunked; düz `http://` dahil), HTTP/2 (akış kontrolü, GOAWAY; eşzamanlı akışlar `AsyncSession`'da), WebSocket (`ws://`, `wss://`; sıkıştırma ve parçalı mesajların birleştirilmesi), HTTP/3 (**deneysel**, isteğe bağlı, aşağıya bakın) |
+| TLS | `impersonate=None`: sistemin OpenSSL'i (`Session` ve `AsyncSession`, HTTP/2 dahil). Tarayıcı profiliyle: kendi TLS 1.3'ümüz (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072 ve `cryptography` ML-KEM sunuyorsa hibrit post-kuantum X25519MLKEM768) ve TLS 1.2'nin güvenli bir alt kümesi (ECDHE + AEAD, EMS zorunlu). TLS 1.3 PSK oturum devamı var ama varsayılan kapalı; 0-RTT yok |
+| Sunucu doğrulaması | Zincir + hostname, CertificateVerify, Finished, hepsi zorunlu; `verify=` ile özel CA bundle. Güven kökü: `certifi` ve sistemin deposu (Linux CA dosyaları, Windows sertifika deposu, macOS anahtar zinciri) |
 | İstemci sertifikası | `cert=` (mTLS): PEM, şifreli PKCS#8 veya PKCS#12; RSA >= 2048, P-256, P-384, Ed25519; TLS 1.3 ve TLS 1.2 |
-| Parmak izi | `chrome_158`, `firefox_160`, `safari_27` (2026-11 itibarıyla güncel kararlı sürümler; eski `chrome_131`, `firefox_133`, `safari_18` korunur): ClientHello (JA3/JA4; Chrome'un ALPS 17613, trust anchor ID ve ML-DSA imza şemaları dahil), HTTP/2 SETTINGS, pseudo-header sırası, başlık sırası. Kaynaklar ve bilinen sapmalar: [profiller](https://bu-ra34.github.io/fasthttpc/profiles/) |
+| Parmak izi | `chrome_158`, `chrome_158_android`, `edge_159`, `firefox_160`, `safari_27`, `safari_27_ios` (eskiyip eskimediklerini `python -m fasthttpc profiles` söyler; eski `chrome_131`, `firefox_133`, `safari_18` korunur): ClientHello (JA3/JA4; Chrome'un ALPS 17613, trust anchor ID ve ML-DSA imza şemaları dahil), HTTP/2 SETTINGS, pseudo-header sırası, başlık sırası. Kaynaklar ve bilinen sapmalar: [profiller](https://bu-ra34.github.io/fasthttpc/profiles/) |
 | Async | `AsyncSession` asyncio altında ya da anyio üzerinden trio altında (`fasthttpc[trio]`); aynı parmak izi ve gerçek HTTP/2 multiplexing |
-| Akış | `stream=True` / `s.stream(...)`; `iter_bytes`, `iter_text`, `iter_lines`, `iter_raw` ve async `aiter_*` karşılıkları; HTTP/1.1 ve HTTP/2 |
+| Akış | `stream=True` / `s.stream(...)`; `iter_bytes`, `iter_text`, `iter_lines`, `iter_raw`, `iter_sse` (sunucudan canlı olay akışı) ve async `aiter_*` karşılıkları; HTTP/1.1 ve HTTP/2 |
 | Auth ve hook'lar | Basic, Digest (RFC 7616), Bearer, `.netrc`, özel auth (requests veya httpx tarzı); requests tarzı `hooks=`, httpx tarzı `event_hooks=`; `Session` ve `AsyncSession`'da plugin'ler |
-| Proxy | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), rotasyon; `trust_env=True` ile `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`; TLS her zaman tünelin içinde kurulur |
+| Proxy | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), istek ya da oturum düzeyinde, rotasyon; `trust_env=True` ile `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`; TLS her zaman tünelin içinde kurulur |
 | Zaman aşımı / sınır / yeniden deneme | `Timeout` (`total` dahil), `Limits`, urllib3 tarzı `Retry` (`Retry-After` ile) |
 | İş parçacıkları | Tek `Session` birden çok iş parçacığından paylaşılabilir: bağlantılar özel kiralanır, `max_connections` eşzamanlılıkta da korunur, istek düzeyi ayarlar sızmaz, `close()` belirlenimlidir ([ayrıntı](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
-| Çerez, cache, yönlendirme | RFC 6265 cookie jar (Public Suffix List denetimiyle), response cache, yönlendirme geçmişi |
+| Çerez, cache, yönlendirme | RFC 6265 cookie jar (Public Suffix List denetimiyle; `cookies.txt` kaydetme ve yükleme), RFC 9111 yanıt önbelleği (`cache=True`), yönlendirme geçmişi, `base_url=` |
+| Hatalar | Hepsi `fasthttpc.HTTPError` altında, adlar httpx ile aynı; her sınıf karşılık gelen yerleşik hatanın da alt sınıfıdır ([liste](https://bu-ra34.github.io/fasthttpc/errors/)) |
 | DNS | İsteğe bağlı DNS-over-HTTPS çözücü; çok adresli host'larda Happy Eyeballs (RFC 8305) |
 | Eski sunucular | `legacy_tls=True` (varsayılan kapalı): TLS 1.2 CBC ve statik RSA suite'leri. TLS 1.0/1.1 hiçbir zaman desteklenmez |
 | Test | `MockTransport` (senkron ve async handler) |
@@ -85,22 +86,21 @@ akışı push/PR CI'ının parçası değildir; canlı bir hata birleştirmeyi e
 
 Dürüst karşılaştırma; burada "olgunluk" özellikler kadar önemlidir.
 
-| | fasthttpc | requests | httpx | curl_cffi |
+| | fasthttpc | requests / niquests | httpx / httpx2 | curl_cffi / primp |
 |---|---|---|---|---|
-| Gerçekleme | Pure Python + `cryptography` | Pure Python + urllib3 + `ssl` | Pure Python + h11/h2 + `ssl` | libcurl-impersonate (C), cffi ile |
-| TLS kütüphanesi | **Kendi TLS 1.3/1.2 kodu** | `ssl` üzerinden OpenSSL | `ssl` üzerinden OpenSSL | BoringSSL |
-| Tarayıcı TLS/JA3/JA4 taklidi | Evet (3 aile) | Hayır | Hayır | Evet (çok sürüm, en geniş kapsam) |
-| HTTP/2 parmak izi | Evet | Hayır | Hayır | Evet |
-| HTTP/2 | Evet | Hayır | Evet | Evet |
-| HTTP/3 | **Deneysel**, isteğe bağlı (aioquic); QUIC'te tarayıcı TLS parmak izi yok; ağsız testler + haftalık canlı testler (Cloudflare, nginx, Google) | Hayır | Hayır | Evet |
-| Async | Evet (asyncio, anyio üzerinden trio) | Hayır | Evet (asyncio, anyio üzerinden trio) | Evet |
+| Gerçekleme | Pure Python + `cryptography` | Pure Python + `ssl` (niquests: kendi urllib3 çatalı) | Pure Python + h11/h2 + `ssl` | C (libcurl-impersonate) / Rust |
+| TLS kütüphanesi | `impersonate=None` ile OpenSSL, yoksa **kendi TLS 1.3/1.2 kodu** | `ssl` üzerinden OpenSSL | `ssl` üzerinden OpenSSL | BoringSSL |
+| Tarayıcı TLS/JA3/JA4 ve HTTP/2 taklidi | Evet (4 aile, 6 güncel profil) | Hayır | Hayır | Evet (çok sürüm, en geniş kapsam) |
+| HTTP/2 | Evet | requests: hayır, niquests: evet | Evet | Evet |
+| HTTP/3 | **Deneysel**, isteğe bağlı (aioquic); QUIC'te tarayıcı TLS parmak izi yok; ağsız testler + haftalık canlı testler | requests: hayır, niquests: evet | Hayır | curl_cffi: evet |
+| Async | Evet (asyncio, anyio üzerinden trio) | requests: hayır, niquests: evet | Evet (asyncio, anyio üzerinden trio) | Evet |
 | `verify=False` | **Bilinçli olarak desteklenmez** | Evet | Evet | Evet |
-| Oturum devamı / 0-RTT | TLS 1.3 PSK oturum devamı, **varsayılan kapalı**; 0-RTT yok | Evet (OpenSSL) | Evet (OpenSSL) | Evet |
-| Post-kuantum anahtar değişimi | Chrome, Firefox ve `safari_27` profillerinde X25519MLKEM768, yalnızca `cryptography` >= 47 ile; HTTP/3'te yok | OpenSSL 3.5+ ile | OpenSSL 3.5+ ile | Evet |
-| Post-kuantum imza (ML-DSA) | `chrome_158` ML-DSA-44/65/87 ilan eder ve doğrular (`cryptography` >= 48) | Hayır | Hayır | İlan eder (BoringSSL) |
-| Olgunluk / üretim kullanımı | **Alpha, genç; yalnızca iç inceleme, bağımsız denetim yok** | Çok olgun | Olgun | Olgun |
-| Gerçek dünyada sertleşme yılı | Yok | >10 | >5 | Birkaç |
-| Hız | Pure Python: büyük aktarımlarda daha yavaş | Yeterince hızlı | Yeterince hızlı | En hızlı |
+| Post-kuantum anahtar değişimi | Güncel tarayıcı profillerinde X25519MLKEM768 (`cryptography` >= 47); `impersonate=None` ile OpenSSL 3.5+ kadar | OpenSSL 3.5+ ile | OpenSSL 3.5+ ile | Evet |
+| Post-kuantum imza (ML-DSA) | Chromium profilleri ML-DSA-44/65/87 ilan eder ve doğrular (`cryptography` >= 48) | Hayır | Hayır | İlan eder (BoringSSL) |
+| Yerleşik yanıt önbelleği | Evet (RFC 9111) | Hayır | Hayır | Hayır |
+| Olgunluk / üretim kullanımı | **Alpha, genç; yalnızca iç inceleme, bağımsız denetim yok** | requests: çok olgun | httpx: olgun | curl_cffi: olgun |
+| Gerçek dünyada sertleşme yılı | Yok | requests: >10 | httpx: >5 | curl_cffi: birkaç |
+| Hız | Küçük istekler: [performans](https://bu-ra34.github.io/fasthttpc/performance/); büyük aktarımda C ve Rust istemcilerinden yavaş | Yeterince hızlı | Yeterince hızlı | En hızlı |
 
 ## Güvenlik modeli
 
@@ -119,12 +119,15 @@ değişimini yapabilir. Herhangi biri başarısız olursa bağlantı reddedilir.
 HTTP/3 bağlantıları da istek gönderilmeden önce aynı sertifika doğrulayıcısından
 geçer.
 
-Güven kökü olarak `certifi` bundle'ı + varsa sistem CA deposu kullanılır.
+Güven kökü olarak `certifi` bundle'ı ve sistemin sertifika deposu (Windows ve
+macOS dahil) kullanılır.
 Sertifika doğrulamayı kapatmanın bir yolu yoktur; bu kasıtlıdır.
 
-`AsyncSession(impersonate=None)` ve DNS-over-HTTPS çözücüsü bu yığını
-kullanmaz: Python'un `ssl` modülünü `ssl.create_default_context()` ile kullanır;
-orada da sertifika zinciri ve hostname her zaman doğrulanır.
+`impersonate=None` (`Session` ve `AsyncSession`) ve DNS-over-HTTPS çözücüsü bu
+yığını kullanmaz: Python'un `ssl` modülüyle sistemin OpenSSL'ini kullanır; orada da
+sertifika zinciri ve hostname her zaman doğrulanır. Tarayıcı parmak izine ihtiyacınız
+yoksa `impersonate=None` tercih edin. 0.8'e kadarki davranış (kendi TLS yığını, sade
+ClientHello) `impersonate="default"` ile sürer.
 
 `http://` adresleri düz metin HTTP/1.1 ile gider (requests/httpx gibi); bu
 isteklerde ne kimlik doğrulama ne gizlilik vardır. `https://` → `http://`
@@ -163,6 +166,14 @@ Bu yalnızca HANGİ CA'lara güvenileceğini değiştirir, doğrulama kapanmaz. 
 `FileNotFoundError`. `SSL_CERT_DIR` desteklenmez.
 
 ## Hızlı başlangıç
+
+```python
+import fasthttpc
+
+print(fasthttpc.get("https://httpbin.org/get").json())
+```
+
+`Session` bağlantıları istekler arasında açık tutar:
 
 ```python
 from fasthttpc import Session
@@ -204,14 +215,38 @@ de çalışır).
   çağrılabilir olduğundan eski `r.text()` ve `r.text(encoding="latin-1")` aynen
   çalışır.
 - `r.json` requests'te olduğu gibi **metottur** (`r.json()`).
-- `requests.get(...)` yerine `Session`/`AsyncSession` kullanın; `verify=False`
-  desteklenmez (bkz. Güvenlik modeli). `proxies={...}` sözlüğü requests ile aynı
-  biçimdedir ama yalnızca oturum düzeyindedir. `timeout=`, `params=`, `auth=`,
+- `requests.get(...)` yerine `fasthttpc.get(...)`; aynı siteye birden çok istek için
+  `Session`/`AsyncSession` kullanın. `verify=False` desteklenmez (bkz. Güvenlik
+  modeli). `proxies={...}` sözlüğü requests ile aynı biçimdedir ama yalnızca oturum
+  düzeyindedir; istek başına `proxy="http://..."` verilir. `timeout=`, `params=`, `auth=`,
   `cookies=`, `hooks=` ve `stream=True` istek başına da verilebilir.
 - `trust_env=True` (varsayılan, requests gibi) iken proxy ortam değişkenleri
   okunur (bkz. Proxy); `trust_env=False` hepsini (ve `.netrc`'yi) kapatır.
 - `http://` adresleri artık (requests/httpx gibi) düz HTTP/1.1 ile istenir;
   0.6.2'ye kadar TLS ile isteniyordu.
+
+### Hatalar
+
+Bir istekten çıkan her hata `fasthttpc.HTTPError`'dır; adlar httpx ile aynıdır
+(`ConnectTimeout`, `ReadTimeout`, `ProxyError`, `CertificateError` ...). Eski
+`except ConnectionError` / `TimeoutError` / `ValueError` blokları çalışmaya devam eder.
+**Hata ve günlük mesajları 0.9'dan beri İngilizcedir**: `str(e)` içinde Türkçe kelime
+arayan kod artık eşleşmez, sınıfa bakın. Ağaç: [docs/errors.md](docs/errors.md).
+
+### Önbellek
+
+`Session(cache=True)` RFC 9111'e göre çalışan bir bellek içi önbellek açar. Sunucu ne
+kadar süre verdiyse yanıt o kadar taze sayılır; süre yoksa taze SAYILMAZ, doğrulayıcı
+(ETag / Last-Modified) varsa her seferinde sorulur. Süre vermeyen yanıtları da belli bir
+süre saklamak için `cache_ttl=60` verin. Ayrıntı: [docs/usage.md](docs/usage.md#response-cache).
+
+### Canlı olay akışı (SSE)
+
+```python
+with s.stream("POST", "https://api.example.com/chat", json={...}) as r:
+    for event in r.iter_sse():
+        print(event.event, event.data)
+```
 
 ### Timeout ve Limits
 
@@ -349,7 +384,7 @@ with Session(proxies={"https": "socks5://u:p@127.0.0.1:1080"}) as s:
 ```
 
 TLS (ve parmak izi) her zaman tünelin İÇİNDE fasthttpc'nin kendi TLS yığınıyla
-kurulur (`AsyncSession(impersonate=None)` ile stdlib `ssl`); proxy yalnızca TCP
+kurulur (`impersonate=None` ile sistemin OpenSSL'i); proxy yalnızca TCP
 baytlarını taşır. Düz `http://` hedefler HTTP proxy'sine CONNECT'siz, mutlak
 biçimli istekle (`GET http://host/yol HTTP/1.1`, `Proxy-Authorization` dahil)
 gider; SOCKS5'te tünelin içinde düz HTTP konuşulur.
@@ -393,18 +428,25 @@ print(ja3_hash)
 | Profil | Tarayıcı | Takma adlar |
 |---|---|---|
 | `chrome_158` | Chrome 158 (Windows) | `chrome` |
+| `chrome_158_android` | Chrome 158 (Android telefon; gerçek kayıtla doğrulanmadı) | `chrome_android` |
+| `edge_159` | Microsoft Edge 159 (Windows) | `edge` |
 | `firefox_160` | Firefox 160 (Windows) | `firefox` |
 | `safari_27` | Safari 27.2 (macOS) | `safari`, `safari_27_2` |
+| `safari_27_ios` | Safari 27 (iPhone) | `safari_ios` |
 | `chrome_131` | Chrome 131 (geriye dönük uyumluluk) | — |
 | `firefox_133` | Firefox 133 (geriye dönük uyumluluk) | `firefox_120` |
 | `safari_18` | Safari 18.0 (geriye dönük uyumluluk) | `safari_17` |
-| `default` | — (tarayıcı taklidi yok; `impersonate=None`) | — |
+| `default` | — (tarayıcı taklidi yok, kendi TLS yığını) | — |
 
 Bilinmeyen bir profil adı `ValueError` fırlatır; sessizce `default`'a düşmez.
 `Session` ve `AsyncSession`'ın varsayılanı `"chrome_158"`'dir (0.6.2'ye kadar
-`"chrome_131"`; eski parmak izi için adı açıkça verin). Ayrı bir Edge profili
-yoktur: Edge'in TLS/HTTP/2 katmanı Chromium'dur, ancak Edge'in trust anchor ID
-uzantısını gönderip göndermediği doğrulanamadı (bkz. docs/profiles.md).
+`"chrome_131"`; eski parmak izi için adı açıkça verin). Kaynaklar ve bilinen sapmalar
+docs/profiles.md'dedir.
+
+Profillerin güncel tarayıcıların gerisinde kalıp kalmadığına `python -m fasthttpc
+profiles` ya da `fasthttpc.check_profiles()` ile bakılır (Google, Microsoft ve
+Mozilla'nın sürüm listeleri; yalnız siz çağırınca ağa çıkar). 120 günden eski bir
+profille oturum açılınca günlüğe bir kez uyarı yazılır.
 
 ## Bilinen sınırlar
 
@@ -417,8 +459,7 @@ verir veya belgelenmiştir:
   eşzamanlı çok istek (`asyncio.gather`), akış kontrolü, SETTINGS, GOAWAY (işlenmeyen
   stream'ler yeni bağlantıda yeniden denenir), RST_STREAM, PING ack. SETTINGS
   kümesi/sırası senkron taraftan türetilir; pseudo-header sırası ve HPACK
-  kodlaması aynıdır. Sunucu `http/1.1` seçerse (veya `impersonate=None`, stdlib
-  `ssl`) HTTP/1.1 kullanılır. Async HTTP/1.1'de keep-alive havuzu vardır:
+  kodlaması aynıdır. Sunucu `http/1.1` seçerse HTTP/1.1 kullanılır. Async HTTP/1.1'de keep-alive havuzu vardır:
   `(host, port, proxy, TLS yolu)` anahtarlı; `Connection: close`, HTTP/1.0,
   EOF çerçeveli gövde, hata/iptal sonrası bağlantı havuza dönmez (slot yine de
   serbest kalır). Havuzdan alınan bağlantı yanıttan hiç bayt gelmeden koparsa
@@ -432,7 +473,8 @@ verir veya belgelenmiştir:
   bağlantısında istekleri sırayla yürütür.
 - **Senkron WebSocket:** `Session.websocket()` `ws://` ve `wss://` destekler;
   `wss://` tarayıcı ClientHello'su ile ALPN yalnızca `http/1.1` önerir, okuma
-  zaman aşımı oturumun `Timeout`'undan alınır. Proxy ve eşzamanlı kullanım
+  zaman aşımı oturumun `Timeout`'undan alınır. `recv()` parçalı mesajları birleştirip
+  bütün döner; sıkıştırma (`permessage-deflate`) varsayılan önerilir. Proxy ve eşzamanlı kullanım
   için `AsyncSession` daha kapsamlıdır.
 - **AsyncSession proxy:** `proxy=` / `proxies=` senkron `Session` ile aynı
   anlamdadır (HTTP CONNECT + Basic, SOCKS5 / RFC 1929; `https://` proxy yok).
@@ -505,8 +547,7 @@ verir veya belgelenmiştir:
 - **`verify=False` yok** (bilinçli; yukarıya bakın).
 - `Timeout.total`, başlıklar geldikten sonra akış (`stream=True`) gövdesinin
   okunmasını sınırlamaz (oradaki her okuma `read` ile sınırlıdır).
-- İç güvenlik incelemesinin açık bulguları (ör. TLS 1.3 şifre takımı ve ALPN
-  teklifle karşılaştırılmıyor) [docs/security-audit.md](docs/security-audit.md)'de.
+- İç güvenlik incelemesinin açık bulguları [docs/security-audit.md](docs/security-audit.md)'de.
 
 ## Modül yapısı
 
@@ -516,7 +557,9 @@ fasthttpc/
 ├── async_session.py    # Async istemci (asyncio / trio)
 ├── _backend.py         # asyncio / trio (anyio) arka uç soyutlaması
 ├── _api.py             # Ortak istek yardımcıları (params, timeout, hook'lar)
+├── api.py              # Tek seferlik istekler: fasthttpc.get() ...
 ├── config.py           # Timeout, Limits, verify çözümleme
+├── exceptions.py       # Ortak hata sınıfları
 ├── retry.py            # Retry politikası
 ├── auth.py             # Basic, Digest, Bearer, .netrc, özel auth
 ├── plugins.py          # Plugin arayüzü (Session ve AsyncSession)
@@ -527,13 +570,15 @@ fasthttpc/
 ├── tls_tools.py        # TLS yardımcıları
 ├── crypto_math.py      # Key schedule + OpenSSL (cryptography) AEAD/X25519 sarmalayıcıları
 ├── fingerprint.py      # Tarayıcı profilleri, JA3
+├── profile_check.py    # Profil eskidi mi?
+├── sse.py              # Canlı olay akışı (SSE) ayrıştırıcısı
 ├── buffer.py           # Adaptif alıcı buffer
-├── cache.py            # Response cache
+├── cache.py            # Yanıt önbelleği (RFC 9111)
 ├── metrics.py          # İstek metrikleri
 ├── multipart.py        # multipart/form-data
 ├── models/             # URL, Headers, Request, Response
 ├── protocol/           # HTTP/1.1, HTTP/2 (sync + async), WebSocket, DoH
-├── security/           # TLS 1.3/1.2 adapter, sertifika doğrulama, key_share, mTLS, oturum biletleri, legacy TLS
+├── security/           # TLS 1.3/1.2 adapter, OpenSSL yolu, sertifika doğrulama, işletim sistemi güven deposu, key_share, mTLS, oturum biletleri, legacy TLS
 ├── tls13/              # Sans-IO TLS 1.3 çekirdeği (async yol)
 ├── http3/              # Deneysel HTTP/3 (aioquic), Alt-Svc
 └── transport/          # Connection pool, proxy, Happy Eyeballs, MockTransport

@@ -1,5 +1,13 @@
 # API reference
 
+## One-off requests
+
+::: fasthttpc.request
+::: fasthttpc.stream
+
+`fasthttpc.get`, `post`, `put`, `patch`, `delete`, `head` and `options` call
+`fasthttpc.request` with that method.
+
 ## Sessions
 
 ::: fasthttpc.Session
@@ -13,13 +21,36 @@
 ## Models
 
 ::: fasthttpc.Response
-::: fasthttpc.HTTPStatusError
-::: fasthttpc.DecodeError
-::: fasthttpc.MissingDecoderError
-::: fasthttpc.DecompressedSizeError
+::: fasthttpc.ServerSentEvent
 ::: fasthttpc.Request
 ::: fasthttpc.Headers
 ::: fasthttpc.URL
+
+## Errors
+
+The tree is on the [errors](../errors.md) page.
+
+::: fasthttpc.HTTPError
+::: fasthttpc.HTTPStatusError
+::: fasthttpc.RequestError
+::: fasthttpc.TimeoutException
+::: fasthttpc.ConnectTimeout
+::: fasthttpc.ReadTimeout
+::: fasthttpc.WriteTimeout
+::: fasthttpc.PoolTimeout
+::: fasthttpc.TotalTimeout
+::: fasthttpc.NetworkError
+::: fasthttpc.ConnectError
+::: fasthttpc.ProxyError
+::: fasthttpc.TLSError
+::: fasthttpc.CertificateError
+::: fasthttpc.ProtocolError
+::: fasthttpc.TooManyRedirects
+::: fasthttpc.InvalidURL
+::: fasthttpc.DecodeError
+::: fasthttpc.MissingDecoderError
+::: fasthttpc.DecompressedSizeError
+::: fasthttpc.UnrewindableBodyError
 
 ## Configuration
 
@@ -65,6 +96,8 @@
 
 ::: fasthttpc.get_profile
 ::: fasthttpc.available_profiles
+::: fasthttpc.check_profiles
+::: fasthttpc.ProfileStatus
 ::: fasthttpc.ja3_for_profile
 ::: fasthttpc.ja3_from_client_hello
 ::: fasthttpc.DoHResolver

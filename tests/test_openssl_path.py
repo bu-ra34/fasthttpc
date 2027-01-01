@@ -290,3 +290,29 @@ def test_async_h1_kaynaginda_ilk_dalga_sirayla_beklemez():
     finally:
         s.close()
     assert peak[0] > 1                 # el sıkışmalar üst üste bindi
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_h2_penceresi_buyuk_govde_icin_genis(mode, monkeypatch):
+    """64 KB'lık varsayılan pencerede her DATA bir WINDOW_UPDATE isterdi (indirme ~5 kat yavaş)."""
+    from fasthttpc.protocol import async_h2, http2_parser
+    seen = []
+    for mod, cls in ((http2_parser, "Http2Connection"), (async_h2, "AsyncHttp2Connection")):
+        real = getattr(mod, cls).__init__
+
+        def init(self, *a, _real=real, **k):
+            _real(self, *a, **k)
+            seen.append(self)
+        monkeypatch.setattr(getattr(mod, cls), "__init__", init)
+    body = bytes(9000)
+    srv = AppServer(lambda r: (200, [], body), "h2")
+
+    async def go():
+        async with Client(mode, srv, impersonate=None, timeout=10) as c:
+            return (await c("GET", "/")).content
+    try:
+        assert asyncio.run(go()) == body
+    finally:
+        srv.close()
+    conn = seen[0]
+    assert (4, 4194304) in conn._h2["settings"] and conn._h2["window_update"] == 15663105

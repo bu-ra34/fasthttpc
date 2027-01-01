@@ -17,9 +17,9 @@ CBC, static RSA, SHA-1 signatures and servers without EMS can be allowed with
 the opt-in [legacy TLS](features/legacy-tls.md) mode. TLS 1.0/1.1 are never
 supported.
 
-This applies to fasthttpc's own TLS stack, which `Session` always uses and
-`AsyncSession` uses whenever `impersonate` is set (the default).
-`AsyncSession(impersonate=None)` uses Python's `ssl` module instead.
+This applies to fasthttpc's own TLS stack, which both clients use whenever
+`impersonate` is set (the default). With `impersonate=None` both use the system's
+OpenSSL through Python's `ssl` module instead (TLS 1.2 or newer).
 
 ## Verification and `verify=`
 
@@ -28,7 +28,7 @@ Server authentication checks the certificate chain and hostname, the
 mandatory. IP-address hosts are matched against iPAddress SANs.
 
 ```python
-Session(verify=True)                 # default: certifi + system store
+Session(verify=True)                 # default: certifi + the system store (Linux, Windows, macOS)
 Session(verify="/etc/corp/ca.pem")   # trust exactly this PEM file
 Session(verify=False)                # ValueError, by design
 ```

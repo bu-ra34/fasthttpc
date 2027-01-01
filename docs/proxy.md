@@ -12,6 +12,11 @@ with Session(proxies={"https": "socks5://u:p@127.0.0.1:1080"}) as s:
     s.get("https://example.com")
 ```
 
+`proxy=` can also be given per request (`s.get(url, proxy="http://...")`). It
+replaces the session's proxies, the rotation and the environment for that request,
+redirects included; `proxy=None` means no proxy for it. Connections through
+different proxies are never shared.
+
 TLS, and therefore the fingerprint, is always established **inside** the
 tunnel with fasthttpc's own stack; the proxy only carries TCP bytes.
 `https://` proxies (TLS to the proxy itself) are not supported.
@@ -75,5 +80,4 @@ Notes:
 - HTTP/3 (UDP) is never used through a proxy (also when the proxy comes from
   the environment); with `http3="force"` a proxied request raises
   `ConnectionError`.
-- `AsyncSession(impersonate=None)` (stdlib `ssl`) also works through a proxy,
-  on every supported Python version.
+- `impersonate=None` (OpenSSL) also works through a proxy, in both clients.

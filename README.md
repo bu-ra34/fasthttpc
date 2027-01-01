@@ -9,7 +9,7 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 A pure-Python HTTP client with its own TLS 1.3 / TLS 1.2 stack, browser
-TLS and HTTP/2 fingerprint impersonation (Chrome, Firefox, Safari), HTTP/2
+TLS and HTTP/2 fingerprint impersonation (Chrome, Edge, Firefox, Safari), HTTP/2
 multiplexing, and a synchronous and an async API (asyncio, or trio through
 anyio). Experimental HTTP/3 is available as an optional extra. No C extension
 of its own: the compiled runtime dependencies are
@@ -31,7 +31,7 @@ pip install "fasthttpc[trio]"          # AsyncSession under trio (anyio + trio)
 pip install "fasthttpc[http3]"         # experimental HTTP/3 (aioquic)
 ```
 
-Python 3.10+. CI runs the test suite on Python 3.10 - 3.13 on Linux and on
+Python 3.10+. CI runs the test suite on Python 3.10 - 3.15 on Linux and on
 Python 3.12 on Windows and macOS.
 
 The browser profiles advertise `br` (and, for Chrome/Firefox, `zstd`) in
@@ -43,6 +43,14 @@ is missing anyway, a response with that `Content-Encoding` raises
 returning compressed bytes; `iter_raw()` still gives the raw body.
 
 ## Quick start
+
+```python
+import fasthttpc
+
+print(fasthttpc.get("https://httpbin.org/get").json())
+```
+
+With a `Session` connections stay open between requests:
 
 ```python
 from fasthttpc import Session
@@ -82,19 +90,20 @@ with Session(transport=transport) as s:
 
 | Area | Support |
 |---|---|
-| Protocols | HTTP/1.1 (keep-alive, chunked; also plain-text `http://`), HTTP/2 (flow control, GOAWAY; concurrent streams on `AsyncSession`), WebSocket (`ws://`, `wss://`), HTTP/3 (**experimental**, opt-in, see below) |
-| TLS | Own TLS 1.3 (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072, and hybrid post-quantum X25519MLKEM768 when `cryptography` provides ML-KEM) and a safe subset of TLS 1.2 (ECDHE + AEAD, EMS required). TLS 1.3 PSK resumption is implemented but off by default; no 0-RTT |
-| Server authentication | Chain + hostname, CertificateVerify, Finished, all mandatory; `verify=` custom CA bundle |
+| Protocols | HTTP/1.1 (keep-alive, chunked; also plain-text `http://`), HTTP/2 (flow control, GOAWAY; concurrent streams on `AsyncSession`), WebSocket (`ws://`, `wss://`, compression, message reassembly), HTTP/3 (**experimental**, opt-in, see below) |
+| TLS | `impersonate=None`: the system OpenSSL (`Session` and `AsyncSession`, HTTP/2 included). With a browser profile: own TLS 1.3 (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072, and hybrid post-quantum X25519MLKEM768 when `cryptography` provides ML-KEM) and a safe subset of TLS 1.2 (ECDHE + AEAD, EMS required). TLS 1.3 PSK resumption is implemented but off by default; no 0-RTT |
+| Server authentication | Chain + hostname, CertificateVerify, Finished, all mandatory; `verify=` custom CA bundle. Trust store: `certifi` plus the system's (Linux CA files, Windows certificate store, macOS keychain) |
 | Client certificates | `cert=` (mTLS): PEM, encrypted PKCS#8 or PKCS#12; RSA >= 2048, P-256, P-384, Ed25519; TLS 1.3 and TLS 1.2 |
-| Fingerprints | `chrome_158`, `firefox_160`, `safari_27` (current stable releases as of 2026-11; older `chrome_131`, `firefox_133`, `safari_18` kept): ClientHello (JA3/JA4, incl. Chrome's ALPS 17613, trust anchor IDs and ML-DSA signature schemes), HTTP/2 SETTINGS, pseudo-header order, header order. Sources and known deviations: [profiles](https://bu-ra34.github.io/fasthttpc/profiles/) |
+| Fingerprints | `chrome_158`, `chrome_158_android`, `edge_159`, `firefox_160`, `safari_27`, `safari_27_ios` (`python -m fasthttpc profiles` tells whether they are out of date; older `chrome_131`, `firefox_133`, `safari_18` kept): ClientHello (JA3/JA4, incl. Chrome's ALPS 17613, trust anchor IDs and ML-DSA signature schemes), HTTP/2 SETTINGS, pseudo-header order, header order. Sources and known deviations: [profiles](https://bu-ra34.github.io/fasthttpc/profiles/) |
 | Async | `AsyncSession` under asyncio, or trio through anyio (`fasthttpc[trio]`), with the same fingerprinting and real HTTP/2 multiplexing |
-| Streaming | `stream=True` / `s.stream(...)`; `iter_bytes`, `iter_text`, `iter_lines`, `iter_raw` and the async `aiter_*` versions, over HTTP/1.1 and HTTP/2 |
+| Streaming | `stream=True` / `s.stream(...)`; `iter_bytes`, `iter_text`, `iter_lines`, `iter_raw`, `iter_sse` (server-sent events) and the async `aiter_*` versions, over HTTP/1.1 and HTTP/2 |
 | Auth and hooks | Basic, Digest (RFC 7616), Bearer, `.netrc`, custom auth (requests or httpx style); requests-style `hooks=`, httpx-style `event_hooks=`; plugins on `Session` and `AsyncSession` |
-| Proxies | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), rotation; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with `trust_env=True`; TLS always terminates inside the tunnel |
+| Proxies | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), per request or per session, rotation; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with `trust_env=True`; TLS always terminates inside the tunnel |
 | Timeouts / limits / retries | `Timeout` (separate `read`/`write`, plus a `total` budget), applied per request also on reused keep-alive / HTTP/2 connections; `Limits` (including a decompressed body size limit against compression bombs, 256 MiB by default), urllib3-style `Retry` with `Retry-After` |
 | Threads | One `Session` can be shared by many threads: exclusive pooled connections, `max_connections` enforced under contention, per-request settings never leak, deterministic `close()` ([details](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
 | Content decoding | gzip, deflate, brotli, zstd (chained encodings too), identical for streaming and non-streaming, sync and async |
-| Cookies, cache, redirects | RFC 6265 cookie jar (with Public Suffix List checks), response cache, redirect history |
+| Cookies, cache, redirects | RFC 6265 cookie jar (with Public Suffix List checks; `cookies.txt` save and load), RFC 9111 response cache (`cache=True`), redirect history, `base_url=` |
+| Errors | One tree under `fasthttpc.HTTPError`, with httpx's names; every class also derives from the built-in exception ([list](https://bu-ra34.github.io/fasthttpc/errors/)) |
 | DNS | Optional DNS-over-HTTPS resolver; Happy Eyeballs (RFC 8305) for hosts with several addresses |
 | Old servers | `legacy_tls=True` (off by default): TLS 1.2 CBC and static-RSA suites. TLS 1.0/1.1 are never supported |
 | Testing | `MockTransport` (sync and async handlers) |
@@ -118,22 +127,21 @@ a merge ([details](https://bu-ra34.github.io/fasthttpc/testing/#live-http3-tests
 
 Honest comparison; "maturity" matters as much as features here.
 
-| | fasthttpc | requests | httpx | curl_cffi |
+| | fasthttpc | requests / niquests | httpx / httpx2 | curl_cffi / primp |
 |---|---|---|---|---|
-| Implementation | Pure Python + `cryptography` | Pure Python + urllib3 + `ssl` | Pure Python + h11/h2 + `ssl` | libcurl-impersonate (C) via cffi |
-| TLS library | **Own TLS 1.3/1.2 code** | OpenSSL via `ssl` | OpenSSL via `ssl` | BoringSSL |
-| Browser TLS/JA3/JA4 impersonation | Yes (3 families) | No | No | Yes (many versions, best coverage) |
-| HTTP/2 fingerprint | Yes | No | No | Yes |
-| HTTP/2 | Yes | No | Yes | Yes |
-| HTTP/3 | **Experimental**, opt-in (aioquic); no browser TLS fingerprint over QUIC; offline tests plus weekly live tests (Cloudflare, nginx, Google) | No | No | Yes |
-| Async | Yes (asyncio, trio via anyio) | No | Yes (asyncio, trio via anyio) | Yes |
+| Implementation | Pure Python + `cryptography` | Pure Python + `ssl` (niquests: own urllib3 fork) | Pure Python + h11/h2 + `ssl` | C (libcurl-impersonate) / Rust |
+| TLS library | OpenSSL with `impersonate=None`, otherwise **own TLS 1.3/1.2 code** | OpenSSL via `ssl` | OpenSSL via `ssl` | BoringSSL |
+| Browser TLS/JA3/JA4 and HTTP/2 impersonation | Yes (4 families, 6 current profiles) | No | No | Yes (many versions, best coverage) |
+| HTTP/2 | Yes | requests: no, niquests: yes | Yes | Yes |
+| HTTP/3 | **Experimental**, opt-in (aioquic); no browser TLS fingerprint over QUIC; offline tests plus weekly live tests | requests: no, niquests: yes | No | curl_cffi: yes |
+| Async | Yes (asyncio, trio via anyio) | requests: no, niquests: yes | Yes (asyncio, trio via anyio) | Yes |
 | `verify=False` | **Not supported by design** | Yes | Yes | Yes |
-| Session resumption / 0-RTT | TLS 1.3 PSK resumption, **off by default**; no 0-RTT | Yes (OpenSSL) | Yes (OpenSSL) | Yes |
-| Post-quantum key exchange | X25519MLKEM768 in the Chrome, Firefox and `safari_27` profiles, only with `cryptography` >= 47; not over HTTP/3 | via OpenSSL 3.5+ | via OpenSSL 3.5+ | Yes |
-| Post-quantum signatures (ML-DSA) | `chrome_158` advertises and verifies ML-DSA-44/65/87 (`cryptography` >= 48) | No | No | Advertises (BoringSSL) |
-| Maturity / production use | **Alpha, young; internal review only, no external audit** | Very mature | Mature | Mature |
-| Years of real-world hardening | None | >10 | >5 | Several |
-| Speed | Pure Python: slower on bulk transfers | Fast enough | Fast enough | Fastest |
+| Post-quantum key exchange | X25519MLKEM768 in the current browser profiles (`cryptography` >= 47); with `impersonate=None` as OpenSSL 3.5+ | via OpenSSL 3.5+ | via OpenSSL 3.5+ | Yes |
+| Post-quantum signatures (ML-DSA) | The Chromium profiles advertise and verify ML-DSA-44/65/87 (`cryptography` >= 48) | No | No | Advertises (BoringSSL) |
+| Response cache built in | Yes (RFC 9111) | No | No | No |
+| Maturity / production use | **Alpha, young; internal review only, no external audit** | requests: very mature | httpx: mature | curl_cffi: mature |
+| Years of real-world hardening | None | requests: >10 | httpx: >5 | curl_cffi: several |
+| Speed | Small requests: see [performance](https://bu-ra34.github.io/fasthttpc/performance/); slower than C and Rust clients on large transfers | Fast enough | Fast enough | Fastest |
 
 Choose fasthttpc if you want a dependency-light, readable, inspectable client
 whose TLS fingerprint you can control precisely, or you cannot ship C
@@ -152,7 +160,8 @@ checks, all mandatory:
 | **CertificateVerify** | The peer holds the certificate's **private key** (RFC 8446 section 4.4.3) |
 | **Server Finished** | The handshake transcript was not tampered with (section 4.4.4) |
 
-Trust anchors are the `certifi` bundle plus the system store, or exactly the
+Trust anchors are the `certifi` bundle plus the system store (on Windows and
+macOS too), or exactly the
 PEM file you pass as `verify="ca.pem"` (with `trust_env=True` and `verify=True`,
 the file named by `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE` or `CURL_CA_BUNDLE`
 replaces the default store, as in requests/httpx; verification itself never
@@ -165,10 +174,10 @@ allows CBC, static RSA, SHA-1 signatures and servers without EMS). HTTP/3
 connections are checked by the same certificate validator before any request
 is sent.
 
-`AsyncSession(impersonate=None)` and the DNS-over-HTTPS resolver do not use
-this stack: they use Python's `ssl` module with
-`ssl.create_default_context()`, which also always verifies the certificate
-chain and hostname.
+`impersonate=None` (`Session` and `AsyncSession`) and the DNS-over-HTTPS
+resolver do not use this stack: they use the system's OpenSSL through Python's
+`ssl` module, which also always verifies the certificate chain and hostname. If
+you need no browser fingerprint, prefer `impersonate=None`.
 
 `http://` URLs are sent in plain text (HTTP/1.1, like requests and httpx), so
 nothing about them is authenticated or confidential. A redirect from `https://`
@@ -221,13 +230,12 @@ privately via GitHub security advisories.
   `max_connections` per origin).
 - `Timeout.total` does not bound reading a streamed body after the headers
   arrived (each read there is bounded by `read`).
-- Only 3 browser families are modelled (no separate Edge profile); profiles are
-  snapshots and age. Known per-profile deviations (e.g. no trust-anchor retry,
+- Four browser families are modelled; profiles are snapshots and age. The
+  Android profile is built from Chromium's source and not confirmed by a capture. Known per-profile deviations (e.g. no trust-anchor retry,
   an estimated Firefox ECH GREASE length) are listed in
   [limits](https://bu-ra34.github.io/fasthttpc/limits/).
 - Pure-Python crypto framing is slower than OpenSSL for large bulk transfers.
-- Open findings of the internal review (for example TLS 1.3 cipher suite and
-  ALPN not checked against the offer) are listed in the
+- Open findings of the internal review are listed in the
   [security review](https://bu-ra34.github.io/fasthttpc/security-audit/).
 
 The full list is in the [documentation](https://bu-ra34.github.io/fasthttpc/limits/)

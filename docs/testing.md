@@ -130,7 +130,7 @@ The tests account for that as follows:
 
 How to read failures:
 
-- `Http3ConnectError: ... UDP: bağlantı reddedildi (ICMP port unreachable)` or a
+- `Http3ConnectError: ... UDP: connection refused (ICMP port unreachable)` or a
   handshake timeout in the `test_h3_force_*` tests means UDP/443 is blocked on
   your network; the discovery tests then fail with "fell back to HTTP/2".
   `test_fallback_to_h2_when_h3_unreachable` does not need UDP and should still pass.

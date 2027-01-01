@@ -1,5 +1,24 @@
 # Sync and async usage
 
+## One-off requests
+
+```python
+import fasthttpc
+
+r = fasthttpc.get("https://api.example.com/items", params={"page": 2}, timeout=10)
+fasthttpc.post("https://api.example.com/items", json={"name": "x"})
+
+with fasthttpc.stream("GET", "https://example.com/big.bin") as r:
+    for chunk in r.iter_bytes():
+        ...
+```
+
+`get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request` and
+`stream` take the arguments of `Session.request` plus `impersonate=`, `verify=`,
+`cert=`, `trust_env=`, `retries=` and `http3=`. Every call opens and closes its
+own `Session`, so it pays for a new connection each time and shares no cookies.
+For more than one request to a site, use a `Session`.
+
 ## Synchronous: `Session`
 
 ```python
@@ -16,7 +35,18 @@ with Session(impersonate="chrome_158", timeout=10, retries=3) as s:
 Methods: `get`, `post`, `put`, `patch`, `delete`, `head`, `options` and the
 generic `request(method, url, ...)`. Redirects are followed by default
 (`allow_redirects=False` to disable; `max_redirects=` on the session) and the
-chain is in `r.history`.
+chain is in `r.history`. `r.cookies` is a dict of the cookies that this
+response set; `s.cookies` is the whole jar.
+
+`base_url=` is prepended to relative URLs, as in httpx: the two paths are joined,
+and an absolute URL is used as it is.
+
+```python
+with Session(base_url="https://api.example.com/v2") as s:
+    s.get("items")                       # https://api.example.com/v2/items
+    s.get("/items")                      # the same
+    s.get("https://other.example.com/")  # absolute: base_url is not used
+```
 
 ### Request bodies: `data=`, `json=`, `files=`
 
@@ -191,8 +221,22 @@ asyncio.run(main())
 `AsyncSession` accepts the same options as `Session` (`impersonate`,
 `proxy`/`proxies`, `verify`, `cert`, `auth`, `Timeout`, `Limits`, `http3`,
 `legacy_tls` ...). Its fingerprint (JA3/JA4, HTTP/2 settings) matches the
-synchronous client's. With `impersonate=None` it uses Python's `ssl` module
-and HTTP/1.1 only. It also runs under trio, see [trio](features/trio.md).
+synchronous client's. It also runs under trio, see [trio](features/trio.md).
+
+## Without a browser fingerprint: `impersonate=None`
+
+```python
+with Session(impersonate=None) as s:       # AsyncSession works the same way
+    r = s.get("https://api.example.com/")
+```
+
+Both clients then use the operating system's OpenSSL through Python's `ssl`
+module instead of fasthttpc's own TLS code: TLS 1.2 or newer, HTTP/2 or HTTP/1.1
+through ALPN, `cert=` and `verify="ca.pem"` included. The chain and the hostname
+are always checked. Choose it for ordinary API traffic: the TLS code is the
+widely reviewed one. No browser headers are sent.
+`impersonate="default"` keeps fasthttpc's own TLS stack with a plain ClientHello,
+which is what `Session(impersonate=None)` meant up to 0.8.
 
 Both clients support `stream=True` ([streaming](features/streaming.md)) and
 [auth and hooks](features/auth-hooks.md).
@@ -213,11 +257,34 @@ functions.
 ## WebSocket
 
 ```python
-async with AsyncSession() as s:
-    ws = await s.websocket("wss://echo.example.com/")
-    ...
-    await ws.close()
+from fasthttpc.protocol.websocket import WebSocketFrame
+
+with Session() as s:
+    ws = s.websocket("wss://echo.example.com/")
+    ws.send_text("hello")                 # or send_binary(b"...")
+    print(ws.recv_text())
+    while True:
+        opcode, data = ws.recv()          # one whole message
+        if opcode == WebSocketFrame.OP_CLOSE:
+            break
+    ws.close()
 ```
+
+`AsyncSession` has the same methods with `await`. What the connection does:
+
+- **Whole messages.** Fragmented messages are put together before `recv()`
+  returns them. Pings are answered and pongs are skipped. A close from the server
+  is answered and returned as `OP_CLOSE`. If the connection just ends, `recv()`
+  also returns `(OP_CLOSE, b"")`.
+- **Compression** (`permessage-deflate`, RFC 7692) is offered as browsers do and
+  used only if the server accepts it. `websocket(url, compression=False)` turns
+  the offer off.
+- **Size limit.** A message larger than `max_size` after decompression (64 MiB by
+  default, `None` for no limit) closes the connection with code 1009, so a small
+  compressed message cannot fill the memory.
+- **Errors.** A frame that breaks RFC 6455 closes the connection with the right
+  code and raises `fasthttpc.ProtocolError`. A refused handshake raises
+  `fasthttpc.ConnectError`.
 
 `AsyncSession` supports `ws://` (plain TCP) and `wss://`; `wss://` uses the
 profile's ClientHello with ALPN `http/1.1`, directly or through a proxy.
@@ -258,5 +325,44 @@ with a `Domain` attribute. To refresh it, run `python scripts/update_psl.py` in
 a checkout of the repository (it downloads the list from publicsuffix.org,
 checks its format and rewrites the file), then commit the regenerated file.
 
-Pass `cache=True` (or a `ResponseCache`) to enable a response cache with
-conditional requests.
+### Saving cookies
+
+```python
+s.cookies.save("cookies.txt")        # Netscape format: curl, wget and browser add-ons read it
+s.cookies.load("cookies.txt")        # adds to the jar; expired cookies are skipped
+```
+
+The file holds session keys, so it is written with mode `0600` and in one step.
+`save(path, session_cookies=False)` leaves out cookies without an expiry date. As
+in curl, the expiry of a session cookie is written as `0`. Older versions of
+Python's own `http.cookiejar` take that for an expired cookie; load the file there
+with `ignore_expires=True`.
+
+### Response cache
+
+```python
+s = Session(cache=True)                                  # or cache=ResponseCache(max_size=1000)
+s.get("https://api.example.com/rates").from_cache        # False
+s.get("https://api.example.com/rates").from_cache        # True if the server allowed it
+```
+
+The cache lives in memory, belongs to one session and follows RFC 9111 as a
+private cache. The server decides:
+
+- `Cache-Control: max-age` (or `Expires`): the stored response is returned without
+  a network request until that time is over.
+- `no-cache`, `max-age=0` or an expired entry with an `ETag` or `Last-Modified`:
+  the server is asked with `If-None-Match` / `If-Modified-Since`, and a `304`
+  returns the stored body.
+- `no-store`: never stored.
+- **No lifetime given: never treated as fresh.** fasthttpc does not guess. With a
+  validator it asks each time, without one it does not store. To treat such
+  responses as fresh for some seconds, set `cache_ttl=60` (or
+  `ResponseCache(default_ttl=60)`) yourself.
+- `Vary` is part of the key. A response to one `Authorization` value is never
+  returned for another.
+- A successful POST, PUT, PATCH or DELETE to a URL removes its entry. Requests with
+  `stream=True`, `Range` or your own `If-*` header skip the cache.
+
+A 304 that matches nothing stored, or a network error, never turns into an old
+response: you get the error.

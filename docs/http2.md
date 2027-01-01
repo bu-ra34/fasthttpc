@@ -2,8 +2,9 @@
 
 HTTP/2 is negotiated through ALPN. With `impersonate=`, the ALPN list is the
 profile's (`h2, http/1.1`); if the server picks `h2` you get a real HTTP/2
-connection, otherwise HTTP/1.1. The `default` profile (`impersonate=None`)
-offers only `http/1.1`.
+connection, otherwise HTTP/1.1. The `default` profile
+offers only `http/1.1`. With `impersonate=None` OpenSSL offers `h2, http/1.1` and
+the HTTP/2 connection uses plain settings.
 
 - Multiplexing: on `AsyncSession` concurrent requests share one connection
   (`asyncio.gather`). `Session` runs one request at a time on a connection.
