@@ -50,7 +50,7 @@ pytest        # ağ gerektirmez (canlı testler FASTHTTPC_LIVE=1 olmadan atlanı
 
 | Alan | Destek |
 |---|---|
-| Protokoller | HTTP/1.1 (keep-alive, chunked; düz `http://` dahil), HTTP/2 (akış kontrolü, GOAWAY; eşzamanlı akışlar `AsyncSession`'da), WebSocket (`ws://`, `wss://`; sıkıştırma ve parçalı mesajların birleştirilmesi), HTTP/3 (**deneysel**, isteğe bağlı, aşağıya bakın) |
+| Protokoller | HTTP/1.1 (keep-alive, chunked; düz `http://` dahil), HTTP/2 (akış kontrolü, GOAWAY; eşzamanlı akışlar, `Session`'da iş parçacıklarından da), WebSocket (`ws://`, `wss://`; sıkıştırma ve parçalı mesajların birleştirilmesi), HTTP/3 (**deneysel**, isteğe bağlı, aşağıya bakın) |
 | TLS | `impersonate=None`: sistemin OpenSSL'i (`Session` ve `AsyncSession`, HTTP/2 dahil). Tarayıcı profiliyle: kendi TLS 1.3'ümüz (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072 ve `cryptography` ML-KEM sunuyorsa hibrit post-kuantum X25519MLKEM768) ve TLS 1.2'nin güvenli bir alt kümesi (ECDHE + AEAD, EMS zorunlu). TLS 1.3 PSK oturum devamı var ama varsayılan kapalı; 0-RTT yok |
 | Encrypted Client Hello | `ech="require"` ya da `"prefer"` (varsayılan kapalı): site adını ağdan gizler, anahtarı DNS HTTPS kaydından alır; `"require"` hiçbir zaman açık ada düşmez ([ayrıntı](https://bu-ra34.github.io/fasthttpc/features/ech/)) |
 | Sunucu doğrulaması | Zincir + hostname, CertificateVerify, Finished, hepsi zorunlu; `verify=` ile özel CA bundle. Güven kökü: `certifi` ve sistemin deposu (Linux CA dosyaları, Windows sertifika deposu, macOS anahtar zinciri) |

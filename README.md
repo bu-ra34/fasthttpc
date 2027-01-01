@@ -90,7 +90,7 @@ with Session(transport=transport) as s:
 
 | Area | Support |
 |---|---|
-| Protocols | HTTP/1.1 (keep-alive, chunked; also plain-text `http://`), HTTP/2 (flow control, GOAWAY; concurrent streams on `AsyncSession`), WebSocket (`ws://`, `wss://`, compression, message reassembly), HTTP/3 (**experimental**, opt-in, see below) |
+| Protocols | HTTP/1.1 (keep-alive, chunked; also plain-text `http://`), HTTP/2 (flow control, GOAWAY; concurrent streams, also from threads on `Session`), WebSocket (`ws://`, `wss://`, compression, message reassembly), HTTP/3 (**experimental**, opt-in, see below) |
 | TLS | `impersonate=None`: the system OpenSSL (`Session` and `AsyncSession`, HTTP/2 included). With a browser profile: own TLS 1.3 (HelloRetryRequest; key_share x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048, ffdhe3072, and hybrid post-quantum X25519MLKEM768 when `cryptography` provides ML-KEM) and a safe subset of TLS 1.2 (ECDHE + AEAD, EMS required). TLS 1.3 PSK resumption is implemented but off by default; no 0-RTT |
 | Encrypted Client Hello | `ech="require"` or `"prefer"` (off by default): hides the site name from the network, key from the DNS HTTPS record; `"require"` never falls back to the clear ([details](https://bu-ra34.github.io/fasthttpc/features/ech/)) |
 | Server authentication | Chain + hostname, CertificateVerify, Finished, all mandatory; `verify=` custom CA bundle. Trust store: `certifi` plus the system's (Linux CA files, Windows certificate store, macOS keychain) |

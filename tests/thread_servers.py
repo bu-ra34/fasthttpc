@@ -105,9 +105,12 @@ class _Base:
                 pass
         with self.lock:
             conns = list(self._conns)
+        # Soketi bağlantının kendi iş parçacığı kapatır (_wrap). Buradan close() dosya numarasını
+        # o iş parçacığı hâlâ kullanırken bırakırdı: numara sonraki testin bağlantısına verilince
+        # eski iş parçacığı onun içine yazıyordu ("record type 23 while expecting ServerHello").
         for c in conns:
             try:
-                c.close()
+                socket.socket.shutdown(c, socket.SHUT_RDWR)
             except OSError:
                 pass
         self._tmp.cleanup()
