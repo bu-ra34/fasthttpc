@@ -456,7 +456,7 @@ class AsyncSession:
         # HTTP/1.1 keep-alive havuzu: (host, port, proxy, impersonate-mi) -> boşta bağlantılar.
         # Boştaki bağlantı semaphore slotu TUTMAZ (slot yalnızca kullanımdayken).
         self._idle: dict[_ConnKey, list[_Opened]] = {}
-        # HTTP/3 (opsiyonel, aioquic): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
+        # HTTP/3 (opsiyonel): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
         self._h3: "AsyncHttp3 | None" = None
         from .http3.options import Http3Options
         _h3opts = Http3Options.from_value(http3)
@@ -1463,7 +1463,7 @@ class AsyncSession:
 
         raw_body: Body = req_dict.get("body") or b""
         if isinstance(raw_body, StreamingBody) and self._h3_may_try(u, proxy_cfg):
-            # HTTP/3: akış gövdesi belleğe alınır (aioquic gönderimi zaten tamponlar; h3
+            # HTTP/3: akış gövdesi belleğe alınır (QUIC gönderimi zaten tamponlar; h3
             # denemesi h2/h1'e düşebilir ya da yeni bağlantıda yinelenebilir).
             raw_body = await raw_body.aread()
         if isinstance(raw_body, StreamingBody):

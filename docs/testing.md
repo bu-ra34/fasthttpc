@@ -25,8 +25,10 @@ assert len(transport.requests) == 2
 
 ## Live HTTP/3 tests
 
-The regular test suite is fully offline: HTTP/3 is exercised against a local
-aioquic server on `127.0.0.1`. `tests/live/test_http3_live.py` additionally checks
+The regular test suite is fully offline: HTTP/3 is exercised against local
+servers on `127.0.0.1`: Go's own HTTP/3 server, built from the installed Go (1.27 or
+later) without downloading anything, and aioquic's. Without Go or aioquic those tests
+are skipped. `tests/live/test_http3_live.py` additionally checks
 HTTP/3 against real public servers. These tests are marked `live` and are
 **skipped unless `FASTHTTPC_LIVE=1` is set**, so `pytest -q` and CI never touch
 the network.

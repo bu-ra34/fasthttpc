@@ -1,15 +1,18 @@
-"""HTTP/3 (QUIC) desteği — OPSİYONEL: ``pip install 'fasthttpc[http3]'`` (aioquic).
+"""HTTP/3 (QUIC) desteği.
 
-Çekirdek fasthttpc aioquic'siz import edilebilir; bu paketin aioquic gerektiren modülleri
-(core, sync_client, async_client) yalnızca HTTP/3 kullanılınca yüklenir.
+Güncel tarayıcı profilleri (chrome_158, edge_159, firefox_160, safari_27 ve mobil biçimleri) kendi QUIC
+istemcimizle gider ve ek paket istemez. Yakalaması olmayan profiller aioquic kullanır:
+``pip install 'fasthttpc[http3]'``. Modüller yalnızca HTTP/3 kullanılınca yüklenir.
 """
 from .altsvc import AltSvcCache, AltService, parse_alt_svc
 from .options import Http3Options
 
 
-def available() -> bool:
+def available(impersonate: "str | None" = "chrome_158") -> bool:
+    """Bu profille HTTP/3 kullanılabilir mi (gerekiyorsa aioquic kurulu mu)?"""
+    from .engine import require_engine
     try:
-        import aioquic  # noqa: F401
+        require_engine(impersonate)
     except ImportError:
         return False
     return True

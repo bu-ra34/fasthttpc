@@ -10,7 +10,8 @@ from .._backend import current_backend
 from ..models.headers import Headers
 from ..security.cert_validator import CertificateValidationError
 from .altsvc import AltSvcCache
-from .core import Http3ConnectError, Http3Error, Http3RequestRefused
+from .base import Http3ConnectError, Http3Error, Http3RequestRefused
+from .engine import require_engine
 from .options import Http3Options
 
 # Sunucunun işlemediği istek (GOAWAY, H3_REQUEST_REJECTED) en fazla bu kadar kez YENİ bağlantıda
@@ -27,16 +28,8 @@ def _replayable(body: object) -> bool:
 def _refused_after(e: BaseException, attempts: int) -> Http3RequestRefused:
     return Http3RequestRefused(f"HTTP/3 request was not processed by the server in {attempts} attempts: {e}")
 
-_TRIO_UNSUPPORTED = ("HTTP/3 is not supported under trio (aioquic works only with asyncio); "
+_TRIO_UNSUPPORTED = ("HTTP/3 is not supported under trio (it works only with asyncio); "
                      "use http3=True (falls back to h2/h1) instead of http3='force', or use asyncio.")
-
-
-def require_aioquic() -> None:
-    try:
-        import aioquic  # noqa: F401
-    except ImportError as e:
-        raise ImportError(
-            "HTTP/3 needs 'aioquic': pip install 'fasthttpc[http3]'") from e
 
 
 def convert_response(raw_headers, body: bytes):
@@ -109,7 +102,7 @@ class SyncHttp3:
     bitirince kapatılır; süren bir alışveriş yarıda kesilmez ve ``close()`` beklemez."""
 
     def __init__(self, opts: Http3Options, ca_path, impersonate):
-        require_aioquic()
+        require_engine(impersonate)
         self.state = Http3State(opts)
         self._ca_path, self._impersonate = ca_path, impersonate
         self._conns: dict[tuple, object] = {}
@@ -166,6 +159,8 @@ class SyncHttp3:
                     if attempt < MAX_REFUSED_RETRIES and _replayable(body):
                         continue     # işlenmedi: yeni bağlantıda yeniden dene
                     raise _refused_after(res, attempt + 1) from res
+                if isinstance(res, TimeoutError):
+                    raise res
                 raise (res if isinstance(res, Http3Error) else ConnectionError(f"HTTP/3: {res}")) from None
             return convert_response(*res)
         return None  # pragma: no cover
@@ -193,7 +188,7 @@ class SyncHttp3:
 
 class AsyncHttp3:
     def __init__(self, opts: Http3Options, ca_path, impersonate):
-        require_aioquic()
+        require_engine(impersonate)
         self.state = Http3State(opts)
         self._ca_path, self._impersonate = ca_path, impersonate
         self._conns: dict[tuple, object] = {}
@@ -238,7 +233,7 @@ class AsyncHttp3:
         if target is None:
             return None
         if current_backend() != "asyncio":
-            # aioquic'in G/Ç katmanı asyncio'ya bağlıdır: trio altında h3 YOK. "force" -> açık
+            # HTTP/3 sürücüsü asyncio'ya bağlıdır: trio altında h3 YOK. "force" -> açık
             # hata (RuntimeError yerine); "auto" -> mTLS/proxy durumlarındaki gibi h2/h1'e düş.
             if self.state.force:
                 raise Http3ConnectError(_TRIO_UNSUPPORTED)

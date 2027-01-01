@@ -1,4 +1,4 @@
-"""Senkron HTTP/3 istemcisi: aioquic'in sans-IO çekirdeğini doğrudan UDP soketiyle sürer
+"""Senkron HTTP/3 istemcisi: sans-IO bir çekirdeği (``engine.make_core``) doğrudan UDP soketiyle sürer
 (thread/olay döngüsü yok). Bağlantı başına bir kilit: sync Session thread-safe kalır."""
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import time
 from typing import Optional
 
 from ..security.cert_validator import CertificateValidationError
-from .core import (H3Core, Http3ConnectError, Http3Error, Http3RequestRefused, address_probe_window,
-                   authority_for)
+from .base import Http3ConnectError, Http3Error, address_probe_window, authority_for
+from .engine import Core, make_core
 from .options import Http3Options
 
 
@@ -23,7 +23,7 @@ class SyncH3Connection:
         self._ca_path, self._impersonate = ca_path, impersonate
         self._lock = threading.RLock()
         self._sock: "Optional[socket.socket]" = None
-        self.core: "Optional[H3Core]" = None
+        self.core: "Optional[Core]" = None
         # SyncHttp3 kilidi altında: bu bağlantıyı şu an kullanan iş parçacığı sayısı ve
         # sözlükten çıkarıldı mı (son kullanıcı bitince kapatılır).
         self.users = 0
@@ -119,8 +119,8 @@ class SyncH3Connection:
                 self.close()            # bu denemenin soketi her çıkış yolunda kapanır
 
     def _handshake_on(self, addr, host, port, o, deadline: float, probe: "Optional[float]") -> None:
-        self.core = H3Core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
-                           idle_timeout=o.idle_timeout, clock=time.monotonic)
+        self.core = make_core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
+                              idle_timeout=o.idle_timeout, clock=time.monotonic)
         self._target = addr
         self.core.connect(addr)
         core = self.core
@@ -181,6 +181,10 @@ class SyncH3Connection:
                     out.append(s.error)
                 else:
                     out.append((s.headers, b"".join(s.chunks)))
+            try:
+                self._flush()           # yarıda bırakılan istekler sunucuya bildirilir
+            except Http3Error:
+                pass
             return out
 
     def close(self) -> None:

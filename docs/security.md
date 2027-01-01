@@ -23,8 +23,8 @@ The table describes fasthttpc's own TLS stack. Two paths use OpenSSL through
 Python's `ssl` module instead, with the same trust anchors, which also always
 verifies the chain and hostname: `impersonate=None` (`Session` and `AsyncSession`)
 and the DNS-over-HTTPS resolver. If you need no browser fingerprint, prefer
-`impersonate=None`: OpenSSL is far more widely reviewed than this package. For HTTP/3, fasthttpc runs the same certificate validator on the
-QUIC handshake before any request is sent.
+`impersonate=None`: OpenSSL is far more widely reviewed than this package. HTTP/3 uses the same certificate validator before any request is
+sent; with current browser profiles its QUIC and TLS code is fasthttpc's own, too.
 
 ## Plain `http://`
 

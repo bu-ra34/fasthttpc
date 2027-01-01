@@ -48,11 +48,12 @@
   sent; the HEADERS priority field follows the profile.
 - HTTP/3 is experimental: it is not used through proxies or with `cert=`, is
   not used under trio (`http3=True` falls back, `"force"` raises
-  `Http3ConnectError`), buffers whole response bodies, never uses resumption or
-  0-RTT, and its QUIC TLS handshake is aioquic's (no browser ClientHello). Live
-  tests against public servers (Cloudflare, nginx, Google) run only weekly and
-  on demand in a separate workflow, not on every push or pull request (see
-  [Live HTTP/3 tests](testing.md#live-http3-tests)). See [HTTP/3](features/http3.md).
+  `Http3ConnectError`), buffers whole response bodies and never uses resumption or
+  0-RTT. Current browser profiles use fasthttpc's own QUIC client, which is new and
+  has only been run against local servers; older profiles need aioquic and carry its
+  ClientHello, not a browser's. Live tests against public servers run only weekly and
+  on demand (see [Live HTTP/3 tests](testing.md#live-http3-tests)). See
+  [HTTP/3](features/http3.md).
 
 ## Client
 
@@ -102,7 +103,9 @@ the sources. The table below lists everything known not to match the real browse
 | `safari_27` | Built from the Safari 27.0 capture data; 27.1/27.2 are assumed to have the same network stack (only the User-Agent says 27.2). |
 | `safari_27`, `safari_18` | HPACK: Safari's encoder (CFNetwork) is closed source. A Safari 26.6.1 capture (277-byte HEADERS payload) confirms Huffman coding and that regular headers are added to the dynamic table. Not verified, Chrome's behaviour assumed: Huffman only when shorter, which pseudo-headers are indexed, name references, no never-indexed fields, table size updates. The `Cookie` header is assumed to be sent as one field (not split). |
 | all | HPACK: if a server advertises a `SETTINGS_HEADER_TABLE_SIZE` above 16 MiB, the encoder uses 16 MiB and its table size update says so; Chrome and Firefox would use the advertised value. Real servers advertise 4096 or 65536. |
-| all | HTTP/3 uses aioquic's ClientHello (no browser TLS fingerprint over QUIC); the Chrome QUIC profile does not send the `H3_DATAGRAM` (0x33) setting current Chrome sends. |
+| all current profiles | HTTP/3: no session resumption or 0-RTT, requests add nothing to the QPACK dynamic table, and the connection's later timing (acknowledgments, probes, spin bit, migration) is fasthttpc's own. Firefox's QUIC values come from a single measurement project, and the exact cut of its ClientHello is approximated when the host name lies in the second half. |
+| `chrome_158_android` | HTTP/3: no QUIC capture was found; the desktop values are used. |
+| older profiles | HTTP/3 goes through aioquic: no browser ClientHello over QUIC. |
 
 ## Project
 

@@ -5,7 +5,7 @@
 ```bash
 pip install fasthttpc                  # includes the brotli and zstd decoders
 pip install "fasthttpc[trio]"          # optional: AsyncSession under trio
-pip install "fasthttpc[http3]"         # optional: experimental HTTP/3 (aioquic)
+pip install "fasthttpc[http3]"         # optional: HTTP/3 with older profiles (aioquic)
 pip install "fasthttpc[all]"           # all of the above
 ```
 
