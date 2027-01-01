@@ -32,7 +32,7 @@ import os
 import socket
 import struct
 from dataclasses import dataclass
-from typing import Mapping, Optional, Union
+from typing import Container, Mapping, Optional, Union
 from urllib.parse import unquote, urlsplit
 
 from .._log import get_logger
@@ -130,7 +130,8 @@ def environ_proxies(environ: Optional[Mapping[str, str]] = None) -> Optional[Env
     # (anahtarlar büyük harfle saklanır): env.get("http_proxy") orada HTTP_PROXY'yi
     # döndürür ve CGI'daki httpoxy korumasını delerdi. Anahtar kümesine bakmak,
     # yalnızca gerçekten var olan adı (Windows'ta büyük harfli olanı) bulur.
-    keys = set(env.keys())
+    keys: "Container[str]" = (env if env is os.environ and os.name != "nt"      # her Session'da 200 ad çözülmesin
+                              else set(env.keys()))
 
     def _get(name: str) -> str:
         return (env[name] or "").strip() if name in keys else ""

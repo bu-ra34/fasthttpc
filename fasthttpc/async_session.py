@@ -903,11 +903,12 @@ class AsyncSession:
                 if transport is not None:
                     transport.abort()
             if reusable:
-                self._idle_purge()
                 o.last_used = time.perf_counter()
                 cap = self.limits.max_keepalive_connections
                 if cap is None:
                     cap = self.limits.max_connections
+                if self._idle_count() >= cap:
+                    self._idle_purge()          # yer, süresi dolanlardan açılır (her istek zaten temizler)
                 exp = self.limits.keepalive_expiry
                 if self._idle_count() < cap and not (exp is not None and exp <= 0):
                     self._idle.setdefault(o.key, []).append(o)

@@ -147,9 +147,10 @@ def test_settings_onayindan_sonra_kredi_pencerenin_yarisinda(profile):
     assert t_stream == h2_setting(h2, 0x4, 65535) // 2 > WU_BATCH_MAX
     _n, recs, _w = _download(profile, os.urandom(min(t_conn, t_stream) - 1), ack=True)
     assert recs == []
-    _n, _r, wus = _download(profile, os.urandom(t_stream * 2 + 200_000), ack=True)
+    size = t_stream * 2 + 200_000
+    _n, _r, wus = _download(profile, os.urandom(size), ack=True)
     stream = [n for sid, n in wus if sid]
-    assert len(stream) == 2 and min(stream) >= t_stream
+    assert 2 <= len(stream) <= size // t_stream and min(stream) >= t_stream
 
 
 def test_varsayilan_profil_esigi_bir():

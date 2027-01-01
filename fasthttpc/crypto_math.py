@@ -28,6 +28,20 @@ except ImportError as _import_err:
     ) from _import_err
 
 
+# Tek adımlı hmac.digest, hmac.new(...).digest()'ten birkaç kat hızlıdır ama özet adını ister.
+_HASH_NAMES = {hashlib.sha256: ("sha256", 32), hashlib.sha384: ("sha384", 48)}
+
+
+def _hmac(key: bytes, msg: bytes, hash_alg) -> bytes:
+    known = _HASH_NAMES.get(hash_alg)
+    return hmac.digest(key, msg, known[0]) if known else hmac.new(key, msg, hash_alg).digest()
+
+
+def _hash_len(hash_alg) -> int:
+    known = _HASH_NAMES.get(hash_alg)
+    return known[1] if known else hash_alg().digest_size
+
+
 class FastAESGCM:
     """OpenSSL (AES-NI) tabanlı AES-GCM. encrypt_gcm/decrypt_gcm arayüzü."""
     def __init__(self, key: bytes):
@@ -121,18 +135,18 @@ class PureCryptoEngine:
     def hkdf_extract(cls, salt: bytes, input_key_material: bytes, hash_alg=hashlib.sha256) -> bytes:
         if not salt:
             salt = b"\x00" * hash_alg().digest_size
-        return hmac.new(salt, input_key_material, hash_alg).digest()
+        return _hmac(salt, input_key_material, hash_alg)
 
     @classmethod
     def hkdf_expand(cls, prk: bytes, info: bytes, length: int, hash_alg=hashlib.sha256) -> bytes:
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         if length > 255 * hash_len:
             raise ValueError(f"HKDF-Expand can produce at most {255 * hash_len} bytes.")
         t = b""
         okm = b""
         i = 1
         while len(okm) < length:
-            t = hmac.new(prk, t + info + bytes([i]), hash_alg).digest()
+            t = _hmac(prk, t + info + bytes([i]), hash_alg)
             okm += t
             i += 1
         return okm[:length]
@@ -183,7 +197,7 @@ class PureCryptoEngine:
         Döner: (handshake_secret, c_key, c_iv, s_key, s_iv, c_hts, s_hts)
         s_hts, sunucunun Finished mesajını doğrulamak için gereklidir.
         """
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         empty_hash = hash_alg(b"").digest()
 
         early_secret = cls.hkdf_extract(b"\x00" * hash_len, b"\x00" * hash_len, hash_alg=hash_alg)
@@ -211,7 +225,7 @@ class PureCryptoEngine:
         c_ats/s_ats (application traffic secret) KeyUpdate (RFC 8446 §7.2)
         için saklanmalıdır.
         """
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         empty_hash = hash_alg(b"").digest()
 
         derived_hs = cls.tls13_hkdf_expand_label(

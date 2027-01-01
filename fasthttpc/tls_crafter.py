@@ -1,4 +1,7 @@
+import functools
+import importlib
 import struct
+import sys
 import os
 import threading
 from .fingerprint import get_profile, _random_grease
@@ -77,17 +80,27 @@ def _supported_cert_compression() -> list[int]:
     """Açabildiğimiz sertifika sıkıştırma algoritmaları (zlib=1 her zaman, brotli=2 /
     zstd=3 ilgili paket kuruluysa)."""
     algs = [0x0001]
-    try:
-        import brotli  # noqa: F401
+    if _has_package("brotli"):
         algs.append(0x0002)
-    except ImportError:
-        pass
-    try:
-        import zstandard  # noqa: F401
+    if _has_package("zstandard"):
         algs.append(0x0003)
-    except ImportError:
-        pass
     return algs
+
+
+def _has_package(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return _try_import(name)
+
+
+@functools.lru_cache(maxsize=None)
+def _try_import(name: str) -> bool:
+    """Kurulu olmayan paketi her el sıkışmada yeniden aramak pahalıdır: sonuç saklanır."""
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        return False
+    return True
 
                                      
                              
