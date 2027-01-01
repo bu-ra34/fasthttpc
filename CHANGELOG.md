@@ -27,7 +27,7 @@ WebSocket, Edge / Android / iOS profilleri ve Python 3.14 ile 3.15.
   alt sınıfıdır. Yeni sayfa: docs/errors.md.
 - **`fasthttpc.get()`, `post()` ... `request()`, `stream()`:** tek seferlik istekler.
 - **`base_url=`**, **istek başına `proxy=`**, **`r.cookies`** ve çerezleri Netscape
-  `cookies.txt` biçiminde **`s.cookies.save()` / `load()`** ile saklama (dosya 0600).
+  `cookies.txt` biçiminde **`s.cookie_jar.save()` / `load()`** ile saklama (dosya 0600).
 - **Windows sertifika deposu ve macOS anahtar zinciri** `certifi`'nin yanında güven
   köküdür; depodakilerden sistemin güvenmedikleri alınmaz. Yalnızca taklitlerle sınandı,
   gerçek Windows/macOS makinesinde denenmedi.

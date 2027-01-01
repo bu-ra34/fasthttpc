@@ -328,8 +328,8 @@ checks its format and rewrites the file), then commit the regenerated file.
 ### Saving cookies
 
 ```python
-s.cookies.save("cookies.txt")        # Netscape format: curl, wget and browser add-ons read it
-s.cookies.load("cookies.txt")        # adds to the jar; expired cookies are skipped
+s.cookie_jar.save("cookies.txt")     # Netscape format: curl, wget and browser add-ons read it
+s.cookie_jar.load("cookies.txt")     # adds to the jar; expired cookies are skipped
 ```
 
 The file holds session keys, so it is written with mode `0600` and in one step.
