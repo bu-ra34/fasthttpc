@@ -37,8 +37,10 @@ except ImportError as _e:
 
 
 class CertificateValidationError(Exception):
-    """Sunucu sertifikası doğrulanamadığında fırlatılır (MITM şüphesi dahil)."""
-    pass
+    """Sunucu sertifikası doğrulanamadığında fırlatılır (MITM şüphesi dahil).
+
+    İstekten :class:`~fasthttpc.exceptions.CertificateError` olarak çıkar."""
+    _certificate_failure = True
 
 
 #: TLS alert kodları (RFC 8446 §6).

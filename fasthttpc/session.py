@@ -23,7 +23,7 @@ from typing import (TYPE_CHECKING, Any, Generator, Iterable, Optional, TypedDict
 from .models.urls     import URL
 from .models.headers  import Headers, check_header_field, check_request_line
 from .models.request  import Request
-from .models.response import Response, HTTPStatusError
+from .models.response import Response
 from .transport.connection_pool import DIRECT, POOL_CLOSED_MESSAGE, ConnectionPool
 from .transport.iotimeout       import IOTimeouts, is_attributed, total_timeout_error
 from .transport.plain           import PlainSocket
@@ -50,7 +50,9 @@ from ._log       import get_logger
 from . import _api
 from ._api       import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
                           ParamsArg, ProxyArg, TimeoutArg)
-from ._body      import StreamingBody, UnrewindableBodyError
+from ._body      import StreamingBody
+from .exceptions import (NetworkError, ProtocolError, ProxyError, TLSError, TooManyRedirects,
+                         UnrewindableBodyError, raise_translated, translate)
 from .auth       import resolve_auth, netrc_credentials, BasicAuth
 from .plugins    import Plugin, RetryPlugin, call_sync
 
@@ -195,9 +197,9 @@ class _H1BodyStream:
         except StopIteration:
             self._finish(self._reusable)
             return b""
-        except BaseException:
+        except BaseException as e:
             self._finish(False)
-            raise
+            raise_translated(e)
         self._received += len(chunk)
         return chunk
 
@@ -244,8 +246,8 @@ class _H2BodyStream:
         except BaseException as e:
             self._finish()
             if isinstance(e, (Http2StreamError, Http2ConnectionError)):
-                raise ConnectionError(f"HTTP/2 isteği başarısız: {e}") from e
-            raise
+                raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise_translated(e)
         if not chunk:
             self._finish()
             return b""
@@ -288,7 +290,7 @@ def _no_await(out: Any) -> Any:
     return out
 
 
-class _H2Refused(ConnectionError):
+class _H2Refused(ProtocolError):
     """HTTP/2 isteği sunucu tarafından İŞLENMEDİ (GOAWAY); güvenle yeniden denenebilir."""
 
 
@@ -554,7 +556,7 @@ class Session:
         except Http2RefusedError as e:
             raise _H2Refused(f"HTTP/2 isteği işlenmedi: {e}") from e
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ConnectionError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise ProtocolError(f"HTTP/2 isteği başarısız: {e}") from e
 
         if metrics:
             if req.stream is not None:
@@ -612,7 +614,7 @@ class Session:
         if self._uses_proxy(req.url):
             # UDP bir HTTP proxy'sinden geçemez.
             if h3.state.force:
-                raise ConnectionError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
+                raise ProxyError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
             return None
         t = self._tmo()      # istek düzeyi timeout= dahil
         timeout = t.total if t.total is not None else t.read_timeout
@@ -712,7 +714,7 @@ class Session:
             elif m_type == 21:
                 if msg == b"\x01\x00":  # close_notify
                     return b""
-                raise ConnectionError(f"Sunucudan şifreli TLS alert: {describe_alert(bytes(msg))}")
+                raise TLSError(f"Sunucudan şifreli TLS alert: {describe_alert(bytes(msg))}")
             # m_type == 22 buraya artık gelmez (skip_post_handshake yuttu)
 
 
@@ -837,7 +839,7 @@ class Session:
             try:
                 chunk_size = parse_chunk_size(size_line)
             except ValueError:
-                raise ConnectionError(f"Geçersiz chunk boyutu: {size_line[:20]!r}") from None
+                raise ProtocolError(f"Geçersiz chunk boyutu: {size_line[:20]!r}") from None
 
             if chunk_size == 0:
                 # Trailer satırlarını ve kapanış boş satırını TÜKET; aksi hâlde
@@ -863,7 +865,7 @@ class Session:
             while len(buf) < 2:       # chunk sonu CRLF
                 fill()
             if buf[:2] != b"\r\n":
-                raise ConnectionError("Chunked gövde bozuk: chunk verisinden sonra CRLF yok.")
+                raise ProtocolError("Chunked gövde bozuk: chunk verisinden sonra CRLF yok.")
             del buf[:2]
 
                                                                                
@@ -1100,7 +1102,7 @@ class Session:
                     if sep != -1:
                         break
                     if len(header_acc) > MAX_RESPONSE_HEADER_BYTES:
-                        raise ConnectionError(
+                        raise ProtocolError(
                             f"Yanıt başlık bloğu {MAX_RESPONSE_HEADER_BYTES} baytı aşıyor (CRLFCRLF yok).")
                 header_buf = bytes(header_acc)
 
@@ -1215,6 +1217,7 @@ class Session:
                 if (conn is None and rot_proxy is not None and self._rotator is not None
                         and not isinstance(e, TimeoutError)):
                     self._rotator.mark_failed(rot_proxy)   # proxy'ye bağlanılamadı
+                connecting = conn is None or not conn.tls_established
                 if conn is not None:
                     conn.close()
                     self.pool.release(conn)  # close() semaphore'a dokunmaz
@@ -1235,7 +1238,7 @@ class Session:
                             logger.debug("Bayat bağlantı, yeniden deneniyor (%s)", e)
                             continue
                         _api.not_replayed(e)
-                raise
+                raise_translated(e, connecting)
             except BaseException:
                 # Beklenmeyen hata (encoding, parsing, KeyboardInterrupt vb.) — bağlantıyı havuzda
                 # yarım bırakmamak için kapatıp semaphore'u serbest bırak.
@@ -1245,7 +1248,7 @@ class Session:
                     conn = None
                 raise
 
-        raise ConnectionError("Tüm bağlantı denemeleri başarısız oldu.")
+        raise NetworkError("Tüm bağlantı denemeleri başarısız oldu.")
 
                                                                                 
 
@@ -1299,11 +1302,14 @@ class Session:
             for plugin in self._plugins:
                 resp = call_sync(plugin, "on_response", resp)
             return resp
-        except Exception as e:
+        except Exception as raw:
+            e = translate(raw)
             for plugin in self._plugins:
                 if call_sync(plugin, "on_error", e) is None:
                     return Response(0, body=b"")
-            raise
+            if e is raw:
+                raise
+            raise e
 
     def _send_with_retries(self, method: str, url: "str | URL", **kwargs: Any) -> Response:
         """``self.retries`` politikasına göre ``_send``'i tekrarlar."""
@@ -1502,7 +1508,7 @@ class Session:
                     return resp
 
                 if redirect_count >= self.max_redirects:
-                    raise ConnectionError(f"Maksimum yönlendirme sayısına ulaşıldı ({self.max_redirects}).")
+                    raise TooManyRedirects(f"Maksimum yönlendirme sayısına ulaşıldı ({self.max_redirects}).")
 
                 location = resp.headers.get("location", "")
                 if not location:

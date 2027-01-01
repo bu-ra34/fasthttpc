@@ -26,15 +26,12 @@ import os
 import stat
 from typing import Any, AsyncGenerator, Iterator, Optional
 
+from .exceptions import UnrewindableBodyError
+
 __all__ = ["CHUNK_SIZE", "StreamingBody", "UnrewindableBodyError"]
 
 # Dosyadan tek okumada en çok bayt (transport.iotimeout.SEND_CHUNK ile aynı).
 CHUNK_SIZE = 65536
-
-
-class UnrewindableBodyError(RuntimeError):
-    """Akış gövdesinin yeniden gönderilmesi gerekiyor ama kaynak başa sarılamıyor
-    (üreteç/iterator ya da konumu bilinmeyen dosya zaten okundu)."""
 
 
 def _coerce(chunk: Any) -> bytes:

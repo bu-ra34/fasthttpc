@@ -2,6 +2,8 @@
 from typing import Any
 from urllib.parse import urlparse, urlencode, parse_qs, unquote
 
+from ..exceptions import InvalidURL
+
 class QueryParams:
     """Immutable (değişmez) query parametreleri yönetimi."""
     def __init__(self, query_string: str = ""):
@@ -25,7 +27,7 @@ class URL:
         self.scheme = (parsed.scheme or "https").lower()
 
         if not parsed.hostname:
-            raise ValueError(
+            raise InvalidURL(
                 f"URL bir host içermiyor: {url!r}. Şema dahil mutlak bir URL bekleniyor "
                 f"(örn. 'https://example.com/yol')."
             )
@@ -46,7 +48,7 @@ class URL:
         try:
             self.port = parsed.port or (443 if self.scheme in ("https", "wss") else 80)
         except ValueError as e:
-            raise ValueError(f"URL'de geçersiz port: {url!r}") from e
+            raise InvalidURL(f"URL'de geçersiz port: {url!r}") from e
 
         self.path = parsed.path or "/"
         # Ham query string SAKLANIR. parse_qs -> urlencode turundan geçirmek

@@ -35,6 +35,7 @@ from typing import Any, AsyncIterable, Callable, Optional, Union
 
 from .. import _backend as B
 from .._log import get_logger
+from ..exceptions import ReadTimeout
 from .http2_parser import (
     HPACK_MAX_HEADER_LIST_SIZE,
     FrameFlags,
@@ -202,7 +203,7 @@ class H2StreamHandle:
                     st.activity = False
                     continue
                 self.close_nowait()
-                raise asyncio.TimeoutError(
+                raise ReadTimeout(
                     f"HTTP/2 gövdesi {self.read_timeout} sn içinde gelmedi (stream {st.id}).") from None
 
     def close_nowait(self) -> None:
@@ -816,7 +817,7 @@ class AsyncHttp2Connection:
                 if st.activity:          # son aralıkta veri geldi: hareketsizlik süresi sıfırlanır
                     st.activity = False
                     continue
-                raise asyncio.TimeoutError(
+                raise ReadTimeout(
                     f"HTTP/2 yanıtı {rt} sn içinde gelmedi (stream {st.id}).")
         finally:
             if not st.fut.done():
@@ -879,7 +880,7 @@ class AsyncHttp2Connection:
                 if st.activity:
                     st.activity = False
                     continue
-                raise asyncio.TimeoutError(
+                raise ReadTimeout(
                     f"HTTP/2 yanıtı {rt} sn içinde gelmedi (stream {st.id}).")
         except BaseException:
             handle.close_nowait()

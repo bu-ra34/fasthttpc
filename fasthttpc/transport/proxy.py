@@ -35,16 +35,13 @@ from typing import Mapping, Optional, Union
 from urllib.parse import unquote, urlsplit
 
 from .._log import get_logger
+from ..exceptions import ProxyError
 from .happy_eyeballs import CONNECTION_ATTEMPT_DELAY, create_connection
 from .iotimeout import IOTimeouts, send_all
 
 logger = get_logger("proxy")
 
 _MAX_CONNECT_RESPONSE = 64 * 1024
-
-
-class ProxyError(ConnectionError):
-    """Proxy bağlantısı veya tünel kurulumu başarısız."""
 
 
 @dataclass(frozen=True)

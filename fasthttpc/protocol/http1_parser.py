@@ -7,6 +7,7 @@ Yenilikler:
 """
 from __future__ import annotations
 from typing import NamedTuple
+from ..exceptions import ProtocolError
 from ..models.headers import Headers
 from ..models.response import Response
 from ..buffer import ZeroCopyReader
@@ -81,8 +82,8 @@ class BodyFraming(NamedTuple):
     close: bool = False
 
 
-def _framing_error(msg: str) -> ConnectionError:
-    return ConnectionError(f"Yanıt çerçevelemesi geçersiz: {msg}")
+def _framing_error(msg: str) -> ProtocolError:
+    return ProtocolError(f"Yanıt çerçevelemesi geçersiz: {msg}")
 
 
 def response_framing(method: str, status: int, headers: Headers,
@@ -100,7 +101,7 @@ def response_framing(method: str, status: int, headers: Headers,
       ``Content-Length`` dahil güvenilmez, gövde kapanışa kadar okunur, bağlantı kapatılır.
     * ``Content-Length`` (TE yoksa): virgüllü liste ve tekrarlanan satırlar, hepsi aynı
       geçerli değerse kabul edilir (``5, 5``); farklı değerler ya da geçersiz değer
-      kurtarılamaz çerçeveleme hatasıdır (§6.3 madde 5) -> :class:`ConnectionError`.
+      kurtarılamaz çerçeveleme hatasıdır (§6.3 madde 5) -> :class:`~fasthttpc.exceptions.ProtocolError`.
     * Hiçbiri yoksa gövde kapanışa kadar okunur (§6.3 madde 8).
     """
     if method.upper() == "HEAD" or status in (204, 304) or 100 <= status < 200:
@@ -151,7 +152,7 @@ class HTTP1Parser:
               method: str = "GET") -> Response:
         """Tam bir yanıtı (bellekteki ham baytlar) ayrıştırır. Çerçeveleme
         :func:`response_framing` ile (RFC 9112 §6.3); geçersiz çerçevelemede
-        :class:`ConnectionError`."""
+        :class:`~fasthttpc.exceptions.ProtocolError`."""
         reader = ZeroCopyReader(raw)
 
                                

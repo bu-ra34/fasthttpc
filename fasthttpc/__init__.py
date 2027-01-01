@@ -44,8 +44,13 @@ from .config        import Timeout, Limits
 from .retry         import Retry
 from .transport.mock import MockTransport, BaseTransport
 from .multipart     import encode_multipart
-from .models.response import Response, HTTPStatusError
-from .streaming     import DecodeError, DecompressedSizeError, MissingDecoderError
+from .models.response import Response
+from .exceptions    import (
+    CertificateError, ConnectError, ConnectTimeout, DecodeError, HTTPError, HTTPStatusError,
+    InvalidURL, NetworkError, PoolTimeout, ProtocolError, ProxyError, ReadTimeout, RequestError,
+    TimeoutException, TLSError, TooManyRedirects, TotalTimeout, UnrewindableBodyError, WriteTimeout,
+)
+from .streaming     import DecompressedSizeError, MissingDecoderError
 from .models.request  import Request
 from .models.headers  import Headers
 from .models.urls     import URL
@@ -69,7 +74,6 @@ from .async_session import ProxyRotator
 from .plugins import Plugin, RetryPlugin, LoggingPlugin, RateLimitPlugin
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth
 from ._api import USE_CLIENT_DEFAULT
-from ._body import UnrewindableBodyError
 from .api import delete, get, head, options, patch, post, put, request, stream
 
 __version__ = "0.8.0"
@@ -85,6 +89,22 @@ __all__ = [
     "encode_multipart",
     "Response",
     "HTTPStatusError",
+    "HTTPError",
+    "RequestError",
+    "TimeoutException",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "TotalTimeout",
+    "NetworkError",
+    "ConnectError",
+    "ProxyError",
+    "TLSError",
+    "CertificateError",
+    "ProtocolError",
+    "TooManyRedirects",
+    "InvalidURL",
     "DecodeError",
     "MissingDecoderError",
     "DecompressedSizeError",

@@ -57,15 +57,16 @@ def address_probe_window(remaining: float, addrs_left: int) -> "Optional[float]"
     if addrs_left <= 1:
         return None
     return max(0.0, min(ADDRESS_PROBE_TIMEOUT, remaining / addrs_left))
+from ..exceptions import ConnectError, ProtocolError
 from . import fingerprint as fp
 from .verify import validate_peer_chain
 
 
-class Http3Error(ConnectionError):
+class Http3Error(ProtocolError):
     """HTTP/3 taşıma hatası (ConnectionError alt sınıfı: retry politikasıyla uyumlu)."""
 
 
-class Http3ConnectError(Http3Error):
+class Http3ConnectError(Http3Error, ConnectError):
     """İstek gönderilmeden ÖNCE oluşan hata (el sıkışma/UDP/sertifika): h2'ye düşmek güvenli."""
 
     def __init__(self, message: str, cause: "BaseException | None" = None):

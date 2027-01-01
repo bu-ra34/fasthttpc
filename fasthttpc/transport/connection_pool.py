@@ -41,6 +41,7 @@ from .proxy import (EnvProxies, ProxyConfig, connect_to_proxy, connect_via_proxy
 
 
 from .._log import get_logger
+from ..exceptions import ConnectError, ConnectTimeout, PoolTimeout
 
 if TYPE_CHECKING:
     from ..protocol.http2_parser import Http2Connection
@@ -140,14 +141,14 @@ class HTTPConnection:
         try:
             infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
         except socket.gaierror as e:
-            raise ConnectionError(f"'{host}' adresi çözümlenemedi: {e}") from e
+            raise ConnectError(f"'{host}' adresi çözümlenemedi: {e}") from e
 
         # Happy Eyeballs (RFC 8305): adresler (AAAA + A) sırayla değil yarıştırılır;
         # ör. Windows'ta "localhost" -> ::1 reddi ~2 sn sürer, IPv4 250 ms'de kazanır.
         try:
             raw = connect_infos(infos, timeout, prepare=self._apply_socket_options)
         except PermissionError as e:
-            raise ConnectionError(
+            raise ConnectError(
                 f"'{host}:{port}' adresine bağlanılamadı (İzin reddedildi / Errno 13). "
                 f"Bu genellikle şunlardan kaynaklanır: (1) ağın/güvenlik duvarının giden "
                 f"bağlantıyı engellemesi, (2) sandbox/container ortamının ham soket açmaya "
@@ -155,7 +156,8 @@ class HTTPConnection:
                 f"doğrudan bağlanılmaya çalışılması. Orijinal hata: {e}"
             ) from e
         except OSError as e:
-            raise ConnectionError(f"'{host}:{port}' adresine bağlanılamadı: {e}") from e
+            cls = ConnectTimeout if isinstance(e, TimeoutError) else ConnectError
+            raise cls(f"'{host}:{port}' adresine bağlanılamadı: {e}") from e
         self.socket = raw
         self.is_closed = False
 
@@ -287,7 +289,7 @@ class ConnectionPool:
         else:
             acquired = sem.acquire(blocking=False)
         if not acquired:
-            raise TimeoutError(f"Bağlantı havuzu dolu ({self.max_connections}), zaman aşımı.")
+            raise PoolTimeout(f"Bağlantı havuzu dolu ({self.max_connections}), zaman aşımı.")
 
         now = time.monotonic()
         stale: list[HTTPConnection] = []

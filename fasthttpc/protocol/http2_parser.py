@@ -20,6 +20,7 @@ from enum import IntEnum
 from typing import Iterable, Iterator, Optional, Generator
 
 from .._log import get_logger
+from ..exceptions import ProtocolError
 from ..transport.iotimeout import (IOTimeouts, is_attributed, send_all, total_timeout_error,
                                   write_timeout_error)
 # Content-Encoding açma tek yerde: fasthttpc.streaming (çıktısı sınırlı açıcı, FHC-07).
@@ -1242,12 +1243,12 @@ def _window_update_frame(stream_id: int, increment: int) -> bytes:
 
 
 
-class Http2StreamError(Exception):
+class Http2StreamError(ProtocolError):
     """Tek bir HTTP/2 stream seviyesinde hata (RST_STREAM vb.)."""
     pass
 
 
-class Http2ConnectionError(Exception):
+class Http2ConnectionError(ProtocolError):
     """Bağlantı seviyesinde HTTP/2 hatası (GOAWAY vb.)."""
     pass
 

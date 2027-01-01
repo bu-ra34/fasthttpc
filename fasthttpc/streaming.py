@@ -15,6 +15,7 @@ from types import ModuleType
 from typing import Any, Iterator
 
 from ._log import get_logger
+from .exceptions import DecodeError
 
 logger = get_logger("streaming")
 
@@ -74,10 +75,6 @@ class StreamClosed(RuntimeError):
 
 class ResponseNotRead(RuntimeError):
     """Akış yanıtında gövde henüz okunmadı: ``await r.aread()`` ya da ``iter_*`` kullanın."""
-
-
-class DecodeError(ValueError):
-    """Content-Encoding açılamadı (bozuk sıkıştırılmış veri ya da eksik açıcı)."""
 
 
 class MissingDecoderError(DecodeError):

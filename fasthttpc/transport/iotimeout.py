@@ -19,6 +19,8 @@ import socket
 import time
 from typing import Callable, Optional, Union
 
+from ..exceptions import TotalTimeout, WriteTimeout
+
 __all__ = ["IOTimeouts", "SEND_CHUNK", "TOTAL_TIMEOUT_MESSAGE", "is_attributed", "send_all",
            "total_timeout_error", "write_timeout_error"]
 
@@ -31,30 +33,21 @@ TOTAL_TIMEOUT_MESSAGE = "İstek toplam süre sınırını (Timeout.total) aştı
 
 _Data = Union[bytes, bytearray, memoryview]
 
-# Nedeni belirlenmiş zaman aşımı hatalarına konan öznitelik ("total" | "write"). Bir üst
-# katman bu hatayı yeniden yorumlamaz (ör. gönderim sırasında oluşan yazma hatası).
-_KIND = "fasthttpc_timeout"
-
-
-def _mark(e: TimeoutError, kind: str) -> TimeoutError:
-    setattr(e, _KIND, kind)
-    return e
-
-
 def is_attributed(e: BaseException) -> bool:
-    """Hata nedeni (total/write) zaten belirlenmiş bir zaman aşımı mı?"""
-    return getattr(e, _KIND, None) is not None
+    """Hata nedeni (total/write) zaten belirlenmiş bir zaman aşımı mı? Öyleyse bir üst katman
+    onu yeniden yorumlamaz (ör. okuma sırasında yapılan gönderimin yazma hatası)."""
+    return isinstance(e, (TotalTimeout, WriteTimeout))
 
 
-def total_timeout_error() -> TimeoutError:
-    """``Timeout.total`` aşıldı (``TimeoutError``)."""
-    return _mark(TimeoutError(TOTAL_TIMEOUT_MESSAGE), "total")
+def total_timeout_error() -> TotalTimeout:
+    """``Timeout.total`` aşıldı."""
+    return TotalTimeout(TOTAL_TIMEOUT_MESSAGE)
 
 
-def write_timeout_error(write: Optional[float], what: str = "veri") -> TimeoutError:
-    """``Timeout.write`` aşıldığında yükseltilen hata (``TimeoutError``; async tarafla aynı sınıf)."""
-    return _mark(TimeoutError(
-        f"Yazma zaman aşımı: {what} Timeout.write={write} sn içinde gönderilemedi."), "write")
+def write_timeout_error(write: Optional[float], what: str = "veri") -> WriteTimeout:
+    """``Timeout.write`` aşıldığında yükseltilen hata (async tarafla aynı)."""
+    return WriteTimeout(
+        f"Yazma zaman aşımı: {what} Timeout.write={write} sn içinde gönderilemedi.")
 
 
 class IOTimeouts:

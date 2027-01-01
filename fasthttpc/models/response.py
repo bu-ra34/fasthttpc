@@ -19,6 +19,7 @@ from typing import (
     List, Optional, Protocol, TypeVar,
 )
 from .headers import Headers
+from ..exceptions import HTTPStatusError
 from ..streaming import (
     DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder, LineSplitter, Rechunker, TextRechunker,
     StreamConsumed, StreamClosed, ResponseNotRead,
@@ -87,13 +88,6 @@ class _Elapsed(float):
 
     def total_seconds(self) -> float:
         return float(self)
-
-
-class HTTPStatusError(Exception):
-    """4xx veya 5xx HTTP hatalarında fırlatılır."""
-    def __init__(self, message: str, response: "Response"):
-        super().__init__(message)
-        self.response = response
 
 
 def _reason(status: int) -> str:
