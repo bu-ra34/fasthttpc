@@ -278,6 +278,12 @@ def test_ayni_turda_baslayan_h2_istekleri_tek_gonderimde():
         assert [len(x) for x in s.calls] == [5, 1, 1, 1]
         ids = [int.from_bytes(f[5:9], "big") for call in s.calls for f in call]
         assert ids == [1, 3, 5, 7, 9, 11, 13, 11] or ids == [1, 3, 5, 7, 9, 11, 11, 13]
+        s.calls.clear()                              # uzun sıra parçalanır, ilk istekler sonuncuyu beklemez
+        tasks += [asyncio.ensure_future(c.request("GET", "a", f"/{i}", [])) for i in range(20)]
+        await asyncio.sleep(0.01)
+        assert [len(x) for x in s.calls] == [8, 8, 4]
+        ids = [int.from_bytes(f[5:9], "big") for call in s.calls for f in call]
+        assert ids == list(range(15, 55, 2))
         await c.close()
         res = await asyncio.gather(*tasks, post, last, return_exceptions=True)
         assert all(isinstance(r, Http2ConnectionError) for r in res)

@@ -61,14 +61,16 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
   Öteki profiller eskisi gibi aioquic ister. `fasthttpc.http3.available()` profil alır.
 
 ### Hız
-Yerel sunucuda, 0.8.0'a göre ölçümler docs/performance.md'de.
+Yerel Linux sunucusunda 0.8.0'a göre: ardışık istek yaklaşık üçte bir hızlı; 50 eşzamanlı async
+HTTP/1.1'de 1,7, HTTP/2'de 2 kat; 64 MiB indirme HTTP/1.1'de 1,3, HTTP/2'de 1,6 kat. Koşullar ve
+öbür istemciler docs/performance.md'de.
 - İstek başına Python yükü azaldı: yalın URL'ler, profil başlıkları, başlık sırası, HPACK ve
   Huffman çözümü hazır sonuçları kullanır; kurulu olmayan `brotli`/`zstandard` her el
   sıkışmada yeniden aranmaz.
 - HTTP/2 indirmede WINDOW_UPDATE, karşı taraf SETTINGS'imizi onayladıktan sonra tarayıcıdaki
   gibi pencerenin yarısı tüketilince gider (eskiden 32 KiB'de bir ve her yanıtın sonunda).
 - Büyük gövde bellekte iki kez tutulmaz; TLS kayıtları tampondan kopyalanmadan çözülür.
-- `AsyncSession`: aynı anda başlayan HTTP/2 istekleri tek gönderimde çıkar.
+- `AsyncSession`: aynı anda başlayan HTTP/2 istekleri sekizerli gruplarla tek gönderimde çıkar.
 
 ### Düzeltildi
 - **Kesik sıkıştırılmış gövde sessizce eksik dönüyordu** (gzip, deflate, br, zstd; `get()` ve akış).

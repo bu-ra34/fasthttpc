@@ -112,8 +112,9 @@ FASTHTTPC_BENCH_SRC=/tmp/old python benchmarks/local_bench.py
   a profile and their HTTP/1.1 order are prepared once, and HPACK reuses the
   indexed form of headers that did not change. Huffman decoding works per byte
   instead of per bit. On asyncio, a timer is only created when a write really has
-  to wait, and HTTP/2 requests that start in the same loop turn leave in one
-  `send` (still one TLS record per HEADERS frame).
+  to wait, and HTTP/2 requests that start in the same loop turn leave together, up
+  to 8 per `send` (still one TLS record per HEADERS frame). Collecting all 50 was
+  13 % slower, because the first request waited for the last one.
 - **Handshakes (0.9.0).** HKDF uses one-shot `hmac.digest`, and missing optional
   packages are not searched for again on every handshake.
 
@@ -124,6 +125,62 @@ also checks that `Headers(list)` does not go through the quadratic
 `__setitem__` path.
 
 ## Results
+
+### 0.9.0 against 0.8.0 and other clients
+
+Median of 3 rounds, in alternating order. Node.js 22 server on the same machine,
+TLS 1.3 with certificate verification on, Python 3.13, 4-vCPU VM, client and
+server pinned to different cores. fasthttpc uses its default browser profile.
+**Bold** is the best result in a column.
+
+| Client | Sequential h1 (req/s) | Sequential h2 (req/s) | 50 async h1 (req/s) | 50 async h2 (req/s) | 64 MiB h1 (MiB/s) | 64 MiB h2 (MiB/s) | New connection h1 (ms) |
+|---|---|---|---|---|---|---|---|
+| **fasthttpc 0.9.0** | 2179 | 1537 | 2690 | **4290** | 755 | 458 | 3.3 |
+| fasthttpc 0.8.0 | 1656 | 1155 | 1579 | 2099 | 579 | 289 | 3.5 |
+| primp | **5034** | n/a | 2283 | n/a | 276 | 513 | **2.4** |
+| curl_cffi | 1900 | **1540** | 3339 | 4020 | **864** | **677** | 3.6 |
+| urllib3 | 2107 | no h2 | no async | no async | 665 | no h2 | 3.3 |
+| aiohttp | no sync | no sync | **4114** | no h2 | not run | no h2 | not run |
+| httpx2 | 1551 | 1076 | 884 | 1072 | 341 | 218 | 4.8 |
+| httpx | 1454 | 1027 | 345 | 754 | 343 | 221 | 4.7 |
+| requests | 1201 | no h2 | no async | no async | 399 | no h2 | 3.7 |
+| niquests | 1047 | 917 | 1011 | 1018 | 612 | 347 | 4.8 |
+
+Threads: 32 threads sharing one `Session`.
+
+| Client | h1 (req/s) | h2 (req/s) | h1, 50 ms server delay (req/s) | h2, 50 ms server delay (req/s) |
+|---|---|---|---|---|
+| **fasthttpc 0.9.0** | 2055 | **1795** | 555 | **595** |
+| fasthttpc 0.8.0 | 1514 | 1219 | 548 | 544 |
+| primp | **4864** | n/a | **587** | n/a |
+| urllib3 | 2073 | no h2 | 587 | no h2 |
+| curl_cffi | 870 | 947 | 571 | 563 |
+| httpx2 | 1035 | 809 | 584 | 443 |
+| requests | 974 | no h2 | 569 | no h2 |
+| niquests | 923 | 742 | 564 | 537 |
+| httpx | 829 | 771 | 390 | 431 |
+
+Reading the numbers:
+
+- The spread between rounds was usually 5 to 20 %, and up to 40 % in a few cells
+  (more for httpx with the delayed server). Treat differences below that as a tie. For example,
+  fasthttpc and curl_cffi are tied in both HTTP/2 small-request columns.
+- primp leads the small sequential requests and curl_cffi leads the large
+  downloads. aiohttp is well ahead for concurrent HTTP/1.1.
+- With a 50 ms server delay and 32 threads over HTTP/1.1, fasthttpc is still
+  behind most other clients, by 2 to 6 %.
+- primp failed the HTTP/2 small-request scenarios against this server, so those
+  cells say n/a. wreq, tls-client and httpcloak were not run.
+- The `50 async h2` column comes from a later run of the final code, in which
+  every client was measured again. primp and aiohttp are not in that run.
+- A real network adds latency that hides most of these differences.
+
+On Windows 11 (Intel i5-12500H), 0.9.0 was measured **before** this speed work, as
+the median of 5 rounds with other programs running: sequential h1 / h2 632 / 529
+req/s (curl_cffi 675 / 695, primp 1165 / 1093), 50 async h1 / h2 1043 / 1258 req/s
+(892 / 1569 and 733 / 4212). The final code has not been measured there.
+
+### 0.6.2 against the first round of this work
 
 These were measured on the machine that ran the change: a 4-vCPU Intel Xeon
 @ 2.10 GHz VM, Python 3.13.18, cryptography 50.0.1, AES-128-GCM, 64 MiB
