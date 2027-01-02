@@ -140,6 +140,16 @@ class _H3Server(QuicConnectionProtocol):
             # Yanıtı ver, ardından GOAWAY(id) (varsayılan: sonraki istemci akışı).
             gid = int(path.split("=")[1]) if "=" in path else sid + 4
             self._send_goaway(gid)
+        if path.startswith("/uzunluk"):
+            # /uzunluk?durum=S&cl=N&n=M: content-length N, gövde M bayt (HEAD'de gövdesiz)
+            q = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}
+            n = 0 if method == "HEAD" else int(q["n"])
+            self._http.send_headers(sid, [(b":status", q["durum"].encode()), (b"content-length", q["cl"].encode())],
+                                    end_stream=not n)
+            if n:
+                self._http.send_data(sid, b"x" * n, end_stream=True)
+            self.transmit()
+            return
         if path.startswith("/bomb"):
             # /bomb?enc=gzip|br&n=N: N sıfır baytı sıkıştırılmış (Content-Encoding) gövde
             q = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}

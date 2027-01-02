@@ -4,10 +4,16 @@ fasthttpc — Pure-Python HTTP istemcisi (deneysel / alpha)
 Kendi TLS 1.3 / TLS 1.2 yığını, Chrome/Firefox/Safari TLS ve HTTP/2 parmak
 izi taklidi, HTTP/2, senkron ``Session`` ve async ``AsyncSession`` (asyncio
 veya ``fasthttpc[trio]`` ile trio), akış, auth/hook'lar, mTLS, connection pool
-ve plugin sistemi içerir. HTTP/3 deneyseldir ve isteğe bağlıdır
-(``fasthttpc[http3]``, varsayılan kapalı). ``verify=False`` desteklenmez.
+ve plugin sistemi içerir. HTTP/3 deneyseldir ve varsayılan
+kapalıdır (eski profiller için ``fasthttpc[http3]``). ``verify=False`` desteklenmez.
 
 Hızlı başlangıç::
+
+    import fasthttpc
+
+    r = fasthttpc.get("https://httpbin.org/get")
+
+Oturumla (aynı siteye birden çok istekte çok daha hızlı)::
 
     from fasthttpc import Session, Timeout
 
@@ -38,8 +44,16 @@ from .config        import Timeout, Limits
 from .retry         import Retry
 from .transport.mock import MockTransport, BaseTransport
 from .multipart     import encode_multipart
-from .models.response import Response, HTTPStatusError
-from .streaming     import DecodeError, DecompressedSizeError, MissingDecoderError
+from .models.response import Response
+from .sse import ServerSentEvent
+from .profile_check import ProfileStatus, check_profiles
+from .exceptions    import (
+    CertificateError, ConnectError, ConnectTimeout, DecodeError, ECHError, HTTPError, HTTPStatusError,
+    InvalidURL, NetworkError, PoolTimeout, ProtocolError, ProxyError, ReadTimeout, RequestError,
+    TimeoutException, TLSError, TooManyRedirects, TotalTimeout, UnrewindableBodyError, WriteTimeout,
+)
+from .security.ech  import ECH
+from .streaming     import DecompressedSizeError, MissingDecoderError
 from .models.request  import Request
 from .models.headers  import Headers
 from .models.urls     import URL
@@ -63,9 +77,9 @@ from .async_session import ProxyRotator
 from .plugins import Plugin, RetryPlugin, LoggingPlugin, RateLimitPlugin
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth
 from ._api import USE_CLIENT_DEFAULT
-from ._body import UnrewindableBodyError
+from .api import delete, get, head, options, patch, post, put, request, stream
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 __author__  = "Buğra"
 __all__ = [
     "Session",
@@ -77,7 +91,26 @@ __all__ = [
     "BaseTransport",
     "encode_multipart",
     "Response",
+    "ServerSentEvent",
     "HTTPStatusError",
+    "HTTPError",
+    "RequestError",
+    "TimeoutException",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "TotalTimeout",
+    "NetworkError",
+    "ConnectError",
+    "ProxyError",
+    "TLSError",
+    "CertificateError",
+    "ECH",
+    "ECHError",
+    "ProtocolError",
+    "TooManyRedirects",
+    "InvalidURL",
     "DecodeError",
     "MissingDecoderError",
     "DecompressedSizeError",
@@ -91,6 +124,8 @@ __all__ = [
     "enable_debug_logging",
     "get_profile",
     "available_profiles",
+    "check_profiles",
+    "ProfileStatus",
     "ja3_from_client_hello",
     "ja3_for_profile",
     "RequestMetrics",
@@ -108,4 +143,13 @@ __all__ = [
     "DigestAuth",
     "USE_CLIENT_DEFAULT",
     "UnrewindableBodyError",
+    "request",
+    "stream",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
 ]

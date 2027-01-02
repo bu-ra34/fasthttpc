@@ -38,13 +38,15 @@ def test_akis_bozuk_gzip_ham_chunk_doner_ve_loglanir(caplog):
     d = StreamingDecompressor("gzip")
     with caplog.at_level(logging.WARNING, logger="fasthttpc"):
         assert d.decompress(b"gzip-degil") == b"gzip-degil"
-    assert any("açılamadı" in r.message for r in caplog.records)
+    assert any("Could not decode" in r.message for r in caplog.records)
 
 
 def test_akis_beklenmeyen_hata_yukselir(monkeypatch):
     from fasthttpc import streaming
 
     class Patlak:
+        eof, unused_data = False, b""
+
         def decompress(self, chunk, max_length=0):
             raise RuntimeError("beklenmeyen")
 

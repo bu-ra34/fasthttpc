@@ -39,7 +39,7 @@ def test_session_id_echo_uyusmazsa_reddedilir():
 
 
 def test_tekrarlanan_extension_reddedilir():
-    with pytest.raises(TLSProtocolError, match="tekrarlandı"):
+    with pytest.raises(TLSProtocolError, match="repeated extension"):
         parse_server_hello(server_hello(SID, PUB, extra_exts=ext(43, b"\x03\x04")), SID)
 
 
@@ -176,7 +176,7 @@ def test_negotiate_session_id_uyusmazligi(no_pki):
 
 
 def test_negotiate_tekrar_extension(no_pki):
-    with pytest.raises(TLSProtocolError, match="tekrarlandı"):
+    with pytest.raises(TLSProtocolError, match="repeated extension"):
         _negotiate(FakeTLSServer(sh_extra_exts=ext(51, b"\x00\x1d\x00\x01\x00")))
 
 
@@ -190,7 +190,7 @@ def test_negotiate_tekrar_extension(no_pki):
     ([("hs", 8), ("hs", 11), ("hs", 15), ("hs", 4), ("hs", 20)], "NewSessionTicket"),
     ([("hs", 8), ("raw", 23, b"GET"), ("hs", 11), ("hs", 15), ("hs", 20)], "content_type=23"),
     ([("hs", 8), ("hs", 11), ("hs", 13), ("hs", 15), ("hs", 20)], "CertificateRequest"),
-    ([("hs", 8), ("hs", 11), ("hs", 15), ("record", [("hs", 20), ("hs", 4)])], "Finished sonrasında"),
+    ([("hs", 8), ("hs", 11), ("hs", 15), ("record", [("hs", 20), ("hs", 4)])], "after Finished"),
 ])
 def test_negotiate_sira_disi_mesajlar(no_pki, flight, needle):
     with pytest.raises(TLSProtocolError, match="unexpected_message") as ei:
@@ -258,7 +258,7 @@ def test_senkron_ikinci_ccs_reddedilir(no_pki):
         j = 5 + sh_len + len(CCS_REC)              # ServerHello + uyumluluk CCS'i
         return out[:j] + CCS_REC + out[j:]
     srv._on_client_hello = iki_ccs
-    with pytest.raises(TLSProtocolError, match="unexpected_message: ikinci change_cipher_spec"):
+    with pytest.raises(TLSProtocolError, match="unexpected_message: second change_cipher_spec"):
         _negotiate(srv)
 
 
@@ -267,36 +267,36 @@ def test_senkron_ccs_handshake_parcalari_arasinda_reddedilir(no_pki):
     flight = [("hs", 8), ("raw", 22, msg[:10]), ("raw", 22, msg[10:]), ("hs", 15), ("hs", 20)]
     srv = FakeTLSServer(flight=flight)
     # Kayıtlar: ServerHello, EE, Cert[:10], Cert[10:] ... -> CCS'i Cert parçaları arasına koy.
-    with pytest.raises(TLSProtocolError, match="unexpected_message: change_cipher_spec, bölünmüş"):
+    with pytest.raises(TLSProtocolError, match="unexpected_message: change_cipher_spec between the fragments"):
         _negotiate(_ccs_yerlestir(srv, 3))
 
 
 def test_senkron_el_sikisma_sonrasi_ccs_reddedilir(no_pki):
     srv = FakeTLSServer(after_finished=CCS_REC)
     es, _ = _negotiate(srv)
-    with pytest.raises(TLSProtocolError, match="unexpected_message: el sıkışma bittikten sonra"):
+    with pytest.raises(TLSProtocolError, match="unexpected_message: change_cipher_spec record after the end of the handshake"):
         es.recv_record()
 
 
 def test_senkron_ikinci_server_hello_tipi_ve_boyutu():
     """HRR sonrası 2. ServerHello: tip uzunluktan önce, uzunluk gövdeden önce denetlenir."""
-    with pytest.raises(TLSProtocolError, match=r"unexpected_message: 2. ServerHello \(2\) beklenirken"):
-        ta._recv_handshake_message(FakeSocket(plain_records(b"\x08\xff\xff\xff")), "2. ServerHello",
+    with pytest.raises(TLSProtocolError, match=r"unexpected_message: .*while expecting second ServerHello \(2\)"):
+        ta._recv_handshake_message(FakeSocket(plain_records(b"\x08\xff\xff\xff")), "second ServerHello",
                                    expect_type=2)
-    with pytest.raises(TLSProtocolError, match="decode_error: 2. ServerHello makul boyutu"):
-        ta._recv_handshake_message(FakeSocket(plain_records(b"\x02\xff\xff\xff")), "2. ServerHello",
+    with pytest.raises(TLSProtocolError, match="decode_error: second ServerHello is unreasonably large"):
+        ta._recv_handshake_message(FakeSocket(plain_records(b"\x02\xff\xff\xff")), "second ServerHello",
                                    expect_type=2)
     # HRR'den önce görülmüş CCS ile birlikte ikinci CCS reddedilir (el sıkışma boyunca tek CCS).
     st = {"ccs_seen": True}
-    with pytest.raises(TLSProtocolError, match="ikinci change_cipher_spec"):
+    with pytest.raises(TLSProtocolError, match="second change_cipher_spec"):
         ta._recv_handshake_message(FakeSocket(CCS_REC + plain_records(server_hello(SID, PUB))),
-                                   "2. ServerHello", st, expect_type=2)
+                                   "second ServerHello", st, expect_type=2)
 
 
 def test_downgrd_isareti_mesajda():
     rnd = os.urandom(24) + b"DOWNGRD\x01"
     body = b"\x03\x03" + rnd + b"\x20" + SID + b"\xc0\x2f\x00" + struct.pack("!H", 0)
-    with pytest.raises(TLSProtocolError, match="downgrade saldırısı"):
+    with pytest.raises(TLSProtocolError, match="downgrade attack"):
         parse_server_hello(hs(2, body), SID)
 
 

@@ -105,9 +105,12 @@ class _Base:
                 pass
         with self.lock:
             conns = list(self._conns)
+        # Soketi bağlantının kendi iş parçacığı kapatır (_wrap). Buradan close() dosya numarasını
+        # o iş parçacığı hâlâ kullanırken bırakırdı: numara sonraki testin bağlantısına verilince
+        # eski iş parçacığı onun içine yazıyordu ("record type 23 while expecting ServerHello").
         for c in conns:
             try:
-                c.close()
+                socket.socket.shutdown(c, socket.SHUT_RDWR)
             except OSError:
                 pass
         self._tmp.cleanup()
@@ -136,32 +139,53 @@ class H2ThreadServer(_Base):
         conn.increment_flow_control_window(2 ** 30)
         s.sendall(conn.data_to_send())
         streams: dict[int, dict] = {}
+        wire = threading.Lock()           # conn ve sendall: gecikmeli yanıtlar başka iş parçacığında
         while not self._stop.is_set():
             data = s.recv(65536)
             if not data:
                 return
-            for ev in conn.receive_data(data):
-                if isinstance(ev, h2.events.RequestReceived):
-                    hdrs = {(k.decode() if isinstance(k, bytes) else k):
-                            (v.decode() if isinstance(v, bytes) else v) for k, v in ev.headers}
-                    streams[ev.stream_id] = {"h": hdrs, "body": bytearray()}
-                    with self.lock:
-                        self.max_streams_per_conn = max(self.max_streams_per_conn, len(streams))
-                elif isinstance(ev, h2.events.DataReceived):
-                    if ev.stream_id in streams:
-                        streams[ev.stream_id]["body"] += ev.data
-                    conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-                elif isinstance(ev, h2.events.StreamEnded):
-                    req = streams.pop(ev.stream_id, None)
-                    if req is not None:
-                        self._respond(conn, ev.stream_id, req)
-                elif isinstance(ev, h2.events.StreamReset):
-                    streams.pop(ev.stream_id, None)
-                elif isinstance(ev, h2.events.ConnectionTerminated):
+            with wire:
+                if self._events(s, conn, conn.receive_data(data), streams, wire):
                     return
-            out = conn.data_to_send()
-            if out:
-                s.sendall(out)
+                out = conn.data_to_send()
+                if out:
+                    s.sendall(out)
+
+    def _events(self, s, conn, events, streams, wire) -> bool:
+        import h2.events
+        for ev in events:
+            if isinstance(ev, h2.events.RequestReceived):
+                hdrs = {(k.decode() if isinstance(k, bytes) else k):
+                        (v.decode() if isinstance(v, bytes) else v) for k, v in ev.headers}
+                streams[ev.stream_id] = {"h": hdrs, "body": bytearray()}
+                with self.lock:
+                    self.max_streams_per_conn = max(self.max_streams_per_conn, len(streams))
+            elif isinstance(ev, h2.events.DataReceived):
+                if ev.stream_id in streams:
+                    streams[ev.stream_id]["body"] += ev.data
+                conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+            elif isinstance(ev, h2.events.StreamEnded):
+                req = streams.pop(ev.stream_id, None)
+                if req is not None and "/sleep" in req["h"].get(":path", ""):
+                    threading.Thread(target=self._later, args=(s, conn, ev.stream_id, req, wire),
+                                     daemon=True).start()
+                elif req is not None:
+                    self._respond(conn, ev.stream_id, req)
+            elif isinstance(ev, h2.events.StreamReset):
+                streams.pop(ev.stream_id, None)
+            elif isinstance(ev, h2.events.ConnectionTerminated):
+                return True
+        return False
+
+    def _later(self, s, conn, sid: int, req: dict, wire) -> None:
+        q = parse_qs(urlsplit(req["h"].get(":path", "/")).query)
+        time.sleep(float(q.get("d", ["1"])[0]))
+        try:
+            with wire:
+                self._respond(conn, sid, req)
+                s.sendall(conn.data_to_send())
+        except Exception:  # noqa: BLE001 - istemci bu arada vazgeçmiş (RST) ya da bağlantı kapanmış
+            pass
 
     def _respond(self, conn, sid: int, req: dict) -> None:
         with self.lock:
@@ -175,8 +199,6 @@ class H2ThreadServer(_Base):
             body += bytes(req["body"])
         elif u.path == "/setcookie":
             extra.append(("set-cookie", f"c{i}=v{i}; Path=/"))
-        elif u.path == "/sleep":
-            time.sleep(float(q.get("d", "1")))
         conn.send_headers(sid, [(":status", "200"), ("content-length", str(len(body))),
                                 ("x-id", i)] + extra, end_stream=not body)
         if body:

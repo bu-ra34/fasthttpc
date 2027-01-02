@@ -260,6 +260,9 @@ class RawH2Conn:
     def data(self, sid, body, end=False):
         return self.frame(FrameType.DATA, 0x1 if end else 0, sid, body)
 
+    def trailers(self, sid, headers):
+        return self.frame(FrameType.HEADERS, 0x5, sid, self.encoder.encode(list(headers)))
+
     def respond(self, sid, status=200, headers=(), body=b""):
         out = self.response_headers(sid, status, headers, end=not body)
         if body:

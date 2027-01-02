@@ -33,7 +33,7 @@ from ._log import get_logger
 
 logger = get_logger("backend")
 
-_TRIO_HINT = ("trio altında fasthttpc için 'anyio' ve 'trio' gerekir: pip install 'fasthttpc[trio]'")
+_TRIO_HINT = ("fasthttpc needs 'anyio' and 'trio' to run under trio: pip install 'fasthttpc[trio]'")
 
 
 # --------------------------------------------------------------- arka uç tespiti
@@ -113,6 +113,42 @@ async def wait_for(aw: Awaitable, timeout: Optional[float]) -> Any:
         raise asyncio.TimeoutError(*e.args) from None
 
 
+class _Started:
+    """İlk adımı atılmış coroutine'in kalanı (``first``: o adımda beklemeye verdiği nesne)."""
+
+    def __init__(self, coro: Any, first: Any):
+        self._coro, self._first = coro, first
+
+    def __await__(self):
+        coro, pending = self._coro, self._first
+        while True:
+            try:
+                sent = yield pending
+            except GeneratorExit:
+                coro.close()
+                raise
+            except BaseException as e:  # noqa: BLE001 - iptal dahil her şey içeriye iletilir
+                step, arg = coro.throw, e
+            else:
+                step, arg = coro.send, sent
+            try:
+                pending = step(arg)
+            except StopIteration as done:
+                return done.value
+
+
+async def wait_ready(coro: Any, timeout: Optional[float]) -> Any:
+    """:func:`wait_for`, çoğu kez hiç beklemeden biten coroutine için (ör. tamponu dolmamış
+    bağlantıda ``drain``): zamanlayıcı ancak gerçekten beklenecekse kurulur."""
+    if _is_trio():
+        return await wait_for(coro, timeout)
+    try:
+        first = coro.send(None)
+    except StopIteration as done:
+        return done.value
+    return await wait_for(_Started(coro, first), timeout)
+
+
 # --------------------------------------------------------------------- ilkeller
 def Lock() -> "AbstractAsyncContextManager[Any]":
     """asyncio.Lock ya da (trio altında) anyio.Lock; ikisi de ``async with`` ile kullanılır."""
@@ -145,13 +181,13 @@ class TrioFuture:
 
     def set_result(self, value: Any) -> None:
         if self.done():
-            raise asyncio.InvalidStateError("Future zaten tamamlandı")
+            raise asyncio.InvalidStateError("Future is already done")
         self._result = value
         self._event.set()
 
     def set_exception(self, exc: BaseException) -> None:
         if self.done():
-            raise asyncio.InvalidStateError("Future zaten tamamlandı")
+            raise asyncio.InvalidStateError("Future is already done")
         self._exc = exc
         self._event.set()
 
@@ -164,7 +200,7 @@ class TrioFuture:
 
     def result(self) -> Any:
         if not self.done():
-            raise asyncio.InvalidStateError("Sonuç henüz hazır değil")
+            raise asyncio.InvalidStateError("Result is not ready yet")
         if self._cancelled:
             raise asyncio.CancelledError()
         if self._exc is not None:
@@ -173,7 +209,7 @@ class TrioFuture:
 
     def exception(self) -> Optional[BaseException]:
         if not self.done():
-            raise asyncio.InvalidStateError("İstisna henüz hazır değil")
+            raise asyncio.InvalidStateError("Exception is not ready yet")
         if self._cancelled:
             raise asyncio.CancelledError()
         return self._exc
@@ -197,8 +233,25 @@ async def wait_future(fut, timeout: Optional[float]) -> bool:
     """``fut`` tamamlanana ya da ``timeout`` dolana kadar bekler (zaman aşımı
     istisna ATMAZ); tamamlandıysa True."""
     if not _is_trio():
-        done, _ = await asyncio.wait({fut}, timeout=timeout)
-        return bool(done)
+        if fut.done():
+            return True
+        # asyncio.wait({fut}, timeout) ile aynı: görev iptal edilirse ``fut`` iptal OLMAZ.
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def wake(*_: Any) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        timer = None if timeout is None else loop.call_later(timeout, wake)
+        fut.add_done_callback(wake)
+        try:
+            await waiter
+        finally:
+            if timer is not None:
+                timer.cancel()
+            fut.remove_done_callback(wake)
+        return bool(fut.done())
     if fut.done():
         return True
     anyio = _anyio()
@@ -284,7 +337,7 @@ def spawn(coro, name: Optional[str] = None):
             with t._scope:
                 await coro
         except Exception as e:  # noqa: BLE001
-            logger.debug("arka plan görevi hata verdi: %r", e)
+            logger.debug("background task failed: %r", e)
         finally:
             t._done.set()
             cbs, t._cbs = t._cbs, []
@@ -333,7 +386,7 @@ async def run_in_thread(func: Callable, *args) -> Any:
 
 def _retrieve(t: "asyncio.Future") -> None:
     if not t.cancelled() and t.exception() is not None:
-        logger.debug("wait_closed hatası yok sayıldı: %r", t.exception())
+        logger.debug("wait_closed error ignored: %r", t.exception())
 
 
 async def wait_closed(w) -> None:
@@ -351,6 +404,22 @@ async def wait_closed(w) -> None:
     inner = asyncio.ensure_future(w.wait_closed())
     inner.add_done_callback(_retrieve)
     await asyncio.shield(inner)
+
+
+def tcp_under_tls(w: Any) -> Any:
+    """asyncio'nun TLS taşımasının altındaki TCP taşıması; TLS yoksa ``None``."""
+    t = getattr(getattr(w, "writer", w), "transport", None)
+    return getattr(getattr(t, "_ssl_protocol", None), "_transport", None)
+
+
+def drop(w: Any, tcp: Any = None) -> None:
+    """El sıkışması başarısız bağlantıyı bırakır (beklenmez). TLS taşımada ``close()`` karşı tarafın
+    close_notify'ını bekler, olay döngüsü önce biterse soket açık kalırdı: orada TCP hemen kesilir.
+    ``tcp``: :func:`tcp_under_tls`'in önceden alınmış sonucu (başarısız ``start_tls`` onu koparır)."""
+    tcp = tcp or tcp_under_tls(w)
+    w.close()
+    if tcp is not None:
+        tcp.abort()
 
 
 async def close_streams(writers: list, timeout: float) -> None:
@@ -380,14 +449,14 @@ async def close_streams(writers: list, timeout: float) -> None:
             if transport is not None:
                 transport.abort()       # TCP'yi şimdi bırak
         elif not t.cancelled() and t.exception() is not None:
-            logger.debug("wait_closed hatası yok sayıldı: %s", t.exception())
+            logger.debug("wait_closed error ignored: %s", t.exception())
 
 
 async def _quiet_wait_closed(w) -> None:
     try:
         await wait_closed(w)
     except Exception as e:  # noqa: BLE001
-        logger.debug("wait_closed hatası yok sayıldı: %s", e)
+        logger.debug("wait_closed error ignored: %s", e)
 
 
 # -------------------------------------------------------------------- bağlantılar
@@ -456,7 +525,7 @@ class AnyioStream:
             return False
         except anyio.BrokenResourceError as e:
             self._eof = True
-            raise ConnectionResetError(f"Bağlantı koptu: {e}") from e
+            raise ConnectionResetError(f"Connection lost: {e}") from e
         self._rbuf += data
         return True
 
@@ -492,12 +561,12 @@ class AnyioStream:
             if i != -1:
                 end = i + len(sep)
                 if end > self._LIMIT:
-                    raise asyncio.LimitOverrunError("Ayraç sınırdan sonra bulundu", end)
+                    raise asyncio.LimitOverrunError("Separator is found, but chunk is longer than limit", end)
                 out = bytes(self._rbuf[:end])
                 del self._rbuf[:end]
                 return out
             if len(self._rbuf) > self._LIMIT:
-                raise asyncio.LimitOverrunError("Ayraç sınır içinde bulunamadı", len(self._rbuf))
+                raise asyncio.LimitOverrunError("Separator is not found, and chunk exceed the limit", len(self._rbuf))
             start = max(0, len(self._rbuf) - len(sep) + 1)
             if not await self._fill():
                 partial = bytes(self._rbuf)
@@ -535,11 +604,11 @@ class AnyioStream:
                 self._wbuf.clear()
                 await self._s.send(data)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError) as e:
-            self._err = ConnectionResetError(f"Bağlantı koptu: {e}")
+            self._err = ConnectionResetError(f"Connection lost: {e}")
         except OSError as e:
             self._err = e
         except Exception as e:  # noqa: BLE001
-            self._err = ConnectionResetError(f"Gönderim hatası: {e!r}")
+            self._err = ConnectionResetError(f"Send failed: {e!r}")
         finally:
             self._flusher = None
 
@@ -574,7 +643,7 @@ class AnyioStream:
         try:
             await self._s.send_eof()
         except Exception as e:  # noqa: BLE001
-            logger.debug("send_eof hatası yok sayıldı: %s", e)
+            logger.debug("send_eof error ignored: %s", e)
 
     # ----------------------------------------------------------------- kapanış
     def is_closing(self) -> bool:
@@ -603,7 +672,7 @@ class AnyioStream:
                         await f.wait()
                 await self._s.aclose()
         except Exception as e:  # noqa: BLE001
-            logger.debug("akış kapatma hatası: %s", e)
+            logger.debug("stream close error: %s", e)
         finally:
             self._eof = True
             self._closed_evt.set()
@@ -630,6 +699,9 @@ class AnyioStream:
                 return tuple(addr)[:2] if isinstance(addr, tuple) else addr
             if name == "sockname":
                 return self._s.extra(anyio.abc.SocketAttribute.local_address)
+            if name == "ssl_object":
+                from anyio.streams.tls import TLSAttribute
+                return self._s.extra(TLSAttribute.ssl_object, None)
             if name == "alpn":
                 from anyio.streams.tls import TLSAttribute
                 return self._s.extra(TLSAttribute.alpn_protocol, None)

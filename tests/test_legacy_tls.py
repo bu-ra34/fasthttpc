@@ -472,7 +472,7 @@ def test_legacy_sha1_ske_yalnizca_legacyde(fpki, tmp_path, suite, key):
 
 
 def test_legacy_sha1_ske_gecersiz_imza_yine_reddedilir(fpki, tmp_path):
-    with pytest.raises(ConnectionError, match="GEÇERSİZ|imza"):
+    with pytest.raises(ConnectionError, match="INVALID|signature"):
         _fake_connect(fpki, tmp_path, {"sha1_sig", "bad_ske_sig"}, True)
 
 
@@ -487,7 +487,7 @@ def test_legacy_ems_reneg_sahte_sunucu(fpki, tmp_path):
 
 @pytest.mark.parametrize("tamper,pat", [
     ({"bad_finished"}, "Finished"),
-    ({"bad_cert_host"}, "sertifika"),
+    ({"bad_cert_host"}, "certificate"),
     ({"out_of_order"}, "unexpected_message|beklenmeyen"),
     ({"tls13_suite"}, "TLS 1.3"),
     ({"extra_ext"}, "extension"),

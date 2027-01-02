@@ -19,4 +19,4 @@ class TLSAlertError(TLSError):
     def __init__(self, level: int, description: int, msg: str = ""):
         self.level = level
         self.description = description
-        super().__init__(msg or f"Sunucudan TLS alert alındı (level={level}, description={description})")
+        super().__init__(msg or f"TLS alert received from the server (level={level}, description={description})")

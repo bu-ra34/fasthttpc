@@ -7,13 +7,17 @@ TLS'i göremez/değiştiremez ve sertifika doğrulaması hedef host'a karşı ya
 
 Desteklenen proxy URL'leri:
   http://[user:pass@]host[:port]     — HTTP CONNECT (Proxy-Authorization: Basic)
+  https://[user:pass@]host[:port]    — aynısı, proxy'nin kendisine TLS ile bağlanılır
   socks5://[user:pass@]host[:port]   — SOCKS5 (RFC 1928), no-auth veya
   socks5h://...                        kullanıcı/parola (RFC 1929)
 
 SOCKS5'te hedef adı her zaman DOMAIN (ATYP=3) olarak gönderilir, yani DNS
 çözümlemesi proxy tarafında yapılır (yerel DNS sızıntısı olmaz). Hedef bir IP
-literal'i ise ATYP=1/4 kullanılır. TLS ile proxy'ye bağlanma (https://proxy)
-desteklenmez.
+literal'i ise ATYP=1/4 kullanılır.
+
+``https://`` proxy'sine TLS'i sistem OpenSSL'i kurar (curl'deki gibi tarayıcı parmak izi
+yoktur): sertifika ve ad, oturumun ``verify`` kökleriyle PROXY'nin adına karşı doğrulanır,
+istemci sertifikası (``cert=``) proxy'ye gönderilmez. Hedefin TLS'i bunun içinde uçtan uca kalır.
 
 Düz ``http://`` hedefler HTTP proxy'si üzerinden CONNECT ile DEĞİL, mutlak biçimli
 istek satırıyla (``GET http://host/yol HTTP/1.1``, RFC 9112 §3.2.2) gönderilir
@@ -25,16 +29,19 @@ Ortam değişkenleri (``trust_env=True``): ``HTTP_PROXY`` / ``HTTPS_PROXY`` /
 """
 from __future__ import annotations
 
+import functools
 import base64
 import ipaddress
 import os
 import socket
+import ssl
 import struct
 from dataclasses import dataclass
-from typing import Mapping, Optional, Union
+from typing import Container, Mapping, Optional, Union
 from urllib.parse import unquote, urlsplit
 
 from .._log import get_logger
+from ..exceptions import ProxyError
 from .happy_eyeballs import CONNECTION_ATTEMPT_DELAY, create_connection
 from .iotimeout import IOTimeouts, send_all
 
@@ -43,13 +50,9 @@ logger = get_logger("proxy")
 _MAX_CONNECT_RESPONSE = 64 * 1024
 
 
-class ProxyError(ConnectionError):
-    """Proxy bağlantısı veya tünel kurulumu başarısız."""
-
-
 @dataclass(frozen=True)
 class ProxyConfig:
-    scheme: str            # "http" | "socks5" | "socks5h"
+    scheme: str            # "http" | "https" | "socks5" | "socks5h"
     host: str
     port: int
     username: Optional[str] = None
@@ -59,22 +62,22 @@ class ProxyConfig:
         auth = f"{self.username}:***@" if self.username else ""
         return f"ProxyConfig({self.scheme}://{auth}{self.host}:{self.port})"
 
+    @property
+    def is_http(self) -> bool:
+        """HTTP konuşan proxy (``http://`` ya da ``https://``): CONNECT ve mutlak biçimli istek."""
+        return self.scheme in ("http", "https")
 
-_DEFAULT_PORTS = {"http": 8080, "socks5": 1080, "socks5h": 1080}
+
+_DEFAULT_PORTS = {"http": 8080, "https": 443, "socks5": 1080, "socks5h": 1080}
 
 
 def parse_proxy_url(url: str) -> ProxyConfig:
     parts = urlsplit(url)
     scheme = (parts.scheme or "").lower()
-    if scheme == "https":
-        raise ValueError(
-            "https:// proxy (proxy'ye TLS ile bağlanma) desteklenmiyor; http:// "
-            "(CONNECT) veya socks5:// kullanın. Hedefe giden TLS yine uçtan uca kurulur."
-        )
     if scheme not in _DEFAULT_PORTS:
-        raise ValueError(f"Desteklenmeyen proxy şeması: {url!r} (http, socks5, socks5h)")
+        raise ValueError(f"Unsupported proxy scheme: {url!r} (http, https, socks5, socks5h)")
     if not parts.hostname:
-        raise ValueError(f"Proxy URL'inde host yok: {url!r}")
+        raise ValueError(f"No host in the proxy URL: {url!r}")
     return ProxyConfig(
         scheme=scheme,
         host=parts.hostname,
@@ -132,7 +135,8 @@ def environ_proxies(environ: Optional[Mapping[str, str]] = None) -> Optional[Env
     # (anahtarlar büyük harfle saklanır): env.get("http_proxy") orada HTTP_PROXY'yi
     # döndürür ve CGI'daki httpoxy korumasını delerdi. Anahtar kümesine bakmak,
     # yalnızca gerçekten var olan adı (Windows'ta büyük harfli olanı) bulur.
-    keys = set(env.keys())
+    keys: "Container[str]" = (env if env is os.environ and os.name != "nt"      # her Session'da 200 ad çözülmesin
+                              else set(env.keys()))
 
     def _get(name: str) -> str:
         return (env[name] or "").strip() if name in keys else ""
@@ -166,14 +170,15 @@ def _split_host_port(entry: str) -> "tuple[str, Optional[int]]":
     if entry.startswith("["):
         host, _, rest = entry[1:].partition("]")
         port = rest[1:] if rest.startswith(":") else ""
-        return host, int(port) if port.isdigit() else None
+        return host, int(port) if port.isascii() and port.isdigit() else None
     if entry.count(":") == 1:
         host, _, port = entry.partition(":")
-        if port.isdigit():
+        if port.isascii() and port.isdigit():
             return host, int(port)
     return entry, None
 
 
+@functools.lru_cache(maxsize=512)
 def proxy_bypass(host: str, port: Optional[int], no_proxy: str) -> bool:
     """``NO_PROXY`` değeri bu hedef için proxy'yi devre dışı bırakıyor mu?
 
@@ -255,8 +260,8 @@ def select_proxy(scheme: str, host: str, port: Optional[int], spec: ProxySpec,
         return parse_proxy_url(url)
     except ValueError as e:
         raise ValueError(
-            f"{env.sources.get(key, 'proxy')} ortam değişkenindeki proxy kullanılamıyor: {e} "
-            f"Ortam proxy'lerini yok saymak için trust_env=False ya da proxies={{}} verin."
+            f"The proxy in the {env.sources.get(key, 'proxy')} environment variable cannot be used ({e}). "
+            f"Pass trust_env=False or proxies={{}} to ignore environment proxies."
         ) from None
 
 
@@ -287,7 +292,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
         if not chunk:
-            raise ProxyError("Proxy bağlantıyı beklenmedik biçimde kapattı.")
+            raise ProxyError("Proxy closed the connection unexpectedly.")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -321,29 +326,29 @@ def http_connect(sock: socket.socket, proxy: ProxyConfig, host: str, port: int,
     while not buf.endswith(b"\r\n\r\n"):
         chunk = sock.recv(1)
         if not chunk:
-            raise ProxyError("Proxy CONNECT yanıtı tamamlanmadan bağlantıyı kapattı.")
+            raise ProxyError("Proxy closed the connection before the CONNECT response was complete.")
         buf.extend(chunk)
         if len(buf) > _MAX_CONNECT_RESPONSE:
-            raise ProxyError("Proxy CONNECT yanıt başlıkları çok büyük.")
+            raise ProxyError("Proxy CONNECT response headers are too large.")
 
     status_line = bytes(buf).split(b"\r\n", 1)[0].decode("latin-1")
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
-        raise ProxyError(f"Geçersiz proxy yanıtı: {status_line!r}")
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not (parts[1].isascii() and parts[1].isdigit()):
+        raise ProxyError(f"Invalid proxy response: {status_line!r}")
     code = int(parts[1])
     if code == 407:
         raise ProxyError(
-            "Proxy kimlik doğrulaması gerekli/başarısız (407). Proxy URL'inde "
-            "kullanıcı:parola verin."
+            "Proxy authentication required/failed (407). Put user:password "
+            "in the proxy URL."
         )
     if not 200 <= code < 300:
-        raise ProxyError(f"Proxy CONNECT reddedildi: {status_line}")
+        raise ProxyError(f"Proxy CONNECT refused: {status_line}")
 
 
 _SOCKS5_REPLIES = {
-    1: "genel SOCKS sunucu hatası", 2: "kural seti bağlantıya izin vermiyor",
-    3: "ağa ulaşılamıyor", 4: "host'a ulaşılamıyor", 5: "bağlantı reddedildi",
-    6: "TTL süresi doldu", 7: "komut desteklenmiyor", 8: "adres tipi desteklenmiyor",
+    1: "general SOCKS server failure", 2: "connection not allowed by ruleset",
+    3: "network unreachable", 4: "host unreachable", 5: "connection refused",
+    6: "TTL expired", 7: "command not supported", 8: "address type not supported",
 }
 
 
@@ -356,22 +361,22 @@ def socks5_connect(sock: socket.socket, proxy: ProxyConfig, host: str, port: int
     send_all(sock, bytes([0x05, len(methods)]) + bytes(methods), io)
     ver, method = _recv_exact(sock, 2)
     if ver != 0x05:
-        raise ProxyError(f"SOCKS5 değil (sürüm={ver}).")
+        raise ProxyError(f"Not SOCKS5 (version={ver}).")
     if method == 0xFF:
-        raise ProxyError("SOCKS5 proxy teklif edilen kimlik doğrulama yöntemlerini kabul etmedi.")
+        raise ProxyError("SOCKS5 proxy accepted none of the offered authentication methods.")
     if method == 0x02:
         if proxy.username is None:
-            raise ProxyError("SOCKS5 proxy kullanıcı/parola istedi ama verilmedi.")
+            raise ProxyError("SOCKS5 proxy asked for a user/password but none was given.")
         user = proxy.username.encode("utf-8")
         pwd = (proxy.password or "").encode("utf-8")
         if len(user) > 255 or len(pwd) > 255:
-            raise ProxyError("SOCKS5 kullanıcı adı/parola 255 byte'ı aşamaz.")
+            raise ProxyError("SOCKS5 user name/password cannot exceed 255 bytes.")
         send_all(sock, bytes([0x01, len(user)]) + user + bytes([len(pwd)]) + pwd, io)
         _v, status = _recv_exact(sock, 2)
         if status != 0x00:
-            raise ProxyError("SOCKS5 kimlik doğrulaması başarısız (kullanıcı/parola).")
+            raise ProxyError("SOCKS5 authentication failed (user/password).")
     elif method != 0x00:
-        raise ProxyError(f"SOCKS5 proxy desteklenmeyen yöntem seçti: {method}")
+        raise ProxyError(f"SOCKS5 proxy selected an unsupported method: {method}")
 
     try:
         ip = ipaddress.ip_address(host)
@@ -379,15 +384,15 @@ def socks5_connect(sock: socket.socket, proxy: ProxyConfig, host: str, port: int
     except ValueError:
         name = host.encode("idna")
         if len(name) > 255:
-            raise ProxyError("SOCKS5 için host adı çok uzun.")
+            raise ProxyError("Host name is too long for SOCKS5.")
         addr = b"\x03" + bytes([len(name)]) + name
     send_all(sock, b"\x05\x01\x00" + addr + struct.pack("!H", port), io)
 
     ver, rep, _rsv, atyp = _recv_exact(sock, 4)
     if ver != 0x05:
-        raise ProxyError("SOCKS5 yanıtı bozuk.")
+        raise ProxyError("Malformed SOCKS5 reply.")
     if rep != 0x00:
-        raise ProxyError(f"SOCKS5 CONNECT reddedildi: {_SOCKS5_REPLIES.get(rep, rep)}")
+        raise ProxyError(f"SOCKS5 CONNECT refused: {_SOCKS5_REPLIES.get(rep, rep)}")
     # BND.ADDR / BND.PORT'u tüket
     if atyp == 0x01:
         _recv_exact(sock, 4 + 2)
@@ -396,42 +401,62 @@ def socks5_connect(sock: socket.socket, proxy: ProxyConfig, host: str, port: int
     elif atyp == 0x03:
         _recv_exact(sock, _recv_exact(sock, 1)[0] + 2)
     else:
-        raise ProxyError(f"SOCKS5 yanıtında bilinmeyen adres tipi: {atyp}")
+        raise ProxyError(f"Unknown address type in the SOCKS5 reply: {atyp}")
 
 
 def open_tunnel(sock: socket.socket, proxy: ProxyConfig, host: str, port: int,
                 io: Optional[IOTimeouts] = None) -> None:
     """Proxy'ye BAĞLI soket üzerinde hedef host:port'a tünel kurar."""
-    logger.debug("Proxy tüneli: %r -> %s:%d", proxy, host, port)
-    if proxy.scheme == "http":
+    logger.debug("Proxy tunnel: %r -> %s:%d", proxy, host, port)
+    if proxy.is_http:
         http_connect(sock, proxy, host, port, io)
     else:
         socks5_connect(sock, proxy, host, port, io)
 
 
-def connect_to_proxy(proxy: ProxyConfig, timeout: Optional[float] = 30.0) -> socket.socket:
-    """Proxy'nin kendisine TCP bağlantısı (tünel YOK). Düz ``http://`` hedefler HTTP
-    proxy'sine bu soket üzerinden mutlak biçimli istekle gönderilir."""
+def _tls_context(ca_path: Optional[str]) -> ssl.SSLContext:
+    from ..security.openssl import client_context
+    return client_context(ca_path, ("http/1.1",))
+
+
+def _connect_error(proxy: ProxyConfig, e: BaseException) -> ProxyError:
+    what = "TLS handshake with the proxy failed" if isinstance(e, ssl.SSLError) else "Could not connect to the proxy"
+    return ProxyError(f"{what} ({proxy.host}:{proxy.port}): {str(e) or type(e).__name__}")
+
+
+def connect_to_proxy(proxy: ProxyConfig, timeout: Optional[float] = 30.0,
+                     ca_path: Optional[str] = None) -> socket.socket:
+    """Proxy'nin kendisine TCP (``https://`` ise TLS) bağlantısı (tünel YOK). Düz ``http://``
+    hedefler HTTP proxy'sine bu soket üzerinden mutlak biçimli istekle gönderilir."""
     try:
         sock = create_connection((proxy.host, proxy.port), timeout=timeout)
     except OSError as e:
-        raise ProxyError(f"Proxy'ye bağlanılamadı ({proxy.host}:{proxy.port}): {e}") from e
+        raise _connect_error(proxy, e) from e
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
+    if proxy.scheme == "https":
+        try:
+            return _tls_context(ca_path).wrap_socket(sock, server_hostname=proxy.host)
+        except BaseException as e:
+            sock.close()
+            if isinstance(e, OSError):
+                raise _connect_error(proxy, e) from e
+            raise
     return sock
 
 
 def connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
                       timeout: Optional[float] = 30.0,
-                      io: Optional[IOTimeouts] = None) -> socket.socket:
+                      io: Optional[IOTimeouts] = None,
+                      ca_path: Optional[str] = None) -> socket.socket:
     """Proxy'ye TCP bağlanır, tüneli kurar ve ham soketi döner.
 
     Dönen soket üzerinde doğrudan ``TLSAdapter.negotiate`` çalıştırılabilir. Tünel
     okumaları ``timeout`` (connect) ile, gönderimleri verilmişse ``io.write`` ile sınırlıdır.
     """
-    sock = connect_to_proxy(proxy, timeout=timeout)
+    sock = connect_to_proxy(proxy, timeout=timeout, ca_path=ca_path)
     try:
         open_tunnel(sock, proxy, host, port, io)
     except BaseException:
@@ -460,16 +485,16 @@ def check_connect_response(head: bytes) -> None:
     """CONNECT yanıt başlıklarını doğrular; başarısızsa :class:`ProxyError`."""
     status_line = bytes(head).split(b"\r\n", 1)[0].decode("latin-1")
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
-        raise ProxyError(f"Geçersiz proxy yanıtı: {status_line!r}")
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not (parts[1].isascii() and parts[1].isdigit()):
+        raise ProxyError(f"Invalid proxy response: {status_line!r}")
     code = int(parts[1])
     if code == 407:
         raise ProxyError(
-            "Proxy kimlik doğrulaması gerekli/başarısız (407). Proxy URL'inde "
-            "kullanıcı:parola verin."
+            "Proxy authentication required/failed (407). Put user:password "
+            "in the proxy URL."
         )
     if not 200 <= code < 300:
-        raise ProxyError(f"Proxy CONNECT reddedildi: {status_line}")
+        raise ProxyError(f"Proxy CONNECT refused: {status_line}")
 
 
 def socks5_greeting(proxy: ProxyConfig) -> bytes:
@@ -479,11 +504,11 @@ def socks5_greeting(proxy: ProxyConfig) -> bytes:
 
 def socks5_auth_request(proxy: ProxyConfig) -> bytes:
     if proxy.username is None:
-        raise ProxyError("SOCKS5 proxy kullanıcı/parola istedi ama verilmedi.")
+        raise ProxyError("SOCKS5 proxy asked for a user/password but none was given.")
     user = proxy.username.encode("utf-8")
     pwd = (proxy.password or "").encode("utf-8")
     if len(user) > 255 or len(pwd) > 255:
-        raise ProxyError("SOCKS5 kullanıcı adı/parola 255 byte'ı aşamaz.")
+        raise ProxyError("SOCKS5 user name/password cannot exceed 255 bytes.")
     return bytes([0x01, len(user)]) + user + bytes([len(pwd)]) + pwd
 
 
@@ -494,7 +519,7 @@ def socks5_connect_request(host: str, port: int) -> bytes:
     except ValueError:
         name = host.encode("idna")
         if len(name) > 255:
-            raise ProxyError("SOCKS5 için host adı çok uzun.")
+            raise ProxyError("Host name is too long for SOCKS5.")
         addr = b"\x03" + bytes([len(name)]) + name
     return b"\x05\x01\x00" + addr + struct.pack("!H", port)
 
@@ -502,11 +527,11 @@ def socks5_connect_request(host: str, port: int) -> bytes:
 def _socks5_check_method(method_reply: bytes, proxy: ProxyConfig) -> int:
     ver, method = method_reply
     if ver != 0x05:
-        raise ProxyError(f"SOCKS5 değil (sürüm={ver}).")
+        raise ProxyError(f"Not SOCKS5 (version={ver}).")
     if method == 0xFF:
-        raise ProxyError("SOCKS5 proxy teklif edilen kimlik doğrulama yöntemlerini kabul etmedi.")
+        raise ProxyError("SOCKS5 proxy accepted none of the offered authentication methods.")
     if method not in (0x00, 0x02):
-        raise ProxyError(f"SOCKS5 proxy desteklenmeyen yöntem seçti: {method}")
+        raise ProxyError(f"SOCKS5 proxy selected an unsupported method: {method}")
     return method
 
 
@@ -518,11 +543,11 @@ async def async_http_connect(reader, writer, proxy: ProxyConfig, host: str, port
     try:
         head = await reader.readuntil(b"\r\n\r\n")
     except asyncio.IncompleteReadError as e:
-        raise ProxyError("Proxy CONNECT yanıtı tamamlanmadan bağlantıyı kapattı.") from e
+        raise ProxyError("Proxy closed the connection before the CONNECT response was complete.") from e
     except asyncio.LimitOverrunError as e:
-        raise ProxyError("Proxy CONNECT yanıt başlıkları çok büyük.") from e
+        raise ProxyError("Proxy CONNECT response headers are too large.") from e
     if len(head) > _MAX_CONNECT_RESPONSE:
-        raise ProxyError("Proxy CONNECT yanıt başlıkları çok büyük.")
+        raise ProxyError("Proxy CONNECT response headers are too large.")
     check_connect_response(head)
 
 
@@ -531,7 +556,7 @@ async def _async_recv_exact(reader, n: int) -> bytes:
     try:
         return await reader.readexactly(n)
     except asyncio.IncompleteReadError as e:
-        raise ProxyError("Proxy bağlantıyı beklenmedik biçimde kapattı.") from e
+        raise ProxyError("Proxy closed the connection unexpectedly.") from e
 
 
 async def async_socks5_connect(reader, writer, proxy: ProxyConfig, host: str, port: int) -> None:
@@ -544,15 +569,15 @@ async def async_socks5_connect(reader, writer, proxy: ProxyConfig, host: str, po
         await writer.drain()
         _v, status = await _async_recv_exact(reader, 2)
         if status != 0x00:
-            raise ProxyError("SOCKS5 kimlik doğrulaması başarısız (kullanıcı/parola).")
+            raise ProxyError("SOCKS5 authentication failed (user/password).")
     writer.write(socks5_connect_request(host, port))
     await writer.drain()
 
     ver, rep, _rsv, atyp = await _async_recv_exact(reader, 4)
     if ver != 0x05:
-        raise ProxyError("SOCKS5 yanıtı bozuk.")
+        raise ProxyError("Malformed SOCKS5 reply.")
     if rep != 0x00:
-        raise ProxyError(f"SOCKS5 CONNECT reddedildi: {_SOCKS5_REPLIES.get(rep, rep)}")
+        raise ProxyError(f"SOCKS5 CONNECT refused: {_SOCKS5_REPLIES.get(rep, rep)}")
     if atyp == 0x01:
         await _async_recv_exact(reader, 4 + 2)
     elif atyp == 0x04:
@@ -560,13 +585,13 @@ async def async_socks5_connect(reader, writer, proxy: ProxyConfig, host: str, po
     elif atyp == 0x03:
         await _async_recv_exact(reader, (await _async_recv_exact(reader, 1))[0] + 2)
     else:
-        raise ProxyError(f"SOCKS5 yanıtında bilinmeyen adres tipi: {atyp}")
+        raise ProxyError(f"Unknown address type in the SOCKS5 reply: {atyp}")
 
 
 async def async_open_tunnel(reader, writer, proxy: ProxyConfig, host: str, port: int) -> None:
     """Proxy'ye BAĞLI asyncio akışı üzerinde hedef host:port'a tünel kurar."""
-    logger.debug("Proxy tüneli (async): %r -> %s:%d", proxy, host, port)
-    if proxy.scheme == "http":
+    logger.debug("Proxy tunnel (async): %r -> %s:%d", proxy, host, port)
+    if proxy.is_http:
         await async_http_connect(reader, writer, proxy, host, port)
     else:
         await async_socks5_connect(reader, writer, proxy, host, port)
@@ -574,7 +599,7 @@ async def async_open_tunnel(reader, writer, proxy: ProxyConfig, host: str, port:
 
 async def async_connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
                                   timeout: Optional[float] = 30.0,
-                                  progress: Optional[dict] = None):
+                                  progress: Optional[dict] = None, ca_path: Optional[str] = None):
     """Proxy'ye bağlanır, tüneli kurar; (reader, writer) döner.
 
     ``timeout`` TCP bağlantısı + tünel kurulumu için toplam süredir. Dönen akış
@@ -583,7 +608,6 @@ async def async_connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
     yazılır: aynı süreli bir DIŞ zaman aşımı içindeki çağıran, süre bu aşamada dolduysa onu da
     ProxyError'a çevirebilsin (iki zamanlayıcı aynı anda dolunca dışarıdaki kazanır).
     """
-    import asyncio
     import time
 
     from .. import _backend as B
@@ -592,20 +616,14 @@ async def async_connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
     # reddedilme de, connect süresinin dolması da (Windows'ta kapalı porta bağlanma reddi ~2 sn
     # sonra bildirilir) — ProxyError'dır. Tünel aşamasının zaman aşımı ham TimeoutError kalır.
     t0 = time.perf_counter()
-    try:
-        reader, writer = await B.wait_for(B.open_connection(proxy.host, proxy.port), timeout)
-    except (OSError, asyncio.TimeoutError) as e:
-        raise ProxyError(f"Proxy'ye bağlanılamadı ({proxy.host}:{proxy.port}): "
-                         f"{str(e) or type(e).__name__}") from e
-    if progress is not None:
-        progress["proxy_tcp"] = True
+    reader, writer = await async_connect_to_proxy(proxy, timeout, progress, ca_path)
     left = None if timeout is None else max(0.0, timeout - (time.perf_counter() - t0))
 
     async def _tunnel():
         try:
             await async_open_tunnel(reader, writer, proxy, host, port)
         except BaseException:
-            writer.close()
+            B.drop(writer)
             raise
         return reader, writer
 
@@ -613,8 +631,8 @@ async def async_connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
 
 
 async def async_connect_to_proxy(proxy: ProxyConfig, timeout: Optional[float] = 30.0,
-                                 progress: Optional[dict] = None):
-    """Proxy'nin kendisine TCP bağlantısı (tünel YOK); ``(reader, writer)`` döner.
+                                 progress: Optional[dict] = None, ca_path: Optional[str] = None):
+    """Proxy'nin kendisine TCP (``https://`` ise TLS) bağlantısı (tünel YOK); ``(reader, writer)`` döner.
 
     Düz ``http://`` hedefler HTTP proxy'sine bu akış üzerinden mutlak biçimli istekle
     gönderilir. Hata/zaman aşımı :func:`async_connect_via_proxy` ile aynı: ProxyError.
@@ -623,11 +641,13 @@ async def async_connect_to_proxy(proxy: ProxyConfig, timeout: Optional[float] = 
 
     from .. import _backend as B
 
+    ctx = _tls_context(ca_path) if proxy.scheme == "https" else None
     try:
-        reader, writer = await B.wait_for(B.open_connection(proxy.host, proxy.port), timeout)
+        reader, writer = await B.wait_for(
+            B.open_connection(proxy.host, proxy.port, ssl=ctx, server_hostname=proxy.host if ctx else None),
+            timeout)
     except (OSError, asyncio.TimeoutError) as e:
-        raise ProxyError(f"Proxy'ye bağlanılamadı ({proxy.host}:{proxy.port}): "
-                         f"{str(e) or type(e).__name__}") from e
+        raise _connect_error(proxy, e) from e
     if progress is not None:
         progress["proxy_tcp"] = True
     return reader, writer

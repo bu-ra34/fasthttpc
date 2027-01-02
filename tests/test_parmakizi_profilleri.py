@@ -203,8 +203,8 @@ def test_async_baglanti_profil_degerlerini_telde_kullanir(ad):
 
 
 def test_buyuk_pencere_ilan_edilince_alim_akis_kontrolu_bozulmaz():
-    """Chrome 6 MiB pencere + 15 MiB bağlantı artışı ilan eder; alım tarafı her
-    DATA için WINDOW_UPDATE döner, 300 KB'lık gövde eksiksiz gelir."""
+    """Chrome 6 MiB pencere + 15 MiB bağlantı artışı ilan eder; alım tarafı
+    eşik doldukça WINDOW_UPDATE döner, 300 KB'lık gövde eksiksiz gelir."""
     gövde = bytes(range(256)) * 1200                      # 307200 bayt
     frames = [HTTP2Frame(0, FrameType.SETTINGS, 0, 0, b"").serialize(),
               HTTP2Frame(1, FrameType.HEADERS, 0x4, 1, b"\x88").serialize()]
@@ -227,7 +227,9 @@ def test_buyuk_pencere_ilan_edilince_alim_akis_kontrolu_bozulmaz():
     status, _h, body = c.request("GET", "example.com", "/", [])
     assert status == 200 and body == gövde
     wu = [f for f in _frames_after_preface(sok.out[1:]) if f.type == FrameType.WINDOW_UPDATE]
-    assert sum(struct.unpack("!I", f.payload)[0] for f in wu if f.stream_id == 0) == len(gövde)
+    iade = sum(struct.unpack("!I", f.payload)[0] for f in wu if f.stream_id == 0)
+    # Kalan, eşiğin altında birikir ve sonraki stream'lerle döner; hiçbiri kaybolmaz.
+    assert iade + c._conn_unacked == len(gövde) and c._conn_unacked < c._wu_conn_threshold
 
 
 def _frames_after_preface(chunks):

@@ -330,7 +330,7 @@ def test_h1_havuz_zaman_asimi(backend, srvloop, pki, ca, tmp_path):
         async with anyio.create_task_group() as tg:
             tg.start_soon(hang)
             await B.sleep(0.2)
-            with pytest.raises(asyncio.TimeoutError, match="havuz"):
+            with pytest.raises(asyncio.TimeoutError, match="pool"):
                 await s.get(f"{srv.base}/ikinci")
             tg.cancel_scope.cancel()
         assert sem_value(s) == 1

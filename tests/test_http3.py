@@ -8,11 +8,31 @@ import pytest
 
 pytest.importorskip("aioquic")
 
-from fasthttpc import AsyncSession, Session  # noqa: E402
+from fasthttpc import AsyncSession, NetworkError, Session  # noqa: E402
 from fasthttpc.http3 import Http3Options, parse_alt_svc  # noqa: E402
 from fasthttpc.security.cert_validator import CertificateValidationError  # noqa: E402
 
-from h3_servers import HITS, H3TestServer, NoFqdnHTTPServer, make_ca, make_leaf  # noqa: E402
+from h3_servers import _REFUSED, HITS, H3TestServer, NoFqdnHTTPServer, make_ca, make_leaf  # noqa: E402
+
+
+# aioquic'in iç yapısına bakan ya da yalnızca onun davranışını deneyen testler.
+_AIOQUIC_ICI = {
+    "test_default_aioquic_verify_none_but_fasthttpc_enforces", "test_goaway_event_refuses_inflight",
+    "test_unrecorded_goaway_request_is_retried_not_leaked", "test_invalid_connection_state_becomes_request_refused",
+    "test_chrome_profile_applied",
+}
+
+
+@pytest.fixture(autouse=True, params=["kendi", "aioquic"])
+def motor(request, monkeypatch):
+    """Her test iki QUIC yığınıyla da koşar: kendi istemcimiz ve aioquic."""
+    HITS.clear()            # sunucunun sayaçları yola göre: iki motor birbirinin sayısını görmesin
+    _REFUSED.clear()
+    if request.param == "aioquic":
+        monkeypatch.setattr("fasthttpc.http3.engine.browser_for", lambda impersonate: None)
+    elif request.node.originalname in _AIOQUIC_ICI:
+        pytest.skip("yalnız aioquic")
+    return request.param
 
 
 @pytest.fixture(scope="module")
@@ -306,8 +326,9 @@ def test_server_goaway_refusal_async(pki, h3):
 def test_server_goaway_with_invalid_id_closes_connection(pki, h3, goaway_id):
     from fasthttpc.http3.core import Http3Error
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3Error, match="kod=0x108"):     # H3_ID_ERROR ile kapatıldı
-            s.get(url(h3, f"/goaway={goaway_id}"))
+        with pytest.raises(Http3Error, match="0x108"):     # H3_ID_ERROR ile kapatıldı
+            # yanıt bekletilir: aksi halde GOAWAY ile aynı pakette gelip isteği başarıyla bitirebilir
+            s.get(url(h3, f"/goaway-hold={goaway_id}"))
         conn = next(iter(s._h3._conns.values()))
         assert conn.core.closed and conn.core.goaway_id is None and not conn.usable
         assert s.get(url(h3)).http_version == "HTTP/3"      # yeni bağlantı kuruldu
@@ -337,7 +358,7 @@ def test_server_goaway_id_must_not_increase(pki, h3):
         assert conn.core.goaway_id == 8 and not conn.core.closed
         assert not fut.done()                   # akış 0 < 8: istek reddedilmedi, sürüyor
         h3.send_goaway(path, 12)                # aynı bağlantıda ikinci GOAWAY
-        with pytest.raises(Http3Error, match="kod=0x108"):     # 8 -> 12: artış, H3_ID_ERROR
+        with pytest.raises(Http3Error, match="0x108"):     # 8 -> 12: artış, H3_ID_ERROR
             fut.result(10)
         assert conn.core.closed and next(iter(s._h3._conns.values())) is conn
 
@@ -435,7 +456,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
     attempts = MAX_REFUSED_RETRIES + 1
     path = f"/reject-always-sync-{id(pki)}"
     with Session(http3="force", verify=pki["ca"]) as s:
-        with pytest.raises(Http3RequestRefused, match=f"{attempts} denemede de .*H3_REQUEST_REJECTED"):
+        with pytest.raises(Http3RequestRefused, match=rf"in {attempts} attempts: .*H3_REQUEST_REJECTED"):
             s.get(url(h3, path))
     assert HITS[path] == attempts                        # sınırlı: sonsuz döngü yok
 
@@ -443,7 +464,7 @@ def test_request_rejected_repeatedly_fails_after_bound(pki, h3):
 
     async def go():
         async with AsyncSession(http3="force", verify=pki["ca"]) as a:
-            with pytest.raises(Http3RequestRefused, match=f"{attempts} denemede de .*H3_REQUEST_REJECTED"):
+            with pytest.raises(Http3RequestRefused, match=rf"in {attempts} attempts: .*H3_REQUEST_REJECTED"):
                 await a.get(url(h3, apath))
     asyncio.run(go())
     assert HITS[apath] == attempts
@@ -459,13 +480,13 @@ def test_cancelled_or_processed_request_is_not_retried(pki, h3, kind):
         path = f"/{kind}-{mode}-{id(pki)}"
         if mode == "sync":
             with Session(http3="force", verify=pki["ca"]) as s:
-                with pytest.raises(Http3Error, match=f"sıfırlandı: {code}") as ei:
+                with pytest.raises(Http3Error, match=f"was reset: {code}") as ei:
                     s.get(url(h3, path))
         else:
             async def go():
                 async with AsyncSession(http3="force", verify=pki["ca"]) as a:
                     await a.get(url(h3, path))
-            with pytest.raises(Http3Error, match=f"sıfırlandı: {code}") as ei:
+            with pytest.raises(Http3Error, match=f"was reset: {code}") as ei:
                 asyncio.run(go())
         assert not isinstance(ei.value, Http3RequestRefused)
         assert HITS[path] == 1                             # yeniden denenmedi
@@ -534,8 +555,9 @@ def test_core_imports_without_aioquic():
     import os
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code = (f"import sys; sys.path.insert(0, {root!r}); sys.modules['aioquic']=None; import fasthttpc; from fasthttpc import Session; "
-            "Session(); import fasthttpc.http3 as h; assert not h.available();\n"
-            "try:\n Session(http3=True)\nexcept ImportError as e: print('OK', e)")
+            "Session(); import fasthttpc.http3 as h; assert h.available() and not h.available('chrome_131');\n"
+            "Session(http3=True)\n"
+            "try:\n Session(impersonate='chrome_131', http3=True)\nexcept ImportError as e: print('OK', e)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert "OK" in out.stdout, out.stderr
 
@@ -597,7 +619,7 @@ def test_multi_address_fallthrough(pki, h3, monkeypatch, kind):
 # --- Adres başına süre bütçesi (belirlenimli: sahte saat, ağ yok) ---------------------------
 
 def test_address_probe_window_sinirli_ve_son_adres_sinirsiz():
-    from fasthttpc.http3.core import ADDRESS_PROBE_TIMEOUT, address_probe_window
+    from fasthttpc.http3.base import ADDRESS_PROBE_TIMEOUT, address_probe_window
     assert address_probe_window(4.0, 2) == ADDRESS_PROBE_TIMEOUT == 1.0
     assert address_probe_window(1.0, 2) == 0.5            # kısa toplam sürede eşit pay
     assert address_probe_window(0.3, 3) == pytest.approx(0.1)
@@ -687,7 +709,7 @@ def test_yanitsiz_adres_yoklama_penceresinde_birakilir(monkeypatch):
     try:
         c = SyncH3Connection("localhost", addr[1], "127.0.0.1", addr[1], **kw)
         t = time.monotonic()
-        with pytest.raises(Http3ConnectError, match="yanıt yok"):
+        with pytest.raises(Http3ConnectError, match="no answer"):
             c._attempt(socket.AF_INET, addr, time.monotonic() + 30.0, 0.3)
         assert time.monotonic() - t < 10.0          # 30 sn'lik toplam sürenin çok altında
 
@@ -695,7 +717,7 @@ def test_yanitsiz_adres_yoklama_penceresinde_birakilir(monkeypatch):
             a = AsyncH3Connection("localhost", addr[1], "127.0.0.1", addr[1], **kw)
             a.loop = asyncio.get_running_loop()
             t = time.monotonic()
-            with pytest.raises(Http3ConnectError, match="yanıt yok"):
+            with pytest.raises(Http3ConnectError, match="no answer"):
                 await a._attempt(socket.AF_INET, addr, time.monotonic() + 30.0, 0.3)
             assert time.monotonic() - t < 10.0
         asyncio.run(go())
@@ -876,7 +898,7 @@ def test_sync_udp_icmp_reddi_http3error_olur(exc):
     c = object.__new__(SyncH3Connection)
     c._sock, c.core, c._target = Sock(), Core(), ("::1", 1)
     try:
-        with pytest.raises(Http3Error, match="reddedildi"):
+        with pytest.raises(Http3Error, match="refused"):
             c._run(lambda: False, time.monotonic() + 5, "el sıkışma")
     finally:
         a.close(); b.close()
@@ -1001,3 +1023,28 @@ def test_request_rejected_akis_govdesi_ayni_baytlarla_yeniden(pki, h3):
     r = asyncio.run(go())
     assert json.loads(r.body)["body"] == "async-govde" and HITS[apath] == 2
     assert not _replayable(StreamingBody.from_iterable(gen()))
+
+
+def test_h3_content_length_govdeyle_uyusmali(pki, h3):
+    """Uymayan gövde hata; HEAD ve 304'te content-length yalnız bilgidir."""
+    def target(status, cl, n):
+        return url(h3, f"/uzunluk?durum={status}&cl={cl}&n={n}")
+
+    with Session(http3="force", verify=pki["ca"]) as s:
+        for cl, n in ((100, 5), (3, 5), (7, 0)):
+            with pytest.raises(NetworkError):
+                s.get(target(200, cl, n))
+        assert s.get(target(200, 5, 5)).content == b"xxxxx"
+        r = s.head(target(200, 500, 0))
+        assert (r.status_code, r.headers["content-length"], r.content) == (200, "500", b"")
+        assert s.get(target(304, 500, 0)).status_code == 304
+        assert s.get(target(200, 5, 5)).content == b"xxxxx"
+
+    async def go():
+        async with AsyncSession(http3="force", verify=pki["ca"]) as a:
+            for cl, n in ((100, 5), (3, 5)):
+                with pytest.raises(NetworkError):
+                    await a.get(target(200, cl, n))
+            assert (await a.head(target(200, 500, 0))).headers["content-length"] == "500"
+            assert (await a.get(target(304, 500, 0))).status_code == 304
+    asyncio.run(go())

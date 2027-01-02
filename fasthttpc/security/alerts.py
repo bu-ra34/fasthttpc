@@ -15,25 +15,25 @@ ALERT_NAMES = {
 }
 
 _HINTS = {
-    70: ("Sunucu ortak bir TLS sürümü bulamadı. En olası neden: sunucu TLS 1.3 "
-         "veya güvenli TLS 1.2 alt kümesini (ECDHE + AEAD + Extended Master Secret) "
-         "desteklemiyor; TLS 1.1 ve altı reddedilir (README)."),
-    40: ("Sunucu teklif edilen parametrelerden (cipher suite / grup / imza "
-         "algoritması) hiçbirini kabul etmedi."),
-    47: "Sunucu ClientHello'daki bir alanı geçersiz buldu.",
-    71: "Sunucu daha güçlü parametreler istiyor.",
-    109: "Sunucu ClientHello'da zorunlu bir extension'ı bulamadı.",
-    112: "Sunucu SNI'daki host adını tanımıyor.",
-    120: "Sunucu ALPN listesindeki protokollerin hiçbirini desteklemiyor.",
+    70: ("The server found no common TLS version. Most likely it supports neither TLS 1.3 "
+         "nor the secure TLS 1.2 subset (ECDHE + AEAD + Extended Master Secret); "
+         "TLS 1.1 and below are refused (see README)."),
+    40: ("The server accepted none of the offered parameters (cipher suite / group / "
+         "signature algorithm)."),
+    47: "The server found a field of the ClientHello invalid.",
+    71: "The server requires stronger parameters.",
+    109: "The server is missing a mandatory extension in the ClientHello.",
+    112: "The server does not recognize the host name in SNI.",
+    120: "The server supports none of the protocols in the ALPN list.",
 }
 
 
 def describe_alert(payload: bytes) -> str:
     """Ham alert payload'ını (level, description) okunur bir metne çevirir."""
     if len(payload) < 2:
-        return f"bozuk alert ({payload.hex()})"
+        return f"malformed alert ({payload.hex()})"
     level, desc = payload[0], payload[1]
-    name = ALERT_NAMES.get(desc, "bilinmiyor")
+    name = ALERT_NAMES.get(desc, "unknown")
     text = f"{'fatal' if level == 2 else 'warning'} alert {desc} ({name})"
     hint = _HINTS.get(desc)
-    return f"{text} — {hint}" if hint else text
+    return f"{text}: {hint}" if hint else text

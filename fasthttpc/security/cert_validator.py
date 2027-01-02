@@ -20,6 +20,7 @@ import datetime
 import ipaddress
 import warnings
 
+from . import os_trust
 from ..streaming import DecodeError, DecompressedSizeError, MissingDecoderError, decode_body
 
 # cryptography import'undan ÖNCE (bkz. __init__.py'deki açıklama).
@@ -36,8 +37,10 @@ except ImportError as _e:
 
 
 class CertificateValidationError(Exception):
-    """Sunucu sertifikası doğrulanamadığında fırlatılır (MITM şüphesi dahil)."""
-    pass
+    """Sunucu sertifikası doğrulanamadığında fırlatılır (MITM şüphesi dahil).
+
+    İstekten :class:`~fasthttpc.exceptions.CertificateError` olarak çıkar."""
+    _certificate_failure = True
 
 
 #: TLS alert kodları (RFC 8446 §6).
@@ -71,8 +74,8 @@ MAX_UNCOMPRESSED_CERTIFICATE = 100 * 1024
 def _length_mismatch(expected: int, got: str) -> CertificateDecompressionError:
     # RFC 8879 §4: uyuşmazlık -> bad_certificate.
     return CertificateDecompressionError(
-        f"Açılan sertifika boyutu beklenenle uyuşmuyor (beklenen={expected}, alınan={got}) — "
-        f"veri bozulmuş veya değiştirilmiş olabilir.")
+        f"Decompressed certificate size does not match (expected={expected}, got={got}); "
+        f"data may be corrupted or modified.")
 
 
 def _decompress_bounded(algorithm: int, data: bytes, limit: int) -> bytes:
@@ -84,12 +87,12 @@ def _decompress_bounded(algorithm: int, data: bytes, limit: int) -> bytes:
         try:
             out = d.decompress(data, limit + 1)
         except zlib.error as e:
-            raise CertificateDecompressionError(f"zlib ile sertifika açılamadı: {e}") from e
+            raise CertificateDecompressionError(f"could not decompress the certificate with zlib: {e}") from e
         if len(out) > limit:
             raise _length_mismatch(limit, f"> {limit}")
         if not d.eof or d.unused_data:
             raise CertificateDecompressionError(
-                "zlib ile sertifika açılamadı: akış eksik ya da sonunda fazladan veri var.")
+                "could not decompress the certificate with zlib: the stream is incomplete or has trailing data.")
         return out
     # brotli / zstd: Content-Encoding ile aynı, çıktısı sınırlı artımlı açıcı (FHC-07).
     enc = "br" if algorithm == 2 else "zstd"
@@ -99,10 +102,10 @@ def _decompress_bounded(algorithm: int, data: bytes, limit: int) -> bytes:
         raise _length_mismatch(limit, f"> {limit}") from e
     except MissingDecoderError as e:
         raise CertificateDecompressionError(
-            f"Sunucu {enc}-sıkıştırılmış sertifika gönderdi ancak '{e.package}' paketi "
-            f"kurulu değil. Kurmak için: pip install {e.package}") from e
+            f"Server sent a {enc}-compressed certificate but the '{e.package}' package "
+            f"is not installed. To install it: pip install {e.package}") from e
     except DecodeError as e:
-        raise CertificateDecompressionError(f"{enc} ile sertifika açılamadı: {e}") from e
+        raise CertificateDecompressionError(f"could not decompress the certificate with {enc}: {e}") from e
 
 
 def decompress_certificate_message(hs_payload: bytes) -> bytes:
@@ -123,7 +126,7 @@ def decompress_certificate_message(hs_payload: bytes) -> bytes:
     """
     body = hs_payload[4:]
     if len(body) < 8:
-        raise CertificateDecompressionError("CompressedCertificate mesajı çok kısa.",
+        raise CertificateDecompressionError("CompressedCertificate message is too short.",
                                             ALERT_DECODE_ERROR)
 
     algorithm = struct.unpack("!H", body[0:2])[0]
@@ -137,16 +140,16 @@ def decompress_certificate_message(hs_payload: bytes) -> bytes:
 
     if len(compressed_data) != comp_len or len(body) != 8 + comp_len or comp_len == 0:
         raise CertificateDecompressionError(
-            f"CompressedCertificate mesajı kesilmiş ya da uzunluğu tutarsız (beklenen={comp_len} "
-            f"byte, alınan={len(body) - 8} byte).", ALERT_DECODE_ERROR)
+            f"CompressedCertificate message is truncated or has an inconsistent length (expected={comp_len} "
+            f"bytes, got={len(body) - 8} bytes).", ALERT_DECODE_ERROR)
     if algorithm not in (1, 2, 3):
         raise CertificateDecompressionError(
-            f"Desteklenmeyen sertifika sıkıştırma algoritması: {algorithm} "
-            f"(sadece zlib=1, brotli=2 ve zstd=3 destekleniyor).", ALERT_ILLEGAL_PARAMETER)
+            f"Unsupported certificate compression algorithm: {algorithm} "
+            f"(only zlib=1, brotli=2 and zstd=3 are supported).", ALERT_ILLEGAL_PARAMETER)
     if uncompressed_length > MAX_UNCOMPRESSED_CERTIFICATE:
         raise CertificateDecompressionError(
-            f"CompressedCertificate uncompressed_length={uncompressed_length} sınırı "
-            f"({MAX_UNCOMPRESSED_CERTIFICATE} bayt) aşıyor; açılmadı.", ALERT_ILLEGAL_PARAMETER)
+            f"CompressedCertificate uncompressed_length={uncompressed_length} exceeds the limit "
+            f"({MAX_UNCOMPRESSED_CERTIFICATE} bytes); not decompressed.", ALERT_ILLEGAL_PARAMETER)
 
     decompressed = _decompress_bounded(algorithm, compressed_data, uncompressed_length)
 
@@ -166,44 +169,44 @@ def _parse_tls13_certificate_message(hs_payload: bytes) -> list[bytes]:
     body = hs_payload[4:]  # hs_type + hs_len'i atla
 
     if len(body) < 1:
-        raise CertificateValidationError("Certificate mesajı boş.")
+        raise CertificateValidationError("Certificate message is empty.")
 
     cert_request_ctx_len = body[0]
     if cert_request_ctx_len != 0:
         # RFC 8446 §4.4.2: sunucu kimlik doğrulamasında certificate_request_context BOŞ olmalı.
-        raise CertificateValidationError("Certificate mesajında boş olmayan certificate_request_context.")
+        raise CertificateValidationError("Certificate message has a non-empty certificate_request_context.")
     offset = 1 + cert_request_ctx_len
 
     if len(body) < offset + 3:
-        raise CertificateValidationError("Certificate mesajı bozuk (cert_list_len okunamadı).")
+        raise CertificateValidationError("Malformed Certificate message (could not read cert_list_len).")
 
     cert_list_len = struct.unpack("!I", b"\x00" + body[offset:offset + 3])[0]
     offset += 3
     cert_list_end = offset + cert_list_len
     if cert_list_end != len(body):
-        raise CertificateValidationError("Certificate listesi uzunluğu mesajla uyuşmuyor.")
+        raise CertificateValidationError("Certificate list length does not match the message.")
 
     certs: list[bytes] = []
     while offset < cert_list_end:
         if offset + 3 > len(body):
-            raise CertificateValidationError("Certificate listesi bozuk.")
+            raise CertificateValidationError("Malformed Certificate list.")
         cert_len = struct.unpack("!I", b"\x00" + body[offset:offset + 3])[0]
         offset += 3
         cert_der = body[offset:offset + cert_len]
         if len(cert_der) != cert_len:
-            raise CertificateValidationError("Certificate uzunluğu uyuşmuyor (kesilmiş mesaj).")
+            raise CertificateValidationError("Certificate length mismatch (truncated message).")
         certs.append(cert_der)
         offset += cert_len
 
         if offset + 2 > len(body):
-            raise CertificateValidationError("Certificate extensions uzunluğu okunamadı.")
+            raise CertificateValidationError("Could not read the Certificate extensions length.")
         ext_len = struct.unpack("!H", body[offset:offset + 2])[0]
         offset += 2 + ext_len
         if offset > cert_list_end:
-            raise CertificateValidationError("Certificate extensions alanı listenin dışına taşıyor.")
+            raise CertificateValidationError("Certificate extensions overflow the list.")
 
     if not certs:
-        raise CertificateValidationError("Sunucu hiç sertifika göndermedi.")
+        raise CertificateValidationError("Server did not send a certificate.")
 
     return certs
 
@@ -218,7 +221,12 @@ def _parse_tls13_certificate_message(hs_payload: bytes) -> list[bytes]:
 # dosya değişirse (ör. testlerde yeniden yazılan ca.pem) yeniden yüklenir.
 # ---------------------------------------------------------------------------
 
-_SYSTEM_CA_PATHS = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")
+_SYSTEM_CA_PATHS = (
+    "/etc/ssl/certs/ca-certificates.crt",                 # Debian/Ubuntu, Arch, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",                   # Fedora/RHEL
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",                             # SUSE
+)
 
 
 def _default_ca_paths() -> tuple:
@@ -240,8 +248,24 @@ def _file_fingerprint(path: str) -> tuple:
         return (os.path.abspath(path), None, None)
 
 
+@functools.lru_cache(maxsize=1)
+def os_roots() -> tuple:
+    """Windows/macOS deposundaki kökler (DER); süreç boyunca bir kez okunur."""
+    return tuple(os_trust.load_os_roots())
+
+
+def _load_os_certs(ders: tuple) -> list:
+    out = []
+    for der in ders:
+        try:
+            out.append(x509.load_der_x509_certificate(der))
+        except ValueError:            # cryptography'nin ayrıştıramadığı tek kök hepsini düşürmesin
+            continue
+    return out
+
+
 @functools.lru_cache(maxsize=16)
-def _build_store(file_keys: tuple):
+def _build_store(file_keys: tuple, os_ders: tuple = ()):
     """(yol, mtime, boyut) üçlülerinden Store kurar. lru_cache kendi içinde thread-safe'tir;
     yarış durumunda en kötü ihtimalle aynı Store iki kez kurulur (doğruluk etkilenmez)."""
     pem = b""
@@ -254,25 +278,28 @@ def _build_store(file_keys: tuple):
         # bir uyarı, güvenlik açığı değil — CA'nın kendisi hâlâ geçerli.
         warnings.simplefilter("ignore")
         certs = x509.load_pem_x509_certificates(pem)
+        certs += _load_os_certs(os_ders)
     return Store(certs)
 
 
 def load_trust_store(ca_path: str | None = None):
     """Güven deposunu (önbellekli) döner.
 
-    ca_path=None -> certifi + sistem CA bundle'ı.
+    ca_path=None -> certifi + sistem CA'ları (Linux'ta dağıtımın PEM dosyası, Windows ve
+    macOS'ta işletim sisteminin deposu; bkz. os_trust).
     ca_path="ca.pem" -> YALNIZCA o PEM dosyası (requests'in verify="ca.pem" semantiği).
     """
     if not _CERT_VALIDATION_AVAILABLE:
         raise CertificateValidationError(
-            f"Sertifika doğrulama için gerekli kütüphaneler eksik "
-            f"('cryptography' ve 'certifi' paketleri gerekli): {_IMPORT_ERROR}"
+            f"Libraries required for certificate verification are missing "
+            f"('cryptography' and 'certifi' are needed): {_IMPORT_ERROR}"
         )
     paths = _default_ca_paths() if ca_path is None else (os.fspath(ca_path),)
     try:
-        return _build_store(tuple(_file_fingerprint(p) for p in paths))
+        return _build_store(tuple(_file_fingerprint(p) for p in paths),
+                            os_roots() if ca_path is None else ())
     except Exception as e:
-        raise CertificateValidationError(f"CA bundle yüklenemedi ({', '.join(paths)}): {e}") from e
+        raise CertificateValidationError(f"Could not load the CA bundle ({', '.join(paths)}): {e}") from e
 
 
 # faz5 dalıyla uyumluluk için takma ad.
@@ -280,16 +307,18 @@ _load_trust_store = load_trust_store
 
 
 def clear_trust_store_cache() -> None:
-    """Önbelleğe alınmış tüm güven depolarını atar (test/benchmark için)."""
+    """Önbelleğe alınmış tüm güven depolarını atar. Süreç çalışırken makineye yeni bir
+    kök eklendiyse (Windows/macOS deposu süreç başına bir kez okunur) bunu çağırın."""
     _build_store.cache_clear()
+    os_roots.cache_clear()
 
 
 def _validity_error(leaf) -> str | None:
     now = datetime.datetime.now(datetime.timezone.utc)
     if now < leaf.not_valid_before_utc:
-        return f"Sertifika henüz geçerli değil (not_valid_before={leaf.not_valid_before_utc})."
+        return f"Certificate is not valid yet (not_valid_before={leaf.not_valid_before_utc})."
     if now > leaf.not_valid_after_utc:
-        return f"Sertifikanın süresi dolmuş (not_valid_after={leaf.not_valid_after_utc})."
+        return f"Certificate has expired (not_valid_after={leaf.not_valid_after_utc})."
     return None
 
 
@@ -328,8 +357,8 @@ def validate_server_certificate(hs_payload: bytes, hostname: str, ca_path: str |
     """
     if not _CERT_VALIDATION_AVAILABLE:
         raise CertificateValidationError(
-            f"Sertifika doğrulama için gerekli kütüphaneler eksik "
-            f"('cryptography' ve 'certifi' paketleri gerekli): {_IMPORT_ERROR}"
+            f"Libraries required for certificate verification are missing "
+            f"('cryptography' and 'certifi' are needed): {_IMPORT_ERROR}"
         )
 
     der_certs = _parse_tls13_certificate_message(hs_payload)
@@ -337,7 +366,7 @@ def validate_server_certificate(hs_payload: bytes, hostname: str, ca_path: str |
     try:
         chain = [x509.load_der_x509_certificate(der) for der in der_certs]
     except Exception as e:
-        raise CertificateValidationError(f"Sertifika parse edilemedi (bozuk DER): {e}") from e
+        raise CertificateValidationError(f"Could not parse the certificate (malformed DER): {e}") from e
 
     leaf = chain[0]
     intermediates = chain[1:]
@@ -353,11 +382,11 @@ def validate_server_certificate(hs_payload: bytes, hostname: str, ca_path: str |
         if validity:
             raise CertificateValidationError(validity) from e
         raise CertificateValidationError(
-            f"Sertifika zinciri '{hostname}' için doğrulanamadı (güvenilmeyen CA, "
-            f"hostname uyuşmazlığı veya süresi dolmuş ara sertifika olabilir): {e}"
+            f"Could not verify the certificate chain for '{hostname}' (possibly an untrusted CA, "
+            f"a hostname mismatch or an expired intermediate certificate): {e}"
         ) from e
     except Exception as e:
-        raise CertificateValidationError(f"Sertifika doğrulama sırasında beklenmeyen hata: {e}") from e
+        raise CertificateValidationError(f"Unexpected error during certificate verification: {e}") from e
 
     return leaf
 
@@ -432,7 +461,7 @@ def verify_certificate_verify(
     """
     if not _CERT_VALIDATION_AVAILABLE:
         raise CertificateValidationError(
-            "CertificateVerify doğrulaması için 'cryptography' paketi gerekli."
+            "The 'cryptography' package is needed to verify CertificateVerify."
         )
 
     from cryptography.hazmat.primitives import hashes as _h
@@ -441,25 +470,25 @@ def verify_certificate_verify(
 
     body = hs_payload[4:]
     if len(body) < 4:
-        raise CertificateValidationError("CertificateVerify mesajı çok kısa.")
+        raise CertificateValidationError("CertificateVerify message is too short.")
 
     scheme = struct.unpack("!H", body[0:2])[0]
     sig_len = struct.unpack("!H", body[2:4])[0]
     signature = body[4:4 + sig_len]
     if len(signature) != sig_len:
         raise CertificateValidationError(
-            f"CertificateVerify imzası kesilmiş (beklenen={sig_len}, alınan={len(signature)})."
+            f"CertificateVerify signature is truncated (expected={sig_len}, got={len(signature)})."
         )
 
     if scheme not in _SIG_SCHEMES:
         raise CertificateValidationError(
-            f"Desteklenmeyen veya TLS 1.3'te yasak SignatureScheme: 0x{scheme:04x}. "
-            f"(rsa_pkcs1_* şemaları TLS 1.3 CertificateVerify'da kullanılamaz.)"
+            f"SignatureScheme unsupported or forbidden in TLS 1.3: 0x{scheme:04x}. "
+            f"(rsa_pkcs1_* schemes cannot be used in a TLS 1.3 CertificateVerify.)"
         )
 
     if offered_schemes is not None and scheme not in {a for a in offered_schemes if isinstance(a, int)}:
         raise CertificateValidationError(
-            f"Sunucu CertificateVerify'da teklif etmediğimiz SignatureScheme 0x{scheme:04x} kullandı "
+            f"Server used SignatureScheme 0x{scheme:04x} in CertificateVerify, which we did not offer "
             f"(RFC 8446 §4.4.3)."
         )
 
@@ -471,14 +500,14 @@ def verify_certificate_verify(
         if kind == "ecdsa":
             if not isinstance(pubkey, ec.EllipticCurvePublicKey):
                 raise CertificateValidationError(
-                    f"Sunucu ECDSA şeması (0x{scheme:04x}) bildirdi ama sertifikadaki "
-                    f"anahtar EC değil ({type(pubkey).__name__})."
+                    f"Server announced an ECDSA scheme (0x{scheme:04x}) but the key in the "
+                    f"certificate is not EC ({type(pubkey).__name__})."
                 )
             # RFC 8446 §4.2.3: TLS 1.3'te ECDSA şeması eğriye bağlıdır.
             want_curve = _ECDSA_SCHEME_CURVE[scheme]
             if pubkey.curve.name != want_curve:
                 raise CertificateValidationError(
-                    f"ECDSA şeması 0x{scheme:04x} {want_curve} eğrisi gerektirir ama sertifika anahtarı "
+                    f"ECDSA scheme 0x{scheme:04x} requires the {want_curve} curve but the certificate key is "
                     f"{pubkey.curve.name} (RFC 8446 §4.2.3)."
                 )
             pubkey.verify(signature, content, ec.ECDSA(getattr(_h, hash_name.upper())()))
@@ -486,8 +515,8 @@ def verify_certificate_verify(
         elif kind in ("rsa_pss_rsae", "rsa_pss_pss"):
             if not isinstance(pubkey, rsa.RSAPublicKey):
                 raise CertificateValidationError(
-                    f"Sunucu RSA şeması (0x{scheme:04x}) bildirdi ama sertifikadaki "
-                    f"anahtar RSA değil ({type(pubkey).__name__})."
+                    f"Server announced an RSA scheme (0x{scheme:04x}) but the key in the "
+                    f"certificate is not RSA ({type(pubkey).__name__})."
                 )
             algo = getattr(_h, hash_name.upper())()
             pubkey.verify(
@@ -499,12 +528,12 @@ def verify_certificate_verify(
 
         elif kind == "ed25519":
             if not isinstance(pubkey, ed25519.Ed25519PublicKey):
-                raise CertificateValidationError("Ed25519 şeması bildirildi ama anahtar Ed25519 değil.")
+                raise CertificateValidationError("Ed25519 scheme was announced but the key is not Ed25519.")
             pubkey.verify(signature, content)
 
         elif kind == "ed448":
             if not isinstance(pubkey, ed448.Ed448PublicKey):
-                raise CertificateValidationError("Ed448 şeması bildirildi ama anahtar Ed448 değil.")
+                raise CertificateValidationError("Ed448 scheme was announced but the key is not Ed448.")
             pubkey.verify(signature, content)
 
         elif kind == "mldsa":
@@ -512,28 +541,28 @@ def verify_certificate_verify(
                 from cryptography.hazmat.primitives.asymmetric import mldsa
             except ImportError as e:      # cryptography < 48: ML-DSA yok -> reddet
                 raise CertificateValidationError(
-                    f"ML-DSA şeması 0x{scheme:04x} bu 'cryptography' sürümünde desteklenmiyor."
+                    f"ML-DSA scheme 0x{scheme:04x} is not supported by this version of 'cryptography'."
                 ) from e
             # Şema anahtarın parametre kümesine bağlıdır (ML-DSA-44/65/87).
             want = getattr(mldsa, f"{hash_name}PublicKey", None)
             if want is None or not isinstance(pubkey, want):
                 raise CertificateValidationError(
-                    f"Sunucu {hash_name} şeması (0x{scheme:04x}) bildirdi ama sertifikadaki "
-                    f"anahtar {type(pubkey).__name__}."
+                    f"Server announced the {hash_name} scheme (0x{scheme:04x}) but the key in the "
+                    f"certificate is {type(pubkey).__name__}."
                 )
             pubkey.verify(signature, content)      # context=None == boş bağlam
 
     except InvalidSignature as e:
         raise CertificateValidationError(
-            "CertificateVerify imzası GEÇERSİZ — sunucu sertifikadaki özel anahtara "
-            "sahip olduğunu kanıtlayamadı. Bu güçlü bir MITM göstergesidir; "
-            "bağlantı reddedildi."
+            "INVALID CertificateVerify signature: the server could not prove that it owns the "
+            "private key of the certificate. This is a strong sign of a MITM; "
+            "connection refused."
         ) from e
     except CertificateValidationError:
         raise
     except Exception as e:
         raise CertificateValidationError(
-            f"CertificateVerify doğrulanırken beklenmeyen hata: {type(e).__name__}: {e}"
+            f"Unexpected error while verifying CertificateVerify: {type(e).__name__}: {e}"
         ) from e
 
     return scheme

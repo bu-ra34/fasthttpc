@@ -14,9 +14,14 @@ Kullanım:
     from fasthttpc.fingerprint import get_profile, ja3_hash
     profile = get_profile("chrome_131")
 """
+import copy
 import os
 import struct
 import hashlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .models.headers import Headers
 
 
                                                                                 
@@ -86,6 +91,19 @@ def _random_grease() -> int:
 #        safari270, firefox155 kısmi imzaları).
 #  [WK]  webkit.org "WebKit Features for Safari 27.2" (2026-10-26): güncel
 #        kararlı Safari 27.2.
+#
+# 0.9.0 profilleri (edge_159 / chrome_158_android / safari_27_ios):
+#  [CC2] clearcotelabs.com/ja4-fingerprint: Edge 153.0.4234.48 / Windows 11 ölçümü
+#        (2026-09-25) t13d1516h2_8daaf6152771_806a8c22fdea; "Edge leaves out 0xca34".
+#  [SF]  scrapfly.io JA4 veri tabanı (2027-01-01): aynı değer "Edge Windows" (10.199
+#        gözlem); safari_27'nin JA4'ü "Safari iOS" (6.654 gözlem).
+#  [CI3] curl-impersonate 1b9e99a7 (2026-12-30) tests/signatures: edge_120.0.2210.61_linux
+#        (Chrome 120 ile aynı h2 ve aynı başlık sırası; fark marka + UA), safari270_ios
+#        (TLS ve h2 safari270 ile AYNI; UA iPhone), safari_26.0_iOS (gerçek gezinme isteği).
+#  [CR2] Chromium 158.0.8127.37 net/base/features.cc, net/ssl/ssl_config_service.cc ve
+#        ssl_client_socket_impl.cc'de ClientHello'yu etkileyen Android dalı YOK;
+#        user_agent_utils.cc: "Linux; Android 10; K", "Mobile", UA-CH mobile=?1. Chrome 131
+#        sonrası gerçek bir Android yakalaması BULUNAMADI: TLS masaüstüyle aynı varsayıldı.
 # ---------------------------------------------------------------------------
 
 
@@ -749,6 +767,56 @@ PROFILES = {
 }
 
 
+# impersonate=None (sistem OpenSSL'i) ile HTTP/2: parmak izi değildir. RFC'nin 64 KB'lık
+# varsayılan penceresi her 16 KB DATA'da bir WINDOW_UPDATE demekti; büyük gövdede ~5 kat yavaş.
+PLAIN: "dict[str, Any]" = {"h2": {**PROFILES["default"]["h2"], "window_update": 15663105,
+                                  "settings": [(1, 65536), (2, 0), (4, 4194304), (6, 262144)]}}
+
+
+def _variant(base: str, *, drop_extensions: "tuple[str, ...]" = (), headers: "dict[str, str]",
+             **fields: Any) -> "dict[str, Any]":
+    """Aynı ağ yığınını paylaşan tarayıcı: ``base`` profili + değişen alanlar."""
+    p = copy.deepcopy(PROFILES[base])
+    p["extensions_order"] = [e for e in p["extensions_order"] if e not in drop_extensions]
+    for e in drop_extensions:
+        p.pop(e, None)
+    p["http_headers"]["default"] = [(k, headers.get(k, v)) for k, v in p["http_headers"]["default"]]
+    p.update(fields)
+    return p
+
+
+# Edge 159 (Windows; kararlı, 2026-12-10). Chromium'un ağ yığını, trust_anchors OLMADAN
+# (Edge kendi kök deposunu kullanır) [CC2][SF]. h2 ve başlık sırası Chrome'unki [CI3].
+PROFILES["edge_159"] = _variant(
+    "chrome_158", drop_extensions=("trust_anchors",),
+    headers={"sec-ch-ua": chrome_sec_ch_ua(159, "Microsoft Edge")},
+    user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
+
+# Chrome 158 (Android telefon) [CR2]: TLS/h2 masaüstüyle aynı, kimlik başlıkları mobil.
+PROFILES["chrome_158_android"] = _variant(
+    "chrome_158", headers={"sec-ch-ua-mobile": "?1", "sec-ch-ua-platform": '"Android"'},
+    user_agent=("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/158.0.0.0 Mobile Safari/537.36"))
+
+# Safari 27 (iPhone) [CI3]: TLS/h2 macOS ile aynı [SF]; iOS sürümü UA'da 18_7'de donuktur.
+PROFILES["safari_27_ios"] = _variant(
+    "safari_27", headers={},
+    user_agent=("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 "
+                "(KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1"))
+
+# Profilin karşılık geldiği tarayıcı sürümü ve bu sürümün kararlı olduğunun bilindiği gün.
+# Yalnızca GÜNCEL tutulan profiller; eski adlar (chrome_131 ...) bilerek seçilir, uyarılmaz.
+PROFILE_BROWSERS: "dict[str, tuple[str, int, str]]" = {
+    "chrome_158": ("chrome", 158, "2026-11-16"),
+    "chrome_158_android": ("chrome_android", 158, "2026-11-16"),
+    "edge_159": ("edge", 159, "2026-12-10"),
+    "firefox_160": ("firefox", 160, "2026-11-16"),
+    "safari_27": ("safari", 27, "2026-11-16"),
+    "safari_27_ios": ("safari", 27, "2026-11-16"),
+}
+
+
 # Eski/yaygın yazımlar için takma adlar. Yeni isim eklerken buraya da ekle.
 PROFILE_ALIASES = {
     "chrome": "chrome_158",
@@ -758,6 +826,9 @@ PROFILE_ALIASES = {
     "safari": "safari_27",
     "safari_17": "safari_18",
     "safari_27_2": "safari_27",
+    "edge": "edge_159",
+    "chrome_android": "chrome_158_android",
+    "safari_ios": "safari_27_ios",
 }
 
 
@@ -782,9 +853,9 @@ def get_profile(name: str | None) -> dict:
     canonical = PROFILE_ALIASES.get(name, name)
     if canonical not in PROFILES:
         raise ValueError(
-            f"Bilinmeyen TLS profili: {name!r}. "
-            f"Kullanılabilir profiller: {', '.join(available_profiles())}. "
-            f"Takma adlar: {', '.join(sorted(PROFILE_ALIASES))}."
+            f"Unknown TLS profile: {name!r}. "
+            f"Available profiles: {', '.join(available_profiles())}. "
+            f"Aliases: {', '.join(sorted(PROFILE_ALIASES))}."
         )
     profile = dict(PROFILES[canonical])
     profile["_name"] = canonical
@@ -857,7 +928,7 @@ def ja3_string_from_client_hello(client_hello: bytes) -> str:
         client_hello: TLS record header'ı DAHİL ham ClientHello.
     """
     if len(client_hello) < 5 or client_hello[0] != 0x16:
-        raise ValueError("Geçerli bir TLS handshake record'u değil.")
+        raise ValueError("Not a valid TLS handshake record.")
 
     body = client_hello[5 + 4:]  # record header + handshake header atlanır
     pos = 2 + 32                 # client_version + random
@@ -1022,7 +1093,7 @@ def akamai_h2_hash(profile_name: str | None) -> str:
 def _parse_client_hello_fields(client_hello: bytes) -> tuple[list[int], list[tuple[int, bytes]]]:
     """(cipher_suites, [(ext_type, payload), ...]) — record başlığı DAHİL ham CH."""
     if len(client_hello) < 9 or client_hello[0] != 0x16:
-        raise ValueError("Geçerli bir TLS handshake record'u değil.")
+        raise ValueError("Not a valid TLS handshake record.")
     body = client_hello[9:]
     pos = 34
     pos += 1 + body[pos]
@@ -1135,6 +1206,72 @@ def default_headers(profile_name: str | None) -> list[tuple[str, str]]:
             value = accept_encoding_for(profile_name)
         out.append((name, value))
     return out
+
+
+_ENTRIES: "dict[tuple[str | None, object, object], tuple[dict, list[tuple[bytes, bytes, bytes]]]]" = {}
+
+
+def default_entries(profile_name: str | None) -> "list[tuple[bytes, bytes, bytes]]":
+    """:func:`default_headers`, ``Headers`` iç biçiminde; profil ve çözücüler değişmedikçe aynı liste."""
+    from .models.headers import Headers
+    from .protocol.http1_parser import _BROTLI, _ZSTD
+    spec = PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]
+    key = (profile_name, _BROTLI, _ZSTD)
+    hit = _ENTRIES.get(key)
+    if hit is None or hit[0] is not spec:
+        hit = _ENTRIES[key] = (spec, Headers(default_headers(profile_name))._list)
+    return hit[1]
+
+
+def request_headers(profile_name: str | None, headers) -> "Headers":
+    """``Headers(merge_default_headers(...))`` ile aynı sonuç, varsayılanlar önceden kodlanmış."""
+    from .models.headers import Headers
+    items = headers.items() if hasattr(headers, "items") else list(headers or ())
+    out = Headers()
+    if not items:
+        out._list = list(default_entries(profile_name))
+        return out
+    given = [(k, v) for k, v in items if v is not None]
+    user = {k.lower() for k, _ in items}
+    out._list = [e for e in default_entries(profile_name) if e[1].decode("latin-1") not in user]
+    out._extend_set(given)
+    return out
+
+
+_H1_PLANS: "dict[str | None, tuple[dict, dict[bytes, int], list[tuple[bytes, bytes]]]]" = {}
+
+
+def h1_header_list(profile_name: str | None, headers: "Headers") -> "list[tuple[bytes, bytes]]":
+    """HTTP/1.1'de yazılacak (ad, değer) baytları: :func:`drop_h2_only_defaults`, sonra
+    :func:`order_h1`."""
+    spec = PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]
+    plan = _H1_PLANS.get(profile_name)
+    if plan is None or plan[0] is not spec:
+        order = spec["http_headers"]["h1_header_order"] or ()
+        plan = _H1_PLANS[profile_name] = (
+            spec, {n.encode("latin-1"): i for i, n in enumerate(order)},
+            [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in default_headers(profile_name)
+             if k.lower() in H1_DROPPED_DEFAULTS])
+    _, rank, dropped = plan
+    lst = [e for e in headers._list if (e[1], e[2]) not in dropped] if dropped else headers._list
+    if rank:
+        last, get = len(rank), rank.get
+        lst = sorted(lst, key=lambda e: get(e[1], last))        # kararlı: eşitler ekleniş sırasında
+    return [(k, v) for k, _, v in lst]
+
+
+def h1_header_block(profile_name: str | None, headers: "Headers", cache: dict) -> bytes:
+    """:func:`h1_header_list`'in yazılacak biçimi (``ad: değer\\r\\n``...). Aynı başlıklar yinelendikçe
+    ``cache``'ten gelir; önbellek çağıranındır (oturum), çünkü değerler gizli olabilir."""
+    key = (profile_name, id(PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]),
+           tuple(headers._list))
+    block = cache.get(key)
+    if block is None:
+        block = b"".join([b"%b: %b\r\n" % kv for kv in h1_header_list(profile_name, headers)])
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = block
+    return block
 
 
 def merge_default_headers(profile_name: str | None, headers) -> list[tuple[str, str]]:

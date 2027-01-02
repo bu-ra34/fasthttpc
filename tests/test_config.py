@@ -82,7 +82,7 @@ def test_keepalive_siniri_release_de_uygulanir():
     for _ in range(2):
         c = HTTPConnection(origin)
         c.is_closed = False
-        s.pool._get_semaphore(origin).acquire()
+        s.pool._origin_locked(origin).busy += 1
         conns.append(c)
     for c in conns:
         s.pool.release(c)
@@ -93,7 +93,7 @@ def test_keepalive_siniri_release_de_uygulanir():
 # --- verify --------------------------------------------------------------
 
 def test_verify_false_desteklenmez():
-    with pytest.raises(ValueError, match="desteklenmez"):
+    with pytest.raises(ValueError, match="not supported"):
         Session(verify=False)
 
 
@@ -131,6 +131,7 @@ def test_verify_negotiate_e_tasinir(tmp_path, monkeypatch):
     class FakeConn:
         tls_established = False
         h2_conn = None
+        opening = False
         socket = object()
 
         def close(self):
@@ -144,7 +145,7 @@ def test_verify_negotiate_e_tasinir(tmp_path, monkeypatch):
         seen["port"] = port
         raise ConnectionError("test: el sıkışma kesildi")
 
-    monkeypatch.setattr(s.pool, "acquire", lambda url, timeout=None: FakeConn())
+    monkeypatch.setattr(s.pool, "acquire", lambda url, timeout=None, multiplex=False: FakeConn())
     monkeypatch.setattr(s.pool, "release", lambda conn: None)
     monkeypatch.setattr(session_mod.TLSAdapter, "negotiate", staticmethod(fake_negotiate))
     with pytest.raises(ConnectionError):

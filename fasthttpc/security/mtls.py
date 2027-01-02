@@ -55,15 +55,15 @@ def _illegal(msg: str) -> MtlsProtocolError:
 
 def _check_header(msg: bytes, name: str) -> memoryview:
     if len(msg) < 4 or msg[0] != HS_CERTIFICATE_REQUEST:
-        raise _decode(f"{name} başlığı bozuk.")
+        raise _decode(f"malformed {name} header.")
     if int.from_bytes(msg[1:4], "big") != len(msg) - 4:
-        raise _decode(f"{name} uzunluğu mesajla uyuşmuyor.")
+        raise _decode(f"{name} length does not match the message.")
     return memoryview(msg)[4:]
 
 
 def _u16_list(data: bytes, what: str) -> "list[int]":
     if len(data) < 2 or len(data) % 2:
-        raise _decode(f"{what} uzunluğu geçersiz.")
+        raise _decode(f"invalid {what} length.")
     return [struct.unpack_from("!H", data, i)[0] for i in range(0, len(data), 2)]
 
 
@@ -71,11 +71,11 @@ def _dn_list(data: bytes, what: str) -> "list[bytes]":
     out, cur = [], 0
     while cur < len(data):
         if cur + 2 > len(data):
-            raise _decode(f"{what} DN başlığı kesik.")
+            raise _decode(f"truncated {what} DN header.")
         n = struct.unpack_from("!H", data, cur)[0]
         cur += 2
         if n == 0 or cur + n > len(data):
-            raise _decode(f"{what} DN uzunluğu geçersiz.")
+            raise _decode(f"invalid {what} DN length.")
         out.append(bytes(data[cur:cur + n]))
         cur += n
     return out
@@ -108,39 +108,39 @@ def _parse_cr13(msg: bytes) -> CertRequest13:
     """
     body = bytes(_check_header(msg, "CertificateRequest"))
     if not body:
-        raise _decode("CertificateRequest gövdesi boş.")
+        raise _decode("CertificateRequest body is empty.")
     clen = body[0]
     if 1 + clen + 2 > len(body):
-        raise _decode("CertificateRequest context/extension başlığı kesik.")
+        raise _decode("Truncated CertificateRequest context/extension header.")
     ctx = body[1:1 + clen]
     if ctx:
-        raise _illegal("el sıkışma CertificateRequest'inde certificate_request_context boş olmalı "
+        raise _illegal("certificate_request_context must be empty in a handshake CertificateRequest "
                        "(RFC 8446 §4.3.2).")
     elen = struct.unpack_from("!H", body, 1 + clen)[0]
     cur = 3 + clen
     if cur + elen != len(body):
-        raise _decode("CertificateRequest extension uzunluğu tutarsız.")
+        raise _decode("Inconsistent CertificateRequest extension length.")
     exts: "dict[int, bytes]" = {}
     while cur < len(body):
         if cur + 4 > len(body):
-            raise _decode("CertificateRequest extension başlığı kesik.")
+            raise _decode("Truncated CertificateRequest extension header.")
         et, el = struct.unpack_from("!HH", body, cur)
         cur += 4
         if cur + el > len(body):
-            raise _decode("CertificateRequest extension gövdesi kesik.")
+            raise _decode("Truncated CertificateRequest extension body.")
         if et in exts:
-            raise _illegal(f"CertificateRequest'te tekrarlanan extension {et}.")
+            raise _illegal(f"Repeated extension {et} in CertificateRequest.")
         exts[et] = body[cur:cur + el]
         cur += el
 
     def vec16(ext: int, what: str) -> bytes:
         d = exts[ext]
         if len(d) < 2 or struct.unpack_from("!H", d)[0] != len(d) - 2:
-            raise _decode(f"{what} vektör uzunluğu tutarsız.")
+            raise _decode(f"inconsistent {what} vector length.")
         return d[2:]
 
     if EXT_SIGNATURE_ALGORITHMS not in exts:
-        raise MtlsProtocolError("missing_extension: CertificateRequest signature_algorithms içermiyor "
+        raise MtlsProtocolError("missing_extension: CertificateRequest has no signature_algorithms "
                                 "(RFC 8446 §4.3.2).", AL_MISSING_EXTENSION)
     sigalgs = _u16_list(vec16(EXT_SIGNATURE_ALGORITHMS, "signature_algorithms"), "signature_algorithms")
     cert_sigs = None
@@ -151,7 +151,7 @@ def _parse_cr13(msg: bytes) -> CertRequest13:
     if EXT_CERTIFICATE_AUTHORITIES in exts:
         raw = vec16(EXT_CERTIFICATE_AUTHORITIES, "certificate_authorities")
         if not raw:
-            raise _decode("certificate_authorities boş olamaz.")
+            raise _decode("certificate_authorities cannot be empty.")
         cas = _dn_list(raw, "certificate_authorities")
     return CertRequest13(bytes(ctx), sigalgs, cert_sigs, cas)
 
@@ -230,25 +230,25 @@ def _parse_cr12(msg: bytes) -> CertRequest12:
     try:
         tn = body[0]
         if tn == 0:
-            raise _decode("certificate_types boş olamaz.")
+            raise _decode("certificate_types cannot be empty.")
         types = list(body[1:1 + tn])
         cur = 1 + tn
         if len(types) != tn:
-            raise _decode("certificate_types kesik.")
+            raise _decode("Truncated certificate_types.")
         sl = struct.unpack_from("!H", body, cur)[0]
         cur += 2
         sig_raw = body[cur:cur + sl]
         if len(sig_raw) != sl:
-            raise _decode("supported_signature_algorithms kesik.")
+            raise _decode("Truncated supported_signature_algorithms.")
         sigalgs = _u16_list(sig_raw, "supported_signature_algorithms")
         cur += sl
         cl = struct.unpack_from("!H", body, cur)[0]
         cur += 2
         if cur + cl != len(body):
-            raise _decode("certificate_authorities uzunluğu gövdeyle tutarsız.")
+            raise _decode("certificate_authorities length does not match the body.")
         cas = _dn_list(body[cur:cur + cl], "certificate_authorities")
     except (IndexError, struct.error) as e:
-        raise _decode("CertificateRequest kesik.") from e
+        raise _decode("Truncated CertificateRequest.") from e
     return CertRequest12(types, sigalgs, cas)
 
 

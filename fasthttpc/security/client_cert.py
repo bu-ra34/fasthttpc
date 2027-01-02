@@ -27,7 +27,7 @@ import logging
 import os
 import stat
 import threading
-from typing import Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger("fasthttpc.security.client_cert")
 
@@ -67,12 +67,12 @@ def _read_secret_file(path, secret: bool = True) -> bytearray:
                 mode = None
             if secret and mode is not None and os.name == "posix" and (mode & 0o077):
                 logger.warning(
-                    "İstemci anahtar/sertifika dosyasının izinleri geniş (%s, mod %s): "
-                    "yalnızca sahibi okuyabilmeli (chmod 600).",
+                    "The client key/certificate file has loose permissions (%s, mode %s): "
+                    "only its owner should be able to read it (chmod 600).",
                     p, oct(stat.S_IMODE(mode)))
             data = bytearray(f.read())
     except OSError as e:
-        raise ClientCertError(f"İstemci sertifika dosyası okunamadı: {p}: {e.strerror or e}") from e
+        raise ClientCertError(f"Could not read the client certificate file: {p}: {e.strerror or e}") from e
     return data
 
 
@@ -83,13 +83,13 @@ def _pw(password) -> "Optional[bytearray]":
         return bytearray(password.encode("utf-8"))
     if isinstance(password, (bytes, bytearray)):
         return bytearray(password)
-    raise ClientCertError("Anahtar parolası str veya bytes olmalı.")
+    raise ClientCertError("Key password must be str or bytes.")
 
 
 class ClientCert:
     """Yüklenmiş istemci kimliği: sertifika zinciri (leaf ilk) + özel anahtar."""
 
-    __slots__ = ("_chain", "_key", "_kind", "_curve", "_lock", "identity",
+    __slots__ = ("_chain", "_key", "_kind", "_curve", "_lock", "_contexts", "identity",
                  "_issuer_dns", "_chain_sigs")
 
     def __init__(self, chain_der: "list[bytes]", private_key, *, _validated: bool = False):
@@ -98,33 +98,34 @@ class ClientCert:
         from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
         if not chain_der:
-            raise ClientCertError("İstemci sertifika zinciri boş.")
+            raise ClientCertError("Client certificate chain is empty.")
         leaf = x509.load_der_x509_certificate(chain_der[0])
         if isinstance(private_key, rsa.RSAPrivateKey):
             if private_key.key_size < MIN_RSA_BITS:
                 raise ClientCertError(
-                    f"RSA istemci anahtarı çok kısa ({private_key.key_size} bit); en az {MIN_RSA_BITS} gerekir.")
+                    f"RSA client key is too short ({private_key.key_size} bits); at least {MIN_RSA_BITS} is required.")
             kind, curve = "rsa", None
         elif isinstance(private_key, ec.EllipticCurvePrivateKey):
             if private_key.curve.name not in ("secp256r1", "secp384r1"):
                 raise ClientCertError(
-                    f"Desteklenmeyen EC eğrisi {private_key.curve.name!r}; yalnızca P-256 ve P-384.")
+                    f"Unsupported EC curve {private_key.curve.name!r}; only P-256 and P-384.")
             kind, curve = "ec", private_key.curve.name
         elif isinstance(private_key, ed25519.Ed25519PrivateKey):
             kind, curve = "ed25519", None
         else:
             raise ClientCertError(
-                f"Desteklenmeyen istemci anahtar türü {type(private_key).__name__}; "
-                f"RSA, ECDSA (P-256/P-384) veya Ed25519 olmalı.")
+                f"Unsupported client key type {type(private_key).__name__}; "
+                f"it must be RSA, ECDSA (P-256/P-384) or Ed25519.")
         spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
         if private_key.public_key().public_bytes(*spki) != leaf.public_key().public_bytes(*spki):
-            raise ClientCertError("Özel anahtar, istemci sertifikasının (leaf) açık anahtarıyla eşleşmiyor.")
+            raise ClientCertError("The private key does not match the public key of the client certificate (leaf).")
 
         self._chain = [bytes(d) for d in chain_der]
         self._key = private_key
         self._kind = kind
         self._curve = curve
         self._lock = threading.Lock()
+        self._contexts: "dict[Any, Any]" = {}        # impersonate=None: kurulmuş ssl bağlamları
         self.identity = "cert:" + hashlib.sha256(self._chain[0]).hexdigest()
         # CA filtresi için: zincirdeki her sertifikanın issuer ve subject DN'leri (DER)
         dns: list = []
@@ -143,7 +144,7 @@ class ClientCert:
             nb = getattr(leaf, "not_valid_after_utc", None) or leaf.not_valid_after.replace(
                 tzinfo=datetime.timezone.utc)
             if nb < now:
-                logger.warning("İstemci sertifikasının süresi dolmuş (%s).", nb.isoformat())
+                logger.warning("The client certificate has expired (%s).", nb.isoformat())
         except Exception:  # pragma: no cover - yalnızca bilgi amaçlı
             pass
 
@@ -166,20 +167,20 @@ class ClientCert:
             try:
                 certs = x509.load_pem_x509_certificates(bytes(cert_data))
             except ValueError as e:
-                raise ClientCertError(f"PEM sertifika okunamadı ({os.fspath(cert)}): geçerli CERTIFICATE bulunamadı.") from e
+                raise ClientCertError(f"Could not read the PEM certificate ({os.fspath(cert)}): no valid CERTIFICATE found.") from e
             src = key_data if key_data is not None else cert_data
             if b"PRIVATE KEY" not in bytes(src):
                 raise ClientCertError(
-                    "PEM içinde özel anahtar bulunamadı; cert=(cert.pem, key.pem) biçimini kullanın.")
+                    "No private key found in the PEM; use the cert=(cert.pem, key.pem) form.")
             try:
                 priv = load_pem_private_key(bytes(src), bytes(pw) if pw is not None else None)
             except TypeError as e:
-                raise ClientCertError("Özel anahtar şifreli ama parola verilmedi.") from e
+                raise ClientCertError("The private key is encrypted but no password was given.") from e
             except ValueError as e:
                 raise ClientCertError(
-                    "Özel anahtar çözülemedi (parola yanlış veya anahtar bozuk/desteklenmeyen biçimde).") from e
+                    "Could not decrypt the private key (wrong password, or a corrupted/unsupported key).") from e
             except Exception as e:  # UnsupportedAlgorithm vb.
-                raise ClientCertError(f"Özel anahtar çözülemedi: {type(e).__name__}") from e
+                raise ClientCertError(f"Could not load the private key: {type(e).__name__}") from e
             return cls._from_objects(certs, priv)
         finally:
             _zero(cert_data)
@@ -198,11 +199,11 @@ class ClientCert:
                 key, cert, extra = pkcs12.load_key_and_certificates(
                     bytes(data), bytes(pw) if pw is not None else None)
             except ValueError as e:
-                raise ClientCertError("PKCS#12 çözülemedi (parola yanlış veya dosya bozuk).") from e
+                raise ClientCertError("Could not decrypt the PKCS#12 file (wrong password or corrupted file).") from e
             except Exception as e:
-                raise ClientCertError(f"PKCS#12 çözülemedi: {type(e).__name__}") from e
+                raise ClientCertError(f"Could not load the PKCS#12 file: {type(e).__name__}") from e
             if key is None or cert is None:
-                raise ClientCertError("PKCS#12 dosyası anahtar ve sertifika içermiyor.")
+                raise ClientCertError("The PKCS#12 file has no key and certificate.")
             return cls._from_objects([cert, *(extra or [])], key)
         finally:
             _zero(data)
@@ -215,7 +216,7 @@ class ClientCert:
         want = priv.public_key().public_bytes(*spki)
         leaf = next((c for c in certs if c.public_key().public_bytes(*spki) == want), None)
         if leaf is None:
-            raise ClientCertError("Özel anahtarla eşleşen sertifika bulunamadı.")
+            raise ClientCertError("No certificate matching the private key was found.")
         ders = [leaf.public_bytes(serialization.Encoding.DER)]
         ders += [c.public_bytes(serialization.Encoding.DER) for c in certs if c is not leaf]
         return cls(ders, priv)
@@ -230,7 +231,7 @@ class ClientCert:
         if isinstance(value, (tuple, list)) and 1 <= len(value) <= 3:
             return cls.from_pem(*value)
         raise ClientCertError(
-            "cert= bir yol, (cert, key), (cert, key, parola) veya ClientCert olmalı.")
+            "cert= must be a path, (cert, key), (cert, key, password) or a ClientCert.")
 
     # ----------------------------------------------------------------- sorgular
     @property
@@ -284,9 +285,9 @@ class ClientCert:
 
         key = self._key
         if key is None:
-            raise ClientCertError("İstemci sertifikası kapatılmış (close()).")
+            raise ClientCertError("The client certificate is closed (close()).")
         if scheme not in self.schemes(tls12):
-            raise ClientCertError(f"Anahtar 0x{scheme:04x} imza şemasını desteklemiyor.")
+            raise ClientCertError(f"The key does not support signature scheme 0x{scheme:04x}.")
         if scheme == ED25519:
             return key.sign(data)
         h = getattr(hashes, _HASH_OF[scheme])()
@@ -301,18 +302,44 @@ class ClientCert:
         """Özel anahtar referansını bırakır (ardından sign() başarısız olur)."""
         with self._lock:
             self._key = None
+            self._contexts.clear()
+
+    # ------------------------------------------------- impersonate=None (sistem OpenSSL'i)
+    def _openssl_context(self, key: Any, build: "Callable[[], Any]") -> Any:
+        """Bu sertifikayla kurulmuş ``ssl.SSLContext`` (aynı ayarlar için bir kez kurulur)."""
+        ctx = self._contexts.get(key)
+        if ctx is None:
+            ctx = build()
+            with self._lock:
+                if self._key is not None:
+                    self._contexts[key] = ctx
+        return ctx
+
+    def _export_pem(self, password: bytes) -> bytes:
+        """Parolayla şifrelenmiş anahtar + zincir (PEM)."""
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import (BestAvailableEncryption, Encoding,
+                                                                  PrivateFormat)
+        with self._lock:
+            key = self._key
+        if key is None:
+            raise ClientCertError("The client certificate is closed (close()).")
+        out: bytes = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(password))
+        for der in self._chain:
+            out += x509.load_der_x509_certificate(der).public_bytes(Encoding.PEM)
+        return out
 
     def __repr__(self) -> str:
         return f"<ClientCert {self._kind} {self.identity[:17]}…{' closed' if self._key is None else ''}>"
 
     def __reduce__(self):
-        raise TypeError("ClientCert pickle/kopyalanamaz (özel anahtar sızıntısını önlemek için).")
+        raise TypeError("ClientCert cannot be pickled/copied (to prevent leaking the private key).")
 
     def __copy__(self):
-        raise TypeError("ClientCert kopyalanamaz.")
+        raise TypeError("ClientCert cannot be copied.")
 
     def __deepcopy__(self, memo):
-        raise TypeError("ClientCert kopyalanamaz.")
+        raise TypeError("ClientCert cannot be copied.")
 
 
 def _cert_sig_schemes(cert) -> frozenset:

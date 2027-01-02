@@ -344,7 +344,7 @@ def test_mldsa_bozuk_imza_reddedilir(tmp_path):
     ca = tmp_path / "ca.pem"
     ca.write_bytes(p.ca_pem())
     conn = TLSClientConnection("example.com", "chrome_158", ca_path=str(ca))
-    with pytest.raises(Exception, match="GEÇERSİZ|CertificateVerify"):
+    with pytest.raises(Exception, match="INVALID|CertificateVerify"):
         handshake(conn, FakeTLS13Server(p, alpn="h2", tamper={"bad_cv_sig"}))
     assert not conn.handshake_complete
 
@@ -356,7 +356,7 @@ def test_mldsa_teklif_etmeyen_profilde_reddedilir(tmp_path):
     ca = tmp_path / "ca.pem"
     ca.write_bytes(p.ca_pem())
     conn = TLSClientConnection("example.com", "firefox_160", ca_path=str(ca))
-    with pytest.raises(Exception, match="teklif etmediğimiz"):
+    with pytest.raises(Exception, match="did not offer"):
         handshake(conn, FakeTLS13Server(p, alpn="h2"))
 
 

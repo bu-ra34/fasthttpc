@@ -281,7 +281,7 @@ def test_hrr_sonrasi_psk_secimi_protokol_ihlali(pki, trust, monkeypatch):
     srv = FakeTLS13Server(pki, hrr_group=0x0017, tamper={"force_psk"})
     conn = TLSClientConnection(HOST, "chrome_131", impersonator=_HRRImpersonator(HOST, profile="chrome_131"),
                                **trust)
-    with pytest.raises(TLSError, match="HRR sonrası"):
+    with pytest.raises(TLSError, match="after HRR"):
         handshake(conn, srv)
 
 
@@ -289,7 +289,7 @@ def test_teklif_edilmemis_psk_reddedilir(pki, trust):
     """Bayrak kapalı, PSK teklif etmedik; sunucu yine de pre_shared_key seçerse protokol ihlali."""
     st.enable_resumption(False)
     conn = TLSClientConnection(HOST, "chrome_131", **trust)
-    with pytest.raises(TLSError, match="teklif etmediğimiz"):
+    with pytest.raises(TLSError, match="did not offer"):
         handshake(conn, FakeTLS13Server(pki, tamper={"force_psk"}))
 
 

@@ -1,0 +1,2 @@
+# Fuzz girdileri bayt bayt aynı kalmalı (satır sonu çevrilmesin).
+tests/fuzz_girdileri/** -text

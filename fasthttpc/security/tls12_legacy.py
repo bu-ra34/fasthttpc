@@ -98,11 +98,11 @@ def normalize_legacy(value) -> bool:
         return value
     if isinstance(value, str) and value.lower() in ("tls1.0", "tls1.1", "tls1", "ssl3"):
         raise ValueError(
-            f"legacy_tls={value!r}: TLS 1.0/1.1 ve SSLv3 DESTEKLENMİYOR (BEAST/implicit IV, "
-            f"MD5+SHA-1 PRF, RFC 8996 ile kullanımdan kaldırıldı). legacy_tls=True yalnızca "
-            f"TLS 1.2'nin CBC/statik-RSA/EMS'siz eski sunucularını açar."
+            f"legacy_tls={value!r}: TLS 1.0/1.1 and SSLv3 are NOT SUPPORTED (BEAST/implicit IV, "
+            f"MD5+SHA-1 PRF, deprecated by RFC 8996). legacy_tls=True only enables old "
+            f"TLS 1.2 servers with CBC/static RSA/without EMS."
         )
-    raise TypeError(f"legacy_tls bool olmalı (True/False), verilen: {value!r}")
+    raise TypeError(f"legacy_tls must be a bool (True/False), got: {value!r}")
 
 
 # --------------------------------------------------------------------------
@@ -125,7 +125,7 @@ def derive_cbc_keys(suite: Suite, master: bytes, server_random: bytes, client_ra
 # --------------------------------------------------------------------------
 def _bad_mac() -> "object":
     # TEK mesaj/TEK alert: padding hatası, MAC hatası ve yapısal hata birbirinden ayırt edilemez.
-    return _err(AL_BAD_RECORD_MAC, "bad_record_mac", "TLS record'u doğrulanamadı.")
+    return _err(AL_BAD_RECORD_MAC, "bad_record_mac", "could not authenticate the TLS record.")
 
 
 class CBCRecordCipher:
@@ -147,7 +147,7 @@ class CBCRecordCipher:
     def _check_seq(self) -> None:
         if self.seq >= SEQ_LIMIT:
             raise _err(AL_INTERNAL_ERROR, "internal_error",
-                       "Sequence number 2^64-1'e ulaştı — bağlantı kapatılmalı (RFC 5246 §6.1).")
+                       "Sequence number reached 2^64-1, the connection must be closed (RFC 5246 §6.1).")
 
     def _mac(self, seq8: bytes, ctype: int, version: bytes, data: bytes) -> bytes:
         h = hmac.new(self.mac_key, digestmod=self.suite.mac_hash)
@@ -262,12 +262,12 @@ def rsa_client_key_exchange(leaf, client_version: int) -> "tuple[bytes, bytes]":
     pub = leaf.public_key()
     if not isinstance(pub, rsa.RSAPublicKey):
         raise _err(AL_BAD_CERTIFICATE, "bad_certificate",
-                   f"Statik RSA suite'i RSA sertifikası gerektirir ama anahtar {type(pub).__name__}.")
+                   f"A static RSA suite requires an RSA certificate but the key is {type(pub).__name__}.")
     try:
         ku = leaf.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
         if isinstance(ku, KeyUsage) and not ku.key_encipherment:
             raise _err(AL_BAD_CERTIFICATE, "bad_certificate",
-                       "Sertifika KeyUsage'ı keyEncipherment içermiyor; statik RSA için kullanılamaz.")
+                       "The certificate KeyUsage has no keyEncipherment; it cannot be used for static RSA.")
     except x509.ExtensionNotFound:
         pass
     pms = struct.pack("!H", client_version) + os.urandom(46)
@@ -296,4 +296,5 @@ def tls_info(state: Optional[dict]) -> dict:
         "secure_renegotiation": st.get("secure_renegotiation", True),
         "forward_secret": st.get("forward_secret", True),
         "legacy_tls": st.get("legacy_tls", False),
+        "ech": st.get("ech", False),
     }

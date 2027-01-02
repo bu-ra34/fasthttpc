@@ -7,14 +7,38 @@ from fasthttpc import Session
 with Session(proxy="http://user:pass@proxy.local:3128") as s:
     s.get("https://example.com")
 
+# The same over TLS: the connection to the proxy itself is encrypted
+with Session(proxy="https://user:pass@proxy.example:443") as s:
+    s.get("https://example.com")
+
 # SOCKS5 (no-auth or username/password, RFC 1929; names are resolved by the proxy)
 with Session(proxies={"https": "socks5://u:p@127.0.0.1:1080"}) as s:
     s.get("https://example.com")
 ```
 
+`proxy=` can also be given per request (`s.get(url, proxy="http://...")`). It
+replaces the session's proxies, the rotation and the environment for that request,
+redirects included; `proxy=None` means no proxy for it. Connections through
+different proxies are never shared.
+
 TLS, and therefore the fingerprint, is always established **inside** the
 tunnel with fasthttpc's own stack; the proxy only carries TCP bytes.
-`https://` proxies (TLS to the proxy itself) are not supported.
+
+## `https://` proxies
+
+With an `https://` proxy URL (default port 443) the connection to the proxy is TLS
+too, so CONNECT, the proxy password and, for plain `http://` URLs, the whole request
+are hidden from the network between you and the proxy. HTTP/1.1, HTTP/2 and
+WebSocket targets work through it, in `Session` and `AsyncSession`.
+
+- The proxy's certificate and name are verified against the proxy's host, with the
+  session's `verify` (so a `verify="ca.pem"` bundle must also contain the proxy's
+  root). A failure raises `ProxyError` before any CONNECT or password is sent.
+- This outer TLS is always made by the system's OpenSSL, without a browser
+  fingerprint; only the proxy can see it. The target still sees the profile's
+  ClientHello. Client certificates (`cert=`) are never offered to the proxy.
+- `AsyncSession(impersonate=None)` needs Python 3.11+ for it on asyncio: older
+  versions cannot run TLS inside TLS and raise `ProxyError`.
 
 ## Plain `http://` through a proxy
 
@@ -51,7 +75,7 @@ With `trust_env=True` (the default, as in requests and httpx) and no
   `proxies={}` means "no proxy at all". `trust_env=False` never reads the
   environment.
 - Variables are read once, when the session is created.
-- Unsupported schemes (`https://` proxies, `socks4://`, ...) are not ignored
+- Unsupported schemes (`socks4://`, ...) are not ignored
   silently: the request that would use such a proxy raises `ValueError`
   naming the variable. Use `trust_env=False` or `proxies={}` to opt out.
 - In a CGI environment (`REQUEST_METHOD` set), uppercase `HTTP_PROXY` is
@@ -75,5 +99,4 @@ Notes:
 - HTTP/3 (UDP) is never used through a proxy (also when the proxy comes from
   the environment); with `http3="force"` a proxied request raises
   `ConnectionError`.
-- `AsyncSession(impersonate=None)` (stdlib `ssl`) also works through a proxy,
-  on every supported Python version.
+- `impersonate=None` (OpenSSL) also works through a proxy, in both clients.

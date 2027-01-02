@@ -7,6 +7,7 @@ history ve links özelliklerini içerir.
 from __future__ import annotations
 
 import codecs
+import functools
 import http
 import io
 import json as jsonlib
@@ -19,6 +20,8 @@ from typing import (
     List, Optional, Protocol, TypeVar,
 )
 from .headers import Headers
+from ..exceptions import HTTPStatusError
+from ..sse import EventStreamParser, ServerSentEvent, check_content_type
 from ..streaming import (
     DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder, LineSplitter, Rechunker, TextRechunker,
     StreamConsumed, StreamClosed, ResponseNotRead,
@@ -55,6 +58,22 @@ class AsyncBodyStream(Protocol):
     async def aclose(self) -> None: ...
 
 
+@functools.lru_cache(maxsize=64)
+def _text_codec(name: str) -> str:
+    """Sunucunun verdiği charset adı metin çözebiliyorsa o, yoksa ``utf-8``. Python'un zlib gibi
+    metin olmayan, ``idna`` gibi gövdede anlamsız ve hata veren kodlayıcıları kullanılmaz."""
+    if not name.isascii():
+        return "utf-8"
+    try:
+        if codecs.lookup(name).name in ("idna", "punycode", "undefined", "unicode-escape", "raw-unicode-escape"):
+            return "utf-8"
+        b"a".decode(name)
+        codecs.getincrementaldecoder(name)
+    except (LookupError, ValueError):
+        return "utf-8"
+    return name
+
+
 _CHARSET_RE = re.compile(r"""charset\s*=\s*["']?([^\s;"']+)""", re.IGNORECASE)
 
 
@@ -87,13 +106,6 @@ class _Elapsed(float):
 
     def total_seconds(self) -> float:
         return float(self)
-
-
-class HTTPStatusError(Exception):
-    """4xx veya 5xx HTTP hatalarında fırlatılır."""
-    def __init__(self, message: str, response: "Response"):
-        super().__init__(message)
-        self.response = response
 
 
 def _reason(status: int) -> str:
@@ -156,6 +168,8 @@ class Response:
         self._url: Optional[str]           = None
         self._encoding: Optional[str]      = None
         self.http_version: str             = "HTTP/1.1"   # "HTTP/2" ise h2 üzerinden geldi
+        # Gövde önbellekten geldi (``Session(cache=...)``: taze kayıt ya da 304).
+        self.from_cache: bool              = False
         # TLS el sıkışması özeti (sürüm, suite, EMS/EtM/güvenli renegotiation görünürlüğü); düz
         # HTTP/mock taşıma ise None. Bkz. security/tls12_legacy.tls_info.
         self.tls_info: Optional[dict[str, Any]] = None
@@ -193,11 +207,7 @@ class Response:
         byte'lar ``replace`` ile). Eski kullanım ``r.text()`` ve
         ``r.text(encoding="latin-1", errors="strict")`` da çalışır.
         """
-        try:
-            s = self.body.decode(self.encoding, errors="replace")
-        except LookupError:            # bilinmeyen charset adı
-            s = self.body.decode("utf-8", errors="replace")
-        return _Text(s, self.body)
+        return _Text(self.body.decode(_text_codec(self.encoding), errors="replace"), self.body)
 
     @property
     def elapsed(self) -> float:
@@ -247,21 +257,22 @@ class Response:
         """Akış gövdesinin kalanını okuyup ``_body``'ye koyar (senkron)."""
         if self._astream is not None:
             raise ResponseNotRead(
-                "Akış yanıtı: gövdeyi okumak için 'await r.aread()' ya da aiter_* kullanın.")
+                "Streaming response: use 'await r.aread()' or aiter_* to read the body.")
         if self._consumed:
-            raise StreamConsumed("Gövde iter_* ile zaten tüketildi; content yok.")
+            raise StreamConsumed("Body was already consumed with iter_*; there is no content.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         self._body = b"".join(self._decoded())
 
     def _check_sync(self) -> None:
         if self._astream is not None:
-            raise RuntimeError("Async akış yanıtı: aiter_*/aread kullanın.")
+            raise RuntimeError("Async streaming response: use aiter_*/aread.")
 
     def _get_decoder(self) -> IncrementalDecoder:
         if self._decoder is None:
             self._decoder = IncrementalDecoder(self.headers.get("content-encoding", "") or "",
-                                               self._max_decompressed_size)
+                                               self._max_decompressed_size,
+                                               partial=self.status_code == 206)
         return self._decoder
 
     def _raw_chunks(self) -> Iterator[bytes]:
@@ -272,9 +283,9 @@ class Response:
                 yield self._body
             return
         if self._consumed:
-            raise StreamConsumed("Akış gövdesi zaten tüketildi.")
+            raise StreamConsumed("Streaming body was already consumed.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         st = self._stream
         assert st is not None   # _body None ise akış modundayız
         while True:
@@ -320,10 +331,7 @@ class Response:
         return self.iter_bytes(chunk_size)
 
     def _text_decoder(self) -> codecs.IncrementalDecoder:
-        try:
-            return codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        except LookupError:
-            return codecs.getincrementaldecoder("utf-8")(errors="replace")
+        return codecs.getincrementaldecoder(_text_codec(self.encoding))(errors="replace")
 
     def iter_text(self, chunk_size: "int | None" = None) -> Iterator[str]:
         """Gövde ``str`` parçaları (çok baytlı karakterler parça sınırında bölünmez)."""
@@ -350,6 +358,19 @@ class Response:
                 yield conv(ln)
         for ln in splitter.flush():
             yield conv(ln)
+
+    def iter_sse(self) -> "Iterator[ServerSentEvent]":
+        """Server-Sent Events akışındaki olaylar (``Content-Type: text/event-stream``), geldikleri
+        anda. Yanıtı ``stream=True`` ile isteyin; aksi hâlde akışın bitmesi beklenir::
+
+            with s.get(url, stream=True) as r:
+                for ev in r.iter_sse():
+                    print(ev.event, ev.data)
+        """
+        check_content_type(self.headers.get("content-type"))
+        parser = EventStreamParser()
+        for c in self._decoded():
+            yield from parser.feed(c)
 
     def _line_conv(self, decode_unicode: bool) -> "Callable[[bytes], bytes | str]":
         if not decode_unicode:
@@ -392,7 +413,7 @@ class Response:
     # -- async ---------------------------------------------------------
     def _acheck(self) -> None:
         if self._stream is not None:
-            raise RuntimeError("Senkron akış yanıtı: iter_* kullanın.")
+            raise RuntimeError("Sync streaming response: use iter_*.")
 
     async def _araw_chunks(self) -> AsyncGenerator[bytes, None]:
         self._acheck()
@@ -401,9 +422,9 @@ class Response:
                 yield self._body
             return
         if self._consumed:
-            raise StreamConsumed("Akış gövdesi zaten tüketildi.")
+            raise StreamConsumed("Streaming body was already consumed.")
         if self._closed:
-            raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+            raise StreamClosed("Response was closed before the body was read.")
         st = self._astream
         while True:
             c = await st.read_chunk()
@@ -450,9 +471,9 @@ class Response:
         """Gövdenin kalanını okur (açılmış) ve ``content``'e koyar."""
         if self._body is None:
             if self._consumed:
-                raise StreamConsumed("Gövde aiter_* ile zaten tüketildi; content yok.")
+                raise StreamConsumed("Body was already consumed with aiter_*; there is no content.")
             if self._closed:
-                raise StreamClosed("Yanıt gövde okunmadan kapatıldı.")
+                raise StreamClosed("Response was closed before the body was read.")
             parts = []
             async with aclosing(self._adecoded()) as dec:
                 async for c in dec:
@@ -492,6 +513,17 @@ class Response:
                         yield conv(ln)
             for ln in splitter.flush():
                 yield conv(ln)
+        return self._atrack(gen())
+
+    def aiter_sse(self) -> "AsyncIterator[ServerSentEvent]":
+        """:meth:`iter_sse`'in async karşılığı."""
+        async def gen() -> "AsyncGenerator[ServerSentEvent, None]":
+            check_content_type(self.headers.get("content-type"))
+            parser = EventStreamParser()
+            async with aclosing(self._adecoded()) as src:
+                async for c in src:
+                    for ev in parser.feed(c):
+                        yield ev
         return self._atrack(gen())
 
     async def aclose(self) -> None:
@@ -537,6 +569,21 @@ class Response:
         return self.body
 
                                                                                
+
+    @property
+    def cookies(self) -> "dict[str, str]":
+        """Bu yanıtın koyduğu çerezler (``ad -> değer``); silinen/süresi geçen ve bu sitenin
+        koyamayacağı çerezler yoktur. Yönlendirmedekiler ``r.history``'dedir; oturumun
+        bütün çerezleri için ``Session.cookies``."""
+        from ..cookies import CookieJar
+        from .urls import URL
+        raw = self.headers.get_list("set-cookie")
+        if not raw or not self.url:
+            return {}
+        u = URL(self.url)
+        jar = CookieJar()
+        jar.update_from_headers(raw, u.host, u.path, secure_origin=u.scheme == "https")
+        return jar.as_dict()
 
     @property
     def links(self) -> dict[str, dict[str, str]]:
@@ -598,7 +645,7 @@ class Response:
         """
         if self.is_client_error or self.is_server_error:
             raise HTTPStatusError(
-                f"HTTP {self.status_code} hatası: {self.url}",
+                f"HTTP {self.status_code} error: {self.url}",
                 response=self,
             )
         return self

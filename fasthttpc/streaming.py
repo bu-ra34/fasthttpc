@@ -12,9 +12,10 @@ import itertools
 import zlib
 from collections import deque
 from types import ModuleType
-from typing import Any, Iterator
+from typing import Any, Generator, Iterator
 
 from ._log import get_logger
+from .exceptions import DecodeError
 
 logger = get_logger("streaming")
 
@@ -31,6 +32,8 @@ _PIECE = 64 * 1024
 #: Açıcıya tek seferde verilen girdi dilimi: zlib/brotli tüketilmeyen girdiyi her
 #: çağrıda kopyalar (``unconsumed_tail``); dilim bu kopyayı sınırlar.
 _IN_SLICE = 64 * 1024
+# Gövdenin başlıkta yazan kodlamada olmadığına bu kadar baytta karar verilir.
+_PROBE = 1024
 #: zstd'de ``max_length`` yok: çıktı geri çağırmada parça parça gelir ve sınır orada
 #: denetlenir. Girdi küçük dilimlerle verilir ki tek adımın çıktısı birkaç MiB'ı geçmesin
 #: (bir blok en çok 128 KiB'a açılır ve en az 4 bayttır).
@@ -76,10 +79,6 @@ class ResponseNotRead(RuntimeError):
     """Akış yanıtında gövde henüz okunmadı: ``await r.aread()`` ya da ``iter_*`` kullanın."""
 
 
-class DecodeError(ValueError):
-    """Content-Encoding açılamadı (bozuk sıkıştırılmış veri ya da eksik açıcı)."""
-
-
 class MissingDecoderError(DecodeError):
     """Yanıt, açıcı paketi kurulu olmayan bir kodlamayla (``br``/``zstd``) geldi.
 
@@ -93,9 +92,9 @@ class MissingDecoderError(DecodeError):
         self.package = package
         self.extra = extra
         super().__init__(
-            f"Yanıt gövdesi 'Content-Encoding: {encoding}' ile sıkıştırılmış ama açıcı paket "
-            f"'{package}' kurulu değil (ya da yüklenemedi). Kurmak için: "
-            f"pip install {package}  (veya: pip install 'fasthttpc[{extra}]')")
+            f"The response body is compressed with 'Content-Encoding: {encoding}' but the decoder "
+            f"package '{package}' is not installed (or could not be loaded). To install it: "
+            f"pip install {package}  (or: pip install 'fasthttpc[{extra}]')")
 
 
 class DecompressedSizeError(DecodeError):
@@ -113,12 +112,16 @@ class DecompressedSizeError(DecodeError):
         self.limit = limit
         self.encoding = encoding
         super().__init__(
-            f"Açılmış yanıt gövdesi {limit} bayt sınırını aşıyor ('{encoding}' kodlaması; olası "
-            f"sıkıştırma bombası). Büyük sıkıştırılmış gövde bekleniyorsa "
-            f"Limits(max_decompressed_size=...) ile sınırı artırın ya da None verin.")
+            f"Decompressed response body exceeds the limit of {limit} bytes ('{encoding}' coding; possible "
+            f"decompression bomb). If a large compressed body is expected, raise the limit with "
+            f"Limits(max_decompressed_size=...) or pass None.")
 
     def __reduce__(self) -> "tuple[type[DecompressedSizeError], tuple[int, str]]":
         return (DecompressedSizeError, (self.limit, self.encoding))
+
+
+class TruncatedBodyError(DecodeError):
+    """Sıkıştırılmış gövde kendi sonuna ulaşmadan bitti: içeriğin geri kalanı gelmedi."""
 
 
 def _decoder_module(enc: str) -> ModuleType:
@@ -156,6 +159,62 @@ class _ZstdSink:
         return len(data)
 
 
+class _ZstdFrames:
+    """zstd çerçevelerinin sınırlarını izler (RFC 8878 §3.1): ``zstandard`` akış açıcısı, girdi
+    bittiğinde son çerçevenin tamamlanıp tamamlanmadığını bildirmez. İçeriği doğrulamaz."""
+
+    __slots__ = ("_walk", "_need", "_got", "_boundary")
+
+    def __init__(self) -> None:
+        self._boundary = True
+        self._walk = self._frames()
+        self._got = b""
+        self._need = next(self._walk)
+
+    @property
+    def complete(self) -> bool:
+        """Girdi tam bir çerçevenin sonunda mı?"""
+        return self._boundary and not self._got
+
+    def feed(self, data: bytes) -> None:
+        pos, n = 0, len(data)
+        while pos < n:
+            if self._need > 0:
+                piece = data[pos:pos + self._need - len(self._got)]
+                pos += len(piece)
+                self._got += piece
+                if len(self._got) < self._need:
+                    return
+                got, self._got = self._got, b""
+                self._need = self._walk.send(got)
+            else:
+                step = min(-self._need, n - pos)
+                pos += step
+                self._need += step
+            while self._need == 0:
+                self._need = next(self._walk)
+
+    def _frames(self) -> "Generator[int, bytes, None]":
+        """Sıradaki alanın uzunluğunu ister; eksi sayı: o kadar bayt okunmadan atlanır."""
+        while True:
+            self._boundary = True
+            magic = yield 4
+            self._boundary = False
+            if magic[1:] == b"\x2a\x4d\x18":            # atlanabilir çerçeve
+                yield -int.from_bytes((yield 4), "little")
+                continue
+            desc = (yield 1)[0]
+            single = desc >> 5 & 1
+            yield -((0 if single else 1) + (0, 1, 2, 4)[desc & 3] + (single, 2, 4, 8)[desc >> 6])
+            last = 0
+            while not last:
+                block = int.from_bytes((yield 3), "little")
+                last = block & 1
+                yield -(1 if block >> 1 & 3 == 1 else block >> 3)      # RLE bloğu tek bayttır
+            if desc & 4:
+                yield -4                                  # içerik sağlaması
+
+
 class _OneDecoder:
     """Tek bir kodlama için artımlı ve ÇIKTISI SINIRLI açıcı.
 
@@ -166,29 +225,38 @@ class _OneDecoder:
     çıktı ``max_size``'ı aşarsa :class:`DecompressedSizeError`. Bütün durum nesnededir:
     tüketici yarıda bırakıp sonra devam ederse veri kaybolmaz.
 
-    İlk parça hiç çıktı üretmeden açılamazsa (sunucu başlıkta yalan söylüyor) ham veriye
-    geçer -- akışsız yolun eski davranışı; ``strict=True`` iken bu da ``DecodeError``
-    olur. Sonraki hatalar her zaman ``DecodeError``'dır.
+    Gövde daha başında (ilk ``_PROBE`` bayt içinde, hiç çıktı vermeden) açılamıyorsa sunucu
+    başlıkta yalan söylüyordur ve ham veri verilir; ``strict=True`` iken bu da ``DecodeError``
+    olur. Sonraki hatalar her zaman ``DecodeError``'dır. Karar verinin ağdan nasıl
+    bölünerek geldiğine bağlı değildir. Art arda gzip üyeleri (RFC 1952 §2.2) açılır,
+    son üyeden sonraki dolgu yok sayılır.
     """
 
-    def __init__(self, enc: str, max_size: "int | None" = None, strict: bool = False):
+    def __init__(self, enc: str, max_size: "int | None" = None, strict: bool = False,
+                 partial: bool = False):
         self.enc = enc
         self._limit = max_size
         self._strict = strict
+        self._partial = partial
         self._total = 0                     # üretilen (açılmış) bayt
         self._out: "deque[bytes]" = deque()  # verilmeyi bekleyen parçalar
         self._buf = b""                     # açıcıya henüz verilmemiş girdi
         self._pos = 0
         self._tail = b""                    # zlib: unconsumed_tail
         self._more = False                  # açıcıda bekleyen çıktı olabilir (sınıra takıldı)
-        self._fed = 0                       # verilen (boş olmayan) parça sayısı
-        self._first = b""                   # ilk parça (ham geçiş için)
+        # Hiç çıktı yokken verilen baytlar (ham geçiş için); karar verilince None.
+        self._head: "bytearray | None" = bytearray()
+        self._mark = 0                      # gzip üyesi başlarken _total
+        self._member = 0
+        self._done = False                  # son gzip üyesi de bitti: kalan girdi dolgudur
         self._raw_retry = False
         # zlib/brotli/zstandard açıcıları ortak bir tip paylaşmaz; ``_step`` kodlamaya
         # göre doğru yöntemi çağırır.
         self._obj: Any = None
         self._passthrough = False
         self._br_bounded = False
+        self._fed = False                   # hiç girdi geldi mi (gövdesiz yanıt eksik sayılmaz)
+        self._frames = _ZstdFrames() if enc == "zstd" else None
         # Bilinen ama açıcısı kurulu olmayan kodlama: ilk BOŞ OLMAYAN parçada hata
         # (gövdesiz yanıtlar -- HEAD/204/304 -- hata vermez).
         self._missing: "MissingDecoderError | None" = None
@@ -216,7 +284,7 @@ class _OneDecoder:
             _ZstdSink(self), write_size=_PIECE, closefd=False)
 
     def feed(self, chunk: bytes) -> None:
-        if not chunk:
+        if not chunk or self._done:
             return
         if self._passthrough:
             self._out.append(chunk)
@@ -224,11 +292,12 @@ class _OneDecoder:
         if self._missing is not None:
             m = self._missing
             raise MissingDecoderError(m.encoding, m.package, m.extra)
-        self._fed += 1
-        if self._fed == 1:
-            self._first = chunk
-        else:
-            self._first = b""
+        self._fed = True
+        if self._head is not None:
+            if self._total != self._mark or len(self._head) > _PROBE:
+                self._head = None
+            else:
+                self._head += chunk
         if self._pos < len(self._buf):      # tüketici yarıda bıraktı: kalan girdi önce
             chunk = self._buf[self._pos:] + chunk
         self._buf, self._pos = chunk, 0
@@ -247,15 +316,19 @@ class _OneDecoder:
         return self._out.popleft()
 
     def finish(self) -> None:
-        """Girdi bitti (``read()`` ``b""`` döndükten sonra): açıcıda kalan çıktı sıraya."""
-        if self._passthrough or self._obj is None or self.enc not in ("gzip", "x-gzip", "deflate"):
+        """Girdi bitti (``read()`` ``b""`` döndükten sonra): açıcıda kalan çıktı sıraya. Sıkıştırılmış
+        veri kendi sonuna ulaşmadan bittiyse gövde kesiktir: ``DecodeError``."""
+        o = self._obj
+        if self._passthrough or self._done or o is None or not self._fed:
             return
-        try:
-            self._emit(self._obj.flush())
-        except DecodeError:
-            raise
-        except _DECODE_ERRORS as e:
-            logger.warning("Akış flush hatası (%s): %s", self.enc, e)
+        if self.enc == "br":
+            complete = not hasattr(o, "is_finished") or o.is_finished()
+        elif self._frames is not None:
+            complete = self._frames.complete
+        else:
+            complete = o.eof
+        if not complete and not self._partial:
+            raise TruncatedBodyError(f"the {self.enc} body is truncated: it ended before the end of the compressed data")
 
     def _take(self, n: int) -> bytes:
         b, p = self._buf, self._pos
@@ -271,7 +344,10 @@ class _OneDecoder:
     def _step(self) -> None:
         o = self._obj
         if self.enc == "zstd":
-            o.write(self._take(_ZSTD_SLICE))      # çıktı _ZstdSink -> _emit
+            piece = self._take(_ZSTD_SLICE)
+            o.write(piece)                         # çıktı _ZstdSink -> _emit
+            if self._frames is not None:
+                self._frames.feed(piece)
             return
         if self.enc == "br":
             if not self._br_bounded:               # brotli < 1.2: yalnızca girdi dilimi
@@ -286,11 +362,24 @@ class _OneDecoder:
                 self._more = False                 # ilerleme yok: döngüye girme
             self._emit(out)
             return
+        if o.eof and self.enc != "deflate":
+            if self._pos >= len(self._buf):            # üye bitti, ardından girdi yok
+                self._more = False
+                return
+            o = self._next_member()
         data = self._tail if (self._tail or self._more) else self._take(_IN_SLICE)
         out = o.decompress(data, _PIECE)
+        if o.unused_data and self.enc != "deflate":     # sıradaki üye (ya da dolgu)
+            self._buf, self._pos = o.unused_data + self._buf[self._pos:], 0
         self._tail = o.unconsumed_tail
         self._more = len(out) >= _PIECE
         self._emit(out)
+
+    def _next_member(self) -> Any:
+        self._obj = self._make(self.enc)
+        self._head, self._mark = bytearray(self._buf[self._pos:]), self._total
+        self._member += 1
+        return self._obj
 
     def _emit(self, out: bytes) -> None:
         if not out:
@@ -300,22 +389,41 @@ class _OneDecoder:
             raise DecompressedSizeError(self._limit, self.enc)
         self._out.append(out)
 
+    def _never_valid(self, head: bytearray) -> bool:
+        """Veri, çıktı vermeden ve ilk ``_PROBE`` bayt içinde mi bozuk? (Bayt bayt denenir:
+        zlib hatada o çağrının çıktısını atar, büyük parçada ayırt edilemez.)"""
+        if self.enc == "zstd":
+            return not (head[:4] == b"\x28\xb5\x2f\xfd" or head[1:4] == b"\x2a\x4d\x18")
+        o = self._make(self.enc, raw_deflate=self._raw_retry)
+        feed = o.process if self.enc == "br" else o.decompress
+        for i in range(min(len(head), _PROBE)):
+            try:
+                if feed(bytes(head[i:i + 1])):
+                    return False
+            except _DECODE_ERRORS:
+                return True
+        return False
+
     def _failed(self, e: BaseException) -> None:
-        if self._fed == 1 and self._total == 0:
+        head = self._head
+        if self._total == self._mark and head is not None and self._never_valid(head):
+            self._tail, self._more = b"", False
+            if self._member:                   # gzip'ten sonraki dolgu: gövde bitti
+                self._buf, self._pos, self._done = b"", 0, True
+                return
             if self.enc == "deflate" and not self._raw_retry:
                 # zlib sarmalı yok: ham deflate (RFC 1951) dene
                 self._raw_retry = True
                 self._obj = self._make("deflate", raw_deflate=True)
-                self._buf, self._pos, self._tail, self._more = self._first, 0, b"", False
+                self._buf, self._pos = bytes(head), 0
                 return
             if not self._strict:
-                logger.warning("Akış açılamadı (%s), ham veri döndürülüyor: %s", self.enc, e)
+                logger.warning("Could not decode the stream (%s), returning raw data: %s", self.enc, e)
                 self._passthrough = True
-                self._out.append(self._first)
-                self._buf, self._pos, self._tail, self._more = b"", 0, b"", False
-                self._first = b""
+                self._out.append(bytes(head))
+                self._buf, self._pos, self._head = b"", 0, None
                 return
-        raise DecodeError(f"{self.enc} gövdesi açılamadı: {e}") from e
+        raise DecodeError(f"could not decode the {self.enc} body: {e}") from e
 
 
 class IncrementalDecoder:
@@ -325,18 +433,21 @@ class IncrementalDecoder:
     Her açılmış parça en çok ~64 KiB'tır ve zincirin her aşamasının toplam çıktısı
     ``max_size`` bayt ile sınırlıdır (``None``: sınırsız); aşılınca
     :class:`DecompressedSizeError`. ``decode_iter``/``flush_iter`` parçaları tembel
-    üretir (akış yolu); ``decode``/``flush`` aynı çıktıyı tek ``bytes`` olarak döner.
+    üretir (akış yolu). Sıkıştırılmış veri tamamlanmadan girdi biterse ``flush_iter`` eldekini
+    verip :class:`TruncatedBodyError` yükseltir; ``partial=True`` (206: istenen aralık zaten bir parçadır)
+    bunu kapatır. ``decode``/``flush`` aynı çıktıyı tek ``bytes`` olarak döner.
     """
 
     def __init__(self, content_encoding: str = "",
-                 max_size: "int | None" = DEFAULT_MAX_DECOMPRESSED_SIZE, *, strict: bool = False):
+                 max_size: "int | None" = DEFAULT_MAX_DECOMPRESSED_SIZE, *, strict: bool = False,
+                 partial: bool = False):
         encs = [e.strip().lower() for e in (content_encoding or "").split(",")]
         encs = [e for e in encs if e and e != "identity"]
         # Her açıcı kendi penceresini ayırır (brotli 16 MiB'a kadar): kodlama sayısı sınırlı.
         self._too_many = sum(e in _KNOWN_CODINGS for e in encs) > MAX_CONTENT_CODINGS
         # Uygulanma sırasının TERSİ ile açılır.
         self._chain = [] if self._too_many else [
-            _OneDecoder(e, max_size, strict) for e in reversed(encs)]
+            _OneDecoder(e, max_size, strict, partial) for e in reversed(encs)]
 
     @property
     def active(self) -> bool:
@@ -366,7 +477,7 @@ class IncrementalDecoder:
         """``chunk``'ı açar; açılmış parçaları (boş parça yok) tembel üretir."""
         if chunk and self._too_many:
             raise DecodeError(
-                f"Content-Encoding zinciri {MAX_CONTENT_CODINGS} kodlamadan uzun; reddedildi.")
+                f"Content-Encoding chain is longer than {MAX_CONTENT_CODINGS} codings; refused.")
         if not self._chain:
             if chunk:
                 yield chunk
@@ -390,14 +501,14 @@ class IncrementalDecoder:
 
 def decode_body(data: bytes, content_encoding: str,
                 max_size: "int | None" = DEFAULT_MAX_DECOMPRESSED_SIZE, *,
-                strict: bool = False) -> bytes:
+                strict: bool = False, partial: bool = False) -> bytes:
     """Tüm gövdeyi açar. Akışlı yolla (:class:`IncrementalDecoder`) AYNI davranış:
     virgüllü zincirler, bozuk ilk parçada ham geçiş (``strict=False``), eksik açıcıda
-    :class:`MissingDecoderError`, ``max_size`` aşılınca :class:`DecompressedSizeError`
+    :class:`MissingDecoderError`, kesik gövdede :class:`DecodeError`, ``max_size`` aşılınca :class:`DecompressedSizeError`
     (açma artımlıdır: sınırı aşan çıktı hiçbir zaman belleğe alınmaz)."""
     if not data or not content_encoding:
         return data
-    d = IncrementalDecoder(content_encoding, max_size, strict=strict)
+    d = IncrementalDecoder(content_encoding, max_size, strict=strict, partial=partial)
     return b"".join(itertools.chain(d.decode_iter(data), d.flush_iter()))
 
 

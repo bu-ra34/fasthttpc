@@ -66,7 +66,7 @@ def test_sifreli_pem_ve_parola(ca, tmp_path):
     cp, kp = str(tmp_path / "c.pem"), str(tmp_path / "c.key")
     assert ClientCert.coerce((cp, kp, "gizli")).identity
     assert ClientCert.coerce((cp, kp, b"gizli")).identity
-    with pytest.raises(ClientCertError, match="parola verilmedi"):
+    with pytest.raises(ClientCertError, match="no password was given"):
         ClientCert.coerce((cp, kp))
     with pytest.raises(ClientCertError) as ei:
         ClientCert.coerce((cp, kp, "yanlis"))
@@ -102,16 +102,16 @@ def test_anahtar_sertifika_uyumsuz(ca, tmp_path):
     cp.write_bytes(a.pem)
     kp = tmp_path / "b.key"
     kp.write_bytes(pki.pem_key(b.key))
-    with pytest.raises(ClientCertError, match="eşleşen"):
+    with pytest.raises(ClientCertError, match="matching"):
         ClientCert.coerce((str(cp), str(kp)))
 
 
 def test_anahtarsiz_pem_ve_yok_dosya(ca, tmp_path):
     c = _client(ca, "p256")
     (tmp_path / "only.pem").write_bytes(c.pem)
-    with pytest.raises(ClientCertError, match="özel anahtar"):
+    with pytest.raises(ClientCertError, match="private key"):
         ClientCert.coerce(str(tmp_path / "only.pem"))
-    with pytest.raises(ClientCertError, match="okunamadı"):
+    with pytest.raises(ClientCertError, match="Could not read"):
         ClientCert.coerce(str(tmp_path / "yok.pem"))
     with pytest.raises(ClientCertError):
         ClientCert.coerce(123)
@@ -120,10 +120,10 @@ def test_anahtarsiz_pem_ve_yok_dosya(ca, tmp_path):
 def test_desteklenmeyen_anahtarlar(ca, tmp_path):
     p521 = pki.Cert(None, ec.generate_private_key(ec.SECP521R1()))
     leaf = pki.make_cert("x", ca, "p256", server_auth=False, sans=[])
-    with pytest.raises(ClientCertError, match="eğri"):
+    with pytest.raises(ClientCertError, match="curve"):
         ClientCert([leaf.cert.public_bytes(serialization.Encoding.DER)], p521.key)
     small = rsa.generate_private_key(65537, 1024)
-    with pytest.raises(ClientCertError, match="kısa"):
+    with pytest.raises(ClientCertError, match="too short"):
         ClientCert([leaf.cert.public_bytes(serialization.Encoding.DER)], small)
 
 
@@ -139,7 +139,7 @@ def test_izin_uyarisi(ca, tmp_path, caplog):
     os.chmod(kp, 0o644)
     with caplog.at_level(logging.WARNING, logger="fasthttpc.security.client_cert"):
         ClientCert.coerce((cp, kp))
-    assert any("izinleri geniş" in r.message for r in caplog.records)
+    assert any("loose permissions" in r.message for r in caplog.records)
     caplog.clear()
     os.chmod(kp, 0o600)
     os.chmod(cp, 0o644)   # yalnız sertifika dosyası geniş: ayrıca uyarı (aynı yardımcı); anahtar 600
@@ -162,7 +162,7 @@ def test_kapat_kopyalama_pickle_repr(ca, tmp_path):
         copy.deepcopy(cc)
     cc.close()
     assert cc.closed
-    with pytest.raises(ClientCertError, match="kapat"):
+    with pytest.raises(ClientCertError, match="closed"):
         cc.sign(0x0403, b"x")
 
 
@@ -249,13 +249,13 @@ def test_cr13_ayristirma_tam():
 @pytest.mark.parametrize("msg,alert,needle", [
     (_cr13([]), 109, "signature_algorithms"),                                  # zorunlu extension yok
     (_cr13([_ext(13, _sa([0x0403]))], ctx=b"\x01"), 47, "context"),            # bağlam boş olmalı
-    (_cr13([_ext(13, _sa([0x0403])), _ext(13, _sa([0x0403]))]), 47, "tekrarlanan"),
-    (_cr13([_ext(13, struct.pack("!H", 3) + b"\x04\x03\x01")]), 50, "uzunluğu"),   # tek sayıda bayt
-    (_cr13([_ext(13, struct.pack("!H", 0))]), 50, "uzunluğu"),                 # boş liste
-    (_cr13([_ext(13, _sa([0x0403])), _ext(47, struct.pack("!H", 0))]), 50, "boş"),
+    (_cr13([_ext(13, _sa([0x0403])), _ext(13, _sa([0x0403]))]), 47, "Repeated"),
+    (_cr13([_ext(13, struct.pack("!H", 3) + b"\x04\x03\x01")]), 50, "length"),   # tek sayıda bayt
+    (_cr13([_ext(13, struct.pack("!H", 0))]), 50, "length"),                 # boş liste
+    (_cr13([_ext(13, _sa([0x0403])), _ext(47, struct.pack("!H", 0))]), 50, "empty"),
     (_cr13([_ext(13, _sa([0x0403])), _ext(47, _cas([b""]))]), 50, "DN"),
-    (_cr13([_ext(13, _sa([0x0403]))])[:-1], 50, "uzunluğu"),
-    (b"\x0d\x00\x00\x00", 50, "boş"),
+    (_cr13([_ext(13, _sa([0x0403]))])[:-1], 50, "length"),
+    (b"\x0d\x00\x00\x00", 50, "empty"),
 ])
 def test_cr13_bozuk(msg, alert, needle):
     with pytest.raises(mtls.MtlsProtocolError) as ei:

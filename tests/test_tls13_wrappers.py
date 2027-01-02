@@ -75,7 +75,7 @@ def test_sync_post_handshake_mesajlari_skip_false_ise_doner(pki, trust):
 def test_sync_sertifika_hatasi(pki, trust):
     a, server, t = _sync_pair(PKI(HOST))       # güvenilmeyen CA
     a.settimeout(5)
-    with pytest.raises(ConnectionError, match="sertifika"):
+    with pytest.raises(ConnectionError, match="certificate"):
         SyncTLSSocket.negotiate(a, HOST, "chrome_131", **trust)
     a.close()
 
@@ -164,7 +164,7 @@ def test_async_mitm_reddedilir(pki, trust):
     async def main():
         srv, port, _ = await _start(pki, tamper={"bad_cv_sig"})
         async with srv:
-            with pytest.raises(TLSError, match="kimlik doğrulaması"):
+            with pytest.raises(TLSError, match="authentication failed"):
                 await AsyncTLSStream.connect("127.0.0.1", port, "chrome_131",
                                              server_hostname=HOST, **trust)
     asyncio.run(asyncio.wait_for(main(), 10))
@@ -205,4 +205,20 @@ def test_async_session_impersonate_tls13_cekirdegini_kullanir(tmp_path, monkeypa
             assert ch["exts"][0][5:].decode() == "localhost"     # SNI
             assert servers[0].requests[0].startswith(b"GET /yol HTTP/1.1\r\n")
             await s.close()
+    asyncio.run(asyncio.wait_for(main(), 10))
+
+
+def test_async_olumcul_alert_okumada_connectionerror_olur(pki, trust):
+    """Sunucunun ölümcül alert'i NameError değil, açıklamalı ConnectionError verir."""
+    async def main():
+        srv, port, _ = await _start(pki, lambda server: server.send_alert(2, 80))
+        async with srv:
+            stream = await AsyncTLSStream.connect("127.0.0.1", port, "chrome_131",
+                                                  server_hostname=HOST, **trust)
+            stream.write(b"GET / HTTP/1.1\r\n\r\n")
+            await stream.drain()
+            with pytest.raises(ConnectionError, match="TLS alert from the server: .*internal_error"):
+                await stream.read(1024)
+            assert stream.at_eof() and await stream.read(1024) == b""
+            stream.close()
     asyncio.run(asyncio.wait_for(main(), 10))

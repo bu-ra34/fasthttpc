@@ -2,13 +2,28 @@
 
 HTTP/2 is negotiated through ALPN. With `impersonate=`, the ALPN list is the
 profile's (`h2, http/1.1`); if the server picks `h2` you get a real HTTP/2
-connection, otherwise HTTP/1.1. The `default` profile (`impersonate=None`)
-offers only `http/1.1`.
+connection, otherwise HTTP/1.1. The `default` profile
+offers only `http/1.1`. With `impersonate=None` OpenSSL offers `h2, http/1.1` and
+the HTTP/2 connection uses plain settings.
 
-- Multiplexing: on `AsyncSession` concurrent requests share one connection
-  (`asyncio.gather`). `Session` runs one request at a time on a connection.
+- Multiplexing: concurrent requests to an origin share one connection, on
+  `AsyncSession` (`asyncio.gather`) and on `Session` (several threads). The
+  server's `MAX_CONCURRENT_STREAMS` is respected; when it is reached, further
+  requests open another connection, up to `max_connections`, and then wait.
+- On `Session` no background thread is started. One of the threads waiting for a
+  response reads the socket for all of them and hands the job over when it has its
+  own answer. A request that times out or is cancelled resets only its own stream,
+  and a streamed response that nobody reads fills only its own window.
+- If a request times out and the connection has been completely silent since it was
+  sent, the connection gets a PING and is not given to new requests until the
+  server says something (unless `max_connections` leaves no other choice).
 - Flow control, SETTINGS, PING ack, RST_STREAM, GOAWAY (RFC 9113 section 6.8:
-  unprocessed streams are retried on a new connection).
+  unprocessed streams are retried on a new connection). When a live connection
+  breaks, a request that may already have been processed is not sent again: only
+  `GET`, `HEAD`, `OPTIONS` and `TRACE` are, and only if nothing at all was
+  received since they were sent.
+- A response body that does not match `content-length` raises `ProtocolError` (RFC
+  9113 section 8.1.1). `HEAD`, 204 and 304 responses are exempt.
 - Streaming responses (`stream=True`): WINDOW_UPDATE is only sent for data the
   caller has consumed.
 - The SETTINGS set and order, the connection WINDOW_UPDATE, the HEADERS priority

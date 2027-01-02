@@ -6,13 +6,16 @@ Yenilikler:
   - Chunked decoder iyileştirildi
 """
 from __future__ import annotations
+import functools
+import re
 from typing import NamedTuple
+from ..exceptions import ProtocolError
 from ..models.headers import Headers
 from ..models.response import Response
 from ..buffer import ZeroCopyReader
 from .._log import get_logger
 from ..streaming import (_DECODER_PACKAGES, DEFAULT_MAX_DECOMPRESSED_SIZE, DecodeError,
-                         DecompressedSizeError, MissingDecoderError, decode_body)
+                         DecompressedSizeError, MissingDecoderError, TruncatedBodyError, decode_body)
 
 logger = get_logger("http1")
 
@@ -58,7 +61,7 @@ def parse_chunk_size(line: "bytes | bytearray") -> int:
     """
     size = bytes(line).split(b";", 1)[0].rstrip(b" \t")
     if not size or len(size) > 16 or any(c not in _HEX_DIGITS for c in size):
-        raise ValueError(f"Geçersiz chunk boyutu: {bytes(line)[:20]!r}")
+        raise ValueError(f"Invalid chunk size: {bytes(line)[:20]!r}")
     return int(size, 16)
 
 
@@ -81,8 +84,8 @@ class BodyFraming(NamedTuple):
     close: bool = False
 
 
-def _framing_error(msg: str) -> ConnectionError:
-    return ConnectionError(f"Yanıt çerçevelemesi geçersiz: {msg}")
+def _framing_error(msg: str) -> ProtocolError:
+    return ProtocolError(f"Invalid response framing: {msg}")
 
 
 def response_framing(method: str, status: int, headers: Headers,
@@ -100,11 +103,16 @@ def response_framing(method: str, status: int, headers: Headers,
       ``Content-Length`` dahil güvenilmez, gövde kapanışa kadar okunur, bağlantı kapatılır.
     * ``Content-Length`` (TE yoksa): virgüllü liste ve tekrarlanan satırlar, hepsi aynı
       geçerli değerse kabul edilir (``5, 5``); farklı değerler ya da geçersiz değer
-      kurtarılamaz çerçeveleme hatasıdır (§6.3 madde 5) -> :class:`ConnectionError`.
+      kurtarılamaz çerçeveleme hatasıdır (§6.3 madde 5) -> :class:`~fasthttpc.exceptions.ProtocolError`.
     * Hiçbiri yoksa gövde kapanışa kadar okunur (§6.3 madde 8).
     """
     if method.upper() == "HEAD" or status in (204, 304) or 100 <= status < 200:
         return BodyFraming("none")
+    found = [(name, v) for _, name, v in headers._list
+             if name == b"content-length" or name == b"transfer-encoding"]
+    if len(found) == 1 and found[0][0] == b"content-length" and len(found[0][1]) <= 19 \
+            and found[0][1].isdigit():
+        return BodyFraming("length", int(found[0][1]))          # olağan durum
     te_values = headers.get_list("transfer-encoding")
     cl_values = headers.get_list("content-length")
     if te_values:
@@ -115,14 +123,14 @@ def response_framing(method: str, status: int, headers: Headers,
         codings = [c for c in codings if c and c != "identity"]   # identity: eski no-op
         for c in codings:
             if c != "chunked" and c not in _TRANSFER_CODINGS:
-                raise _framing_error(f"desteklenmeyen Transfer-Encoding {c!r}.")
+                raise _framing_error(f"unsupported Transfer-Encoding {c!r}.")
         chunked = "chunked" in codings
         if chunked:
             first = codings.index("chunked")
             # Yinelenen "chunked" (aynı başlığın iki satırı) tek sayılır; chunked'dan
             # sonra uygulanmış başka bir kodlama çerçevelemeyi anlamsız kılar (curl de reddeder).
             if any(c != "chunked" for c in codings[first:]):
-                raise _framing_error("'chunked' son aktarım kodlaması değil.")
+                raise _framing_error("'chunked' is not the final transfer coding.")
         others = tuple(c for c in codings if c != "chunked")
         return BodyFraming("chunked" if chunked else "eof", codings=others,
                            close=bool(cl_values) or not chunked)
@@ -135,12 +143,49 @@ def response_framing(method: str, status: int, headers: Headers,
             if not item:
                 continue
             if not set(item) <= _DIGITS or len(item) > 19:
-                raise _framing_error(f"geçersiz Content-Length {v!r}.")
+                raise _framing_error(f"invalid Content-Length {v!r}.")
             lengths.add(int(item))
     if len(lengths) != 1:
         raise _framing_error(
-            f"birbiriyle çelişen ya da boş Content-Length değerleri {cl_values!r}.")
+            f"conflicting or empty Content-Length values {cl_values!r}.")
     return BodyFraming("length", length=lengths.pop())
+
+
+_STATUS_LINE = re.compile(rb"HTTP/(\d)\.(\d) +([1-9]\d\d)(?: .*)?", re.I | re.S)
+#: Asıl yanıttan önce kabul edilen ara yanıt (1xx) sayısı.
+MAX_INTERIM_RESPONSES = 32
+
+
+@functools.lru_cache(maxsize=1024)
+def _header_name(k: bytes) -> "tuple[bytes, bytes]":
+    k = k.strip()
+    return k, k.lower()
+
+
+def parse_head(raw: bytes) -> "tuple[int, bool, Headers]":
+    """Durum satırı ve başlıklar: ``(durum, HTTP/1.0 mı, başlıklar)``. Durum satırı HTTP/1.x
+    değilse :class:`~fasthttpc.exceptions.ProtocolError`; adı ya da iki noktası olmayan satır atlanır."""
+    lines = raw.split(b"\r\n")
+    m = _STATUS_LINE.fullmatch(lines[0])
+    if m is None or m.group(1) != b"1":
+        raise ProtocolError(f"Invalid HTTP/1.1 status line: {lines[0][:80]!r}")
+    headers = Headers()
+    out = headers._list
+    for line in lines[1:]:
+        if line[:1] in (b" ", b"\t") and out:       # katlanmış satır (RFC 9112 §5.2)
+            k, lk, v = out[-1]
+            out[-1] = (k, lk, (v + b" " + line.strip()).strip())
+            continue
+        k, colon, v = line.partition(b":")
+        name = _header_name(k) if len(k) <= 64 else (k.strip(), k.strip().lower())
+        if name[0] and colon:
+            out.append((*name, v.strip()))
+    return int(m.group(3)), m.group(2) == b"0", headers
+
+
+def is_interim(status: int) -> bool:
+    """Ardından asıl yanıtın geleceği 1xx (101 son yanıttır)."""
+    return 100 <= status < 200 and status != 101
 
 
 class HTTP1Parser:
@@ -151,7 +196,7 @@ class HTTP1Parser:
               method: str = "GET") -> Response:
         """Tam bir yanıtı (bellekteki ham baytlar) ayrıştırır. Çerçeveleme
         :func:`response_framing` ile (RFC 9112 §6.3); geçersiz çerçevelemede
-        :class:`ConnectionError`."""
+        :class:`~fasthttpc.exceptions.ProtocolError`."""
         reader = ZeroCopyReader(raw)
 
                                
@@ -164,30 +209,8 @@ class HTTP1Parser:
             reader.skip(4)                                        
             body_raw   = bytes(reader.read(reader.remaining))
 
-        lines = header_raw.split(b"\r\n")
-        if not lines or not lines[0]:
-            return Response(status_code=0, body=b"")
-
-                         
-        status_code = 0
-        try:
-            parts = lines[0].decode("ascii", errors="ignore").split(" ", 2)
-            if len(parts) >= 2:
-                status_code = int(parts[1])
-        except (IndexError, ValueError):
-            pass
-
-                                                              
-        headers = Headers()
-        for line in lines[1:]:
-            if b":" not in line:
-                continue
-            k, _, v = line.partition(b":")
-            headers._list.append((k.strip(), k.strip().lower(), v.strip()))
-
-                              
-        framing = response_framing(method, status_code, headers,
-                                   http10=lines[0].upper().startswith(b"HTTP/1.0"))
+        status_code, http10, headers = parse_head(header_raw)
+        framing = response_framing(method, status_code, headers, http10=http10)
         if framing.kind == "none":
             body_raw = b""
         elif framing.kind == "chunked":
@@ -227,10 +250,10 @@ class HTTP1Parser:
             raise _missing("zstd")
         try:
             return decode_body(data, enc, max_size, strict=True)
-        except (DecompressedSizeError, MissingDecoderError):
+        except (DecompressedSizeError, MissingDecoderError, TruncatedBodyError):
             raise
         except DecodeError as e:
-            logger.warning("%s açılamadı, ham gövde döndürülüyor: %s",
+            logger.warning("could not decode %s, returning the raw body: %s",
                            HTTP1Parser._DECODER_NAMES[enc], e)
             return data
 

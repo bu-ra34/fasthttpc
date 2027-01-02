@@ -42,10 +42,9 @@ def test_sync_h2_stream_govde_parca_parca_ve_wu_tuketildikce():
     sock = SahteSoket([_hdr(1), _data(1, b"aaaa"), _data(1, b"bb"), _data(1, b"c", end=True)])
     conn = Http2Connection(sock)
     st = conn.request_stream(**GET)
-    assert st.status == 200 and _wus(sock) == []      # henüz DATA okunmadı -> WU yok
+    # Bağlantı kredisi veri GELİNCE (öbür istekler aç kalmasın), stream kredisi OKUNUNCA.
+    assert st.status == 200 and _wus(sock) == [(0, 4), (0, 2), (0, 1)]
     assert st.read_chunk() == b"aaaa"
-    assert (1, 4) in _wus(sock) and (0, 4) in _wus(sock)
-    assert [_wus(sock).count((0, n)) for n in (2, 1)] == [0, 0]   # sıradakiler okunmadı
     assert st.read_chunk() == b"bb"
     assert st.read_chunk() == b"c"
     assert st.read_chunk() == b""
@@ -79,7 +78,8 @@ def test_sync_h2_rst_stream_hatasi_kilidi_birakir():
     st = conn.request_stream(**GET)
     with pytest.raises(Http2StreamError):
         st.read_chunk()
-    assert st.broken and conn._lock.acquire(blocking=False)
+    assert st.broken and conn.usable                  # yalnız stream hatalı, bağlantı sağlam
+    assert conn._lock.acquire(blocking=False)
 
 
 def test_sync_h2_request_eski_davranis_ayni():

@@ -15,9 +15,12 @@ süresine) döner, böylece okumalar ``read`` ile sınırlı kalır.
 """
 from __future__ import annotations
 
+import copy
 import socket
 import time
 from typing import Callable, Optional, Union
+
+from ..exceptions import TotalTimeout, WriteTimeout
 
 __all__ = ["IOTimeouts", "SEND_CHUNK", "TOTAL_TIMEOUT_MESSAGE", "is_attributed", "send_all",
            "total_timeout_error", "write_timeout_error"]
@@ -27,34 +30,25 @@ __all__ = ["IOTimeouts", "SEND_CHUNK", "TOTAL_TIMEOUT_MESSAGE", "is_attributed",
 # zaman aşımı toplam süredir); parça başına süre TLS'teki record başına süreyle aynı anlamı verir.
 SEND_CHUNK = 65536
 
-TOTAL_TIMEOUT_MESSAGE = "İstek toplam süre sınırını (Timeout.total) aştı."
+TOTAL_TIMEOUT_MESSAGE = "The request exceeded the total time limit (Timeout.total)."
 
 _Data = Union[bytes, bytearray, memoryview]
 
-# Nedeni belirlenmiş zaman aşımı hatalarına konan öznitelik ("total" | "write"). Bir üst
-# katman bu hatayı yeniden yorumlamaz (ör. gönderim sırasında oluşan yazma hatası).
-_KIND = "fasthttpc_timeout"
-
-
-def _mark(e: TimeoutError, kind: str) -> TimeoutError:
-    setattr(e, _KIND, kind)
-    return e
-
-
 def is_attributed(e: BaseException) -> bool:
-    """Hata nedeni (total/write) zaten belirlenmiş bir zaman aşımı mı?"""
-    return getattr(e, _KIND, None) is not None
+    """Hata nedeni (total/write) zaten belirlenmiş bir zaman aşımı mı? Öyleyse bir üst katman
+    onu yeniden yorumlamaz (ör. okuma sırasında yapılan gönderimin yazma hatası)."""
+    return isinstance(e, (TotalTimeout, WriteTimeout))
 
 
-def total_timeout_error() -> TimeoutError:
-    """``Timeout.total`` aşıldı (``TimeoutError``)."""
-    return _mark(TimeoutError(TOTAL_TIMEOUT_MESSAGE), "total")
+def total_timeout_error() -> TotalTimeout:
+    """``Timeout.total`` aşıldı."""
+    return TotalTimeout(TOTAL_TIMEOUT_MESSAGE)
 
 
-def write_timeout_error(write: Optional[float], what: str = "veri") -> TimeoutError:
-    """``Timeout.write`` aşıldığında yükseltilen hata (``TimeoutError``; async tarafla aynı sınıf)."""
-    return _mark(TimeoutError(
-        f"Yazma zaman aşımı: {what} Timeout.write={write} sn içinde gönderilemedi."), "write")
+def write_timeout_error(write: Optional[float], what: str = "the data") -> WriteTimeout:
+    """``Timeout.write`` aşıldığında yükseltilen hata (async tarafla aynı)."""
+    return WriteTimeout(
+        f"Write timed out: could not send {what} within Timeout.write={write} s.")
 
 
 class IOTimeouts:
@@ -99,12 +93,22 @@ class IOTimeouts:
         Toplam süre dolmuşsa ``TimeoutError`` (``Timeout.total`` mesajıyla)."""
         return self.limit(base)[0]
 
-    def timeout_error(self, by_total: bool, what: str = "veri") -> TimeoutError:
+    def timeout_error(self, by_total: bool, what: str = "the data") -> TimeoutError:
         """Kurulan süre doldu: :meth:`limit`'in döndürdüğü ``total_mi``'ye göre hata."""
         return total_timeout_error() if by_total else write_timeout_error(self.write, what)
 
     def __repr__(self) -> str:
         return f"IOTimeouts(read={self.read}, write={self.write}, deadline={self.deadline})"
+
+
+def bare_copy(e: BaseException) -> BaseException:
+    """Saklanacak hata: iz kaydı (traceback) olmadan, yoksa kullanıcının yerel değişkenlerini
+    (ör. yarım bırakılmış akışları) bağlantı yaşadıkça canlı tutar."""
+    try:
+        new = copy.copy(e)
+    except Exception:  # noqa: BLE001 - kopyalanamayan üçüncü taraf istisnası
+        new = ConnectionError(f"{type(e).__name__}: {e}")
+    return new.with_traceback(None)
 
 
 def send_all(sock: socket.socket, data: _Data, io: Optional[IOTimeouts]) -> None:
@@ -116,6 +120,10 @@ def send_all(sock: socket.socket, data: _Data, io: Optional[IOTimeouts]) -> None
     okumadan hemen önce yeniden hesaplanan değer); bu yüzden ``gettimeout()`` çağrılmaz ve
     ``write == read`` iken (``total`` yokken) hiç ``settimeout`` sistem çağrısı yapılmaz.
     ``io`` yoksa davranış eskisiyle aynıdır (soketin o anki zaman aşımı)."""
+    duplex = getattr(sock, "send_io", None)
+    if duplex is not None:            # DuplexSocket: okuma ve yazma süreleri ayrıdır
+        duplex(data, io)
+        return
     if io is None:
         sock.sendall(data)
         return

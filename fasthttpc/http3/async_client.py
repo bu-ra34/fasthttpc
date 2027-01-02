@@ -1,4 +1,4 @@
-"""asyncio HTTP/3 istemcisi: aioquic sans-IO çekirdeği + asyncio DatagramProtocol.
+"""asyncio HTTP/3 istemcisi: sans-IO çekirdek (``engine.make_core``) + asyncio DatagramProtocol.
 
 Aynı QUIC bağlantısı üzerinde eşzamanlı istekler (stream multiplexing) ve akış (stream)
 yanıtı: ``stream()`` başlıkları döner, gövde parça parça ``aiter`` ile okunur.
@@ -10,8 +10,8 @@ import time
 from typing import AsyncIterator, Optional
 
 from ..security.cert_validator import CertificateValidationError
-from .core import (H3Core, Http3ConnectError, Http3Error, Http3RequestRefused, address_probe_window,
-                   authority_for)
+from .base import Http3ConnectError, Http3Error, address_probe_window, authority_for
+from .engine import Core, make_core
 from .options import Http3Options
 
 
@@ -36,7 +36,7 @@ class _Proto(asyncio.DatagramProtocol):
     def connection_lost(self, exc):
         if not self.lost.done():
             self.lost.set_result(None)
-        self.owner._on_udp_error(exc or Http3Error("UDP taşıması kapandı"))
+        self.owner._on_udp_error(exc or Http3Error("UDP transport closed"))
 
 
 class AsyncH3Connection:
@@ -46,7 +46,7 @@ class AsyncH3Connection:
         self._target = (connect_host, connect_port)
         self._opts = opts
         self._ca_path, self._impersonate = ca_path, impersonate
-        self.core: "Optional[H3Core]" = None
+        self.core: "Optional[Core]" = None
         self._transport = None
         self._timer: "Optional[asyncio.TimerHandle]" = None
         self._state_waiters: "list[asyncio.Future]" = []
@@ -61,8 +61,8 @@ class AsyncH3Connection:
             return
         try:
             self.core.receive(data, self._connected_addr)
-        except Exception as e:      # aioquic ayrıştırma hatası: bağlantıyı düşür
-            self.core.error = Http3Error(f"QUIC işleme hatası: {e}")
+        except Exception as e:      # ayrıştırma hatası: bağlantıyı düşür
+            self.core.error = Http3Error(f"QUIC processing error: {e}")
             self.core._fail_all(self.core.error, mark_closed=True)
         self._after_event()
 
@@ -70,13 +70,13 @@ class AsyncH3Connection:
         core = self.core
         if core is not None and not core.closed:
             if not core.handshake_done:
-                core.error = Http3ConnectError(f"UDP hatası: {exc}", exc)
+                core.error = Http3ConnectError(f"UDP error: {exc}", exc)
                 core._fail_all(core.error, mark_closed=True)
             elif self._udp_error_is_fatal(exc):
                 # El sıkışmadan SONRA: eş artık yok (ICMP reddi) ya da taşıma okumayı bıraktı.
                 # Bağlantı "kullanılabilir" kalsaydı sonraki istekler yanıt alamayıp zaman
                 # aşımına uğrardı; kapatılır, sıradaki istek yeni bağlantı kurar.
-                core.error = Http3Error(f"UDP hatası: {exc}")
+                core.error = Http3Error(f"UDP error: {exc}")
                 core._fail_all(core.error, mark_closed=True)
         self._after_event()
 
@@ -97,6 +97,8 @@ class AsyncH3Connection:
 
     def _after_event(self) -> None:
         core = self.core
+        if core is None:                # soket açıldı ama el sıkışma başlamadan hata geldi
+            return
         if self._transport is not None and not self._transport.is_closing():
             for data, _a in core.transmit():
                 self._transport.sendto(data)
@@ -130,13 +132,13 @@ class AsyncH3Connection:
             infos = await self.loop.getaddrinfo(self._target[0], self._target[1],
                                                 type=socket.SOCK_DGRAM)
         except OSError as e:
-            raise Http3ConnectError(f"DNS çözümlenemedi: {e}", e) from e
+            raise Http3ConnectError(f"DNS lookup failed: {e}", e) from e
         addrs: list = []
         for info in infos:
             if (info[0], info[4]) not in addrs:
                 addrs.append((info[0], info[4]))
         if not addrs:
-            raise Http3ConnectError("UDP için adres bulunamadı")
+            raise Http3ConnectError("no address found for UDP")
         deadline = time.monotonic() + o.connect_timeout
         last: "Exception | None" = None
         for i, (family, addr) in enumerate(addrs):
@@ -150,7 +152,7 @@ class AsyncH3Connection:
                 last = e
                 if isinstance(getattr(e, "cause", None), CertificateValidationError):
                     raise
-        raise last or Http3ConnectError("QUIC el sıkışması zaman aşımı")
+        raise last or Http3ConnectError("QUIC handshake timed out")
 
     async def _attempt(self, family, addr, deadline: float, probe: "Optional[float]") -> None:
         o = self._opts
@@ -163,7 +165,7 @@ class AsyncH3Connection:
                 lambda: _Proto(self), remote_addr=(host_part, addr[1]), family=family)
             self._protos.append(proto)
         except OSError as e:
-            raise Http3ConnectError(f"UDP soketi açılamadı: {e}", e) from e
+            raise Http3ConnectError(f"Could not open a UDP socket: {e}", e) from e
         # Bu denemenin taşıması HER çıkış yolunda (hata, zaman aşımı, iptal) kapatılır ve
         # connection_lost'u beklenir; yalnızca el sıkışması başarıyla biterse bağlantıya kalır.
         ok = False
@@ -180,8 +182,8 @@ class AsyncH3Connection:
 
     async def _handshake_on(self, addr, host, port, o, deadline: float, probe: "Optional[float]") -> None:
         self._connected_addr = addr
-        self.core = H3Core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
-                           idle_timeout=o.idle_timeout, clock=time.monotonic)
+        self.core = make_core(host, port, ca_path=self._ca_path, impersonate=self._impersonate,
+                              idle_timeout=o.idle_timeout, clock=time.monotonic)
         self.core.connect(addr)
         self._after_event()
         try:
@@ -191,15 +193,15 @@ class AsyncH3Connection:
                                            min(probe, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     if self.core.datagrams_received == 0:
-                        raise asyncio.TimeoutError(f"{probe:.2f} sn içinde yanıt yok") from None
+                        raise asyncio.TimeoutError(f"no answer within {probe:.2f} s") from None
             await asyncio.wait_for(self._wait_handshake(), max(0.0, deadline - time.monotonic()))
         except (asyncio.TimeoutError, Http3Error) as e:
             err = self.core.error
             if isinstance(err, Http3ConnectError):
                 raise err from None
-            raise Http3ConnectError(f"QUIC el sıkışması başarısız: {e or 'zaman aşımı'}", e) from e
+            raise Http3ConnectError(f"QUIC handshake failed: {e or 'timed out'}", e) from e
         if not self.core.handshake_done:
-            raise self.core.error or Http3ConnectError("QUIC el sıkışması başarısız")
+            raise self.core.error or Http3ConnectError("QUIC handshake failed")
 
     async def _wait_first_response(self) -> None:
         core = self.core
@@ -229,6 +231,8 @@ class AsyncH3Connection:
 
     def _release(self, st) -> None:
         self.core.release(st)
+        if not self.core.closed:
+            self._after_event()         # yarıda bırakılan istek sunucuya bildirilir
         if self._retired and not self.core.streams:
             self._close_now()
 
@@ -274,7 +278,7 @@ class AsyncH3Connection:
         try:
             await asyncio.wait_for(_until(lambda: st.headers is not None or st.ended), timeout)
             if st.headers is None:
-                raise st.error or Http3Error("yanıt başlıkları gelmedi")
+                raise st.error or Http3Error("response headers did not arrive")
         except BaseException:
             self._release(st)
             raise

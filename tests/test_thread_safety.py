@@ -63,23 +63,30 @@ def h2():
 
 
 def _lease_counter(pool):
-    """Havuzun acquire/release'ini sarar: aynı anda kirada olan bağlantıların tepe değeri."""
-    st = {"cur": 0, "peak": 0}
+    """Havuzun acquire/release'ini sarar: aynı anda kullanımda olan bağlantıların (``peak``) ve
+    onların kullanıcılarının (``users``: paylaşılan HTTP/2'de daha çok) tepe değeri."""
+    st = {"peak": 0, "users": 0}
+    held: "dict[int, int]" = {}
     lock = threading.Lock()
     acquire, release = pool.acquire, pool.release
 
     def acq(*a, **kw):
         c = acquire(*a, **kw)
+        k = id(c.parent or c)
         with lock:
-            st["cur"] += 1
-            st["peak"] = max(st["peak"], st["cur"])
+            held[k] = held.get(k, 0) + 1
+            st["peak"] = max(st["peak"], len(held))
+            st["users"] = max(st["users"], sum(held.values()))
         return c
 
-    def rel(c):
+    def rel(c, nowait=False):
         if c.leased:                 # çift iade sayılmaz (havuz da saymaz)
+            k = id(c.parent or c)
             with lock:
-                st["cur"] -= 1
-        release(c)
+                held[k] -= 1
+                if not held[k]:
+                    del held[k]
+        release(c, nowait)
 
     pool.acquire, pool.release = acq, rel
     return st
@@ -152,8 +159,7 @@ def test_thread_stres_h2(h2):
         _run_stress(s, h2.base)
         assert 1 <= leases["peak"] <= limit
         assert h2.accepted <= limit and h2.peak_open <= limit
-        # senkron tarafta bir HTTP/2 bağlantısı aynı anda tek isteğe (tek stream'e) aittir
-        assert h2.max_streams_per_conn == 1
+        assert leases["users"] > leases["peak"]        # bağlantı paylaşıldı
         assert h2.requests == THREADS * PER_THREAD
         assert not h2.errors
         _assert_pool_drained(s, limit)
@@ -178,9 +184,9 @@ def test_thread_stres_duz_http():
             _assert_pool_drained(s, MAX_CONN)
 
 
-def test_thread_h2_tek_baglanti_siraya_girer(h2):
-    """max_connections=1: iş parçacıkları tek h2 bağlantısını SIRAYLA kullanır (bekler),
-    ikinci bağlantı açılmaz, kilitlenme olmaz."""
+def test_thread_h2_tek_baglanti_paylasilir(h2):
+    """max_connections=1: iş parçacıkları tek h2 bağlantısını paylaşır, ikinci bağlantı
+    açılmaz, kilitlenme olmaz."""
     with Session(verify=h2.ca_path, timeout=30, limits=Limits(max_connections=1)) as s:
         def one(i):
             return s.get(f"{h2.base}/id?i=k{i}").content == f"k{i}".encode()
@@ -189,26 +195,26 @@ def test_thread_h2_tek_baglanti_siraya_girer(h2):
         assert h2.accepted == 1 and h2.max_streams_per_conn == 1
 
 
-def test_thread_dolu_havuz_bekleme_suresiyle_sinirli(h2):
+def test_thread_dolu_havuz_bekleme_suresiyle_sinirli(h1):
     """Kiradaki tek bağlantı (açık akış) bırakılmazsa başka iş parçacığı Timeout.pool kadar
     bekleyip TimeoutError alır (kilitlenmez); bağlantı bırakılınca istek geçer."""
-    with Session(verify=h2.ca_path, timeout=Timeout(30, pool=0.3), max_connections=1) as s:
-        r = s.get(f"{h2.base}/id?i=akis", stream=True)
+    with Session(verify=h1.ca_path, timeout=Timeout(30, pool=0.3), max_connections=1) as s:
+        r = s.get(f"{h1.url}/id?i=akis", stream=True)
         err: list[BaseException] = []
 
         def other():
             try:
-                s.get(f"{h2.base}/id?i=x")
+                s.get(f"{h1.url}/id?i=x")
             except BaseException as e:  # noqa: BLE001 - testte toplanır
                 err.append(e)
         t = threading.Thread(target=other)
         t.start()
         t.join(30)
         assert not t.is_alive()
-        assert len(err) == 1 and isinstance(err[0], TimeoutError) and "havuzu" in str(err[0])
+        assert len(err) == 1 and isinstance(err[0], TimeoutError) and "pool" in str(err[0])
         assert r.read() == b"akis"
         r.close()
-        assert s.get(f"{h2.base}/id?i=y").content == b"y"
+        assert s.get(f"{h1.url}/id?i=y").content == b"y"
 
 
 # ------------------------------------------------------- istek düzeyi ayarlar sızmaz
@@ -236,12 +242,12 @@ def test_thread_istek_timeout_is_parcaciklari_arasinda_sizmaz(kind, h1, h2):
 
 
 # ------------------------------------------------------------------ close()
-def test_thread_close_istek_ortasinda_belirlenimli(h2):
+def test_thread_close_istek_ortasinda_belirlenimli(h1):
     """max_connections=2, 4 iş parçacığı: ikisi bağlantısını almış ve sunucuda beklerken
     close() çağrılır. close() onları BEKLEMEDEN döner; o ikisi başarıyla biter, bağlantı
     bekleyen ya da sonra gelen her istek RuntimeError alır; hiçbir bağlantı açık kalmaz."""
-    s = Session(verify=h2.ca_path, timeout=30, max_connections=2)
-    s.get(f"{h2.base}/id?i=isinma")                  # bir boş bağlantı havuzda
+    s = Session(verify=h1.ca_path, timeout=30, max_connections=2)
+    s.get(f"{h1.url}/id?i=isinma")                  # bir boş bağlantı havuzda
     conns: list[HTTPConnection] = []
     acquire = s.pool.acquire
 
@@ -256,14 +262,13 @@ def test_thread_close_istek_ortasinda_belirlenimli(h2):
 
     def run(i):
         try:
-            results[i] = s.get(f"{h2.base}/sleep?d=1.5&i=r{i}").content
+            results[i] = s.get(f"{h1.url}/sleep?d=1.5&i=r{i}").content
         except BaseException as e:  # noqa: BLE001 - testte toplanır
             results[i] = e
         finally:
             if len(results) == 4:
                 finished.set()
 
-    req0 = h2.requests
     threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
     for t in threads:
         t.start()
@@ -284,11 +289,10 @@ def test_thread_close_istek_ortasinda_belirlenimli(h2):
     errs = [v for v in results.values() if not isinstance(v, bytes)]
     assert len(oks) == 2 and all(v.startswith(b"r") for v in oks)
     assert len(errs) == 2 and all(isinstance(e, RuntimeError) for e in errs), errs
-    assert h2.requests - req0 == 2
     assert all(c.is_closed for c in conns)            # kullanılan bağlantılar kapatıldı
     assert s.pool.stats() == {}                       # boşta ya da kirada bağlantı yok
-    with pytest.raises(RuntimeError, match="kapatıldı"):
-        s.get(f"{h2.base}/id?i=sonra")
+    with pytest.raises(RuntimeError, match="closed"):
+        s.get(f"{h1.url}/id?i=sonra")
     s.close()                                         # idempotent
 
 
@@ -308,12 +312,11 @@ def test_thread_havuz_cift_release_siniri_bozmaz():
     pool = ConnectionPool(max_connections=1)
     c = HTTPConnection(("https", "a.test", 443))
     c.is_closed = False
-    sem = pool._get_semaphore(c.pool_key)
-    assert sem.acquire(blocking=False)
+    st = pool._origin_locked(c.pool_key)
+    st.busy = 1
     pool.release(c)
-    pool.release(c)                                    # ikinci iade: semaphore artmamalı
-    assert sem.acquire(blocking=False)
-    assert not sem.acquire(blocking=False)             # sınır hâlâ 1
+    pool.release(c)                                    # ikinci iade sayılmaz
+    assert st.busy == 0
 
 
 def test_thread_havuz_close_bekleyeni_runtimeerror_ile_uyandirir(monkeypatch):

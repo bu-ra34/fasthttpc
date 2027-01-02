@@ -23,10 +23,41 @@ assert len(transport.requests) == 2
 - For a custom transport subclass `fasthttpc.BaseTransport` and implement
   `handle_request(request) -> Response`.
 
+## Fuzzing
+
+`python -m fuzz` (from a source checkout) feeds malformed server data to every parser
+and to whole connections, and keeps going for as long as it is told:
+
+```bash
+python -m fuzz --seconds 3600 --jobs 4        # all targets
+python -m fuzz --seconds 600 http1 tls13      # only these
+python -m fuzz --replay .fuzz/findings/http1/NAME/input http1
+```
+
+- **Targets:** HPACK, QPACK, WebSocket, SSE, body decoders, text headers (cookies,
+  Alt-Svc, auth challenges, cache directives), URLs, DNS HTTPS records, ECH configurations,
+  TLS messages one by one, HTTP/1.1 and HTTP/2 responses, TLS 1.3 and TLS 1.2
+  handshakes, QUIC packets and frames, and HTTP/3 streams. In the encrypted protocols the
+  test server knows the keys, so the damage reaches the parser behind the encryption.
+- **What counts as a finding:** any exception outside fasthttpc's documented
+  classes, an input that takes longer than 5 seconds, a different result when the same
+  bytes arrive split differently, or a different result from `Session` and `AsyncSession`.
+  HPACK is also compared with the `hpack` package when it is installed.
+- **How it works:** inputs that reach new code are kept and mutated further. Coverage comes
+  from `sys.monitoring` (Python 3.12 or later; 3.14 also tracks branches); only the
+  standard library is used, no network.
+- **Output:** the inputs (shortened) and tracebacks in `.fuzz/findings`, the corpus in
+  `.fuzz/corpus`, and how long each target ran in `.fuzz/runs.jsonl`.
+
+The normal test suite replays every input that ever failed (`tests/fuzz_girdileri`) and a
+short, repeatable run of each target.
+
 ## Live HTTP/3 tests
 
-The regular test suite is fully offline: HTTP/3 is exercised against a local
-aioquic server on `127.0.0.1`. `tests/live/test_http3_live.py` additionally checks
+The regular test suite is fully offline: HTTP/3 is exercised against local
+servers on `127.0.0.1`: Go's own HTTP/3 server, built from the installed Go (1.27 or
+later) without downloading anything, and aioquic's. Without Go or aioquic those tests
+are skipped. `tests/live/test_http3_live.py` additionally checks
 HTTP/3 against real public servers. These tests are marked `live` and are
 **skipped unless `FASTHTTPC_LIVE=1` is set**, so `pytest -q` and CI never touch
 the network.
@@ -130,7 +161,7 @@ The tests account for that as follows:
 
 How to read failures:
 
-- `Http3ConnectError: ... UDP: bağlantı reddedildi (ICMP port unreachable)` or a
+- `Http3ConnectError: ... UDP: connection refused (ICMP port unreachable)` or a
   handshake timeout in the `test_h3_force_*` tests means UDP/443 is blocked on
   your network; the discovery tests then fail with "fell back to HTTP/2".
   `test_fallback_to_h2_when_h3_unreachable` does not need UDP and should still pass.

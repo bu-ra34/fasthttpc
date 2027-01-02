@@ -63,7 +63,7 @@ def test_baslik_blogu_tamamlanmadan_kapanis_hata_verir(sv, sess):
     Eskiden senkron yol bu yarım bloğu (sep=-1) yanıt sayıp ``200`` + çöp gövde dönüyordu
     (Windows CI'da openssl s_server dosyayı metin kipinde okuyup CRLF'leri LF yaptığında
     yakalandı). Async yol zaten hata veriyordu."""
-    with pytest.raises(ConnectionError, match="başlık"):
+    with pytest.raises(ConnectionError, match="headers"):
         sess.get(sv.url + "/hdrcut")
     assert sess.get(sv.url + "/id?i=x").content == b"x"
 
@@ -75,7 +75,7 @@ def test_baslik_blogu_tamamlanmadan_kapanis_hata_verir_async(sv):
 
     async def main():
         async with AsyncSession(verify=sv.ca_path, timeout=3) as s:
-            with pytest.raises(ConnectionError, match="başlık"):
+            with pytest.raises(ConnectionError, match="headers"):
                 await s.get(sv.url + "/hdrcut")
     asyncio.run(main())
 
@@ -211,5 +211,5 @@ def test_h2_stream_pencere_tablosu_sizdirmaz():
         sock.gelen += HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, sid, struct.pack("!I", 10)).serialize()
         durum, _, govde = conn.request("GET", "a.example", "/", [])
         assert (durum, govde) == (200, b"ok")
-    conn._handle_window_update(HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, 1, struct.pack("!I", 5)))
-    assert len(conn._stream_windows) <= 1
+    conn._dispatch(HTTP2Frame(4, FrameType.WINDOW_UPDATE, 0, 1, struct.pack("!I", 5)))
+    assert not conn._streams and not conn._waiting

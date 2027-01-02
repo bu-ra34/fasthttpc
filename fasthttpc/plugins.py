@@ -50,8 +50,8 @@ def call_sync(plugin: Plugin, name: str, arg: Any) -> Any:
         if hasattr(out, "close"):
             out.close()
         raise TypeError(
-            f"{type(plugin).__name__}.{name} coroutine döndürdü; senkron Session "
-            f"yalnızca düz fonksiyon kancaları destekler (async plugin için AsyncSession kullanın).")
+            f"{type(plugin).__name__}.{name} returned a coroutine; the sync Session "
+            f"supports only plain function hooks (use AsyncSession for async plugins).")
     return out
 
 

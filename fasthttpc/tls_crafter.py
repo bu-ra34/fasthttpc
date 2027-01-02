@@ -1,18 +1,25 @@
+import functools
+import importlib
 import struct
+import sys
 import os
 import threading
 from .fingerprint import get_profile, _random_grease
 import random as _random_mod
+from typing import TYPE_CHECKING
 from .security.keyshare import (
     KeyShareSet, SUPPORTED_GROUPS, GROUP_X25519, group_name,
 )
+
+if TYPE_CHECKING:
+    from .security.ech import ECHOffer
 
 # ALPS (application_settings) eski kod noktası — Chrome 131 bunu kullanır
 # (17613'e geçiş Chrome 133'te). RFC taslağı: draft-vvv-tls-alps.
 # Profil ``alps_codepoint`` ile seçer (chrome_158: EXT_ALPS_NEW).
 EXT_ALPS = 17513
 EXT_ALPS_NEW = 17613     # BoringSSL TLSEXT_TYPE_application_settings
-EXT_ECH = 65037          # encrypted_client_hello (yalnızca GREASE gönderiyoruz)
+EXT_ECH = 65037          # encrypted_client_hello (GREASE ya da gerçek ECH; bkz. security/ech.py)
 # Trust Anchor IDs (draft-ietf-tls-trust-anchor-ids): BoringSSL'in geçici kod
 # noktası TLSEXT_TYPE_trust_anchors = 0xca34 (51764). Kripto gerektirmez; yalnızca
 # sunucunun sertifika seçimine ipucudur — sertifika doğrulaması DEĞİŞMEZ.
@@ -73,17 +80,27 @@ def _supported_cert_compression() -> list[int]:
     """Açabildiğimiz sertifika sıkıştırma algoritmaları (zlib=1 her zaman, brotli=2 /
     zstd=3 ilgili paket kuruluysa)."""
     algs = [0x0001]
-    try:
-        import brotli  # noqa: F401
+    if _has_package("brotli"):
         algs.append(0x0002)
-    except ImportError:
-        pass
-    try:
-        import zstandard  # noqa: F401
+    if _has_package("zstandard"):
         algs.append(0x0003)
-    except ImportError:
-        pass
     return algs
+
+
+def _has_package(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return _try_import(name)
+
+
+@functools.lru_cache(maxsize=None)
+def _try_import(name: str) -> bool:
+    """Kurulu olmayan paketi her el sıkışmada yeniden aramak pahalıdır: sonuç saklanır."""
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        return False
+    return True
 
                                      
                              
@@ -145,6 +162,11 @@ class TLSImpersonator:
         self.key_shares = KeyShareSet(self._key_share_groups())
         self._cookie: bytes | None = None
         self._is_retry = False
+        # Gerçek ECH: ``ech`` (security.ech.ECHOffer) verilirse dış ClientHello public_name'i,
+        # şifreli içi de gerçek adı taşır. ``inner_hello``: iç ClientHello handshake mesajı.
+        self.ech: "ECHOffer | None" = None
+        self.inner_hello: bytes = b""
+        self._ech_ext: bytes = b""           # telde giden uzantı (GREASE ya da gerçek)
         self._client_random: bytes | None = None
         self._session_id: bytes | None = None
         self.last_client_hello: bytes = b""
@@ -218,8 +240,8 @@ class TLSImpersonator:
 
         if not any(c in self._TLS13_SUITES for c in suites):
             raise ValueError(
-                f"'{self.profile.get('_name', '?')}' profili hiç TLS 1.3 cipher suite "
-                f"içermiyor; bu istemci yalnızca TLS 1.3 destekler."
+                f"Profile '{self.profile.get('_name', '?')}' has no TLS 1.3 cipher suite; "
+                f"this client supports only TLS 1.3."
             )
         if self.legacy_tls:
             # Profilde olmayan eski suite'ler SONA eklenir; olanlar yerinde kalır (parmak izi).
@@ -248,9 +270,12 @@ class TLSImpersonator:
         # BoringSSL: ilk GREASE extension boş, sondaki (2.) GREASE 1 byte (0x00) taşır.
         return self._ext(val, b"" if self._grease_ext_idx == 1 else b"\x00")
 
-    def _pack_sni(self) -> bytes:
-        host_len = len(self.target_host)
-        server_name = struct.pack(f"!BH{host_len}s", 0x00, host_len, self.target_host)
+    def _pack_sni(self, name: "bytes | None" = None) -> bytes:
+        if name is None:
+            name = (self.target_host if self.ech is None
+                    else self.ech.config.public_name.encode("ascii"))
+        host_len = len(name)
+        server_name = struct.pack(f"!BH{host_len}s", 0x00, host_len, name)
         sn_list = struct.pack(f"!H{len(server_name)}s", len(server_name), server_name)
         return self._ext(0x0000, sn_list)
 
@@ -345,7 +370,7 @@ class TLSImpersonator:
     def _pack_psk_key_exchange_modes(self) -> bytes:
         return self._ext(0x002D, b"\x01\x01")
 
-    def _pack_supported_versions(self) -> bytes:
+    def _pack_supported_versions(self, only_13: bool = False) -> bytes:
         # Profilin "supported_versions" listesi ("GREASE" placeholder'ı
         # desteklenir). Gerçek Chrome: GREASE, 0x0304, 0x0303.
         #
@@ -366,7 +391,9 @@ class TLSImpersonator:
         if self.legacy_tls and 0x0303 not in versions:
             versions.append(0x0303)       # legacy: TLS 1.2 sunucularına bağlanabilmek için ilan şart
         if 0x0304 not in versions:
-            raise ValueError("Profilin supported_versions listesi 0x0304 (TLS 1.3) içermeli.")
+            raise ValueError("The profile's supported_versions list must include 0x0304 (TLS 1.3).")
+        if only_13:                       # iç ClientHello TLS 1.2 öneremez (RFC 9849 §6.1)
+            versions = [v for v in versions if v == 0x0304 or v in self._GREASE_SET]
         raw = b"".join(struct.pack("!H", v) for v in versions)
         return self._ext(0x002B, struct.pack("!B", len(raw)) + raw)
 
@@ -407,8 +434,11 @@ class TLSImpersonator:
 
         ``outer`` ClientHelloOuter biçiminde rastgele config_id/enc/payload.
         Sunucu ECH anahtarı yoksa yok sayar; varsa (retry_configs) yanıt
-        EncryptedExtensions içinde gelir ve yok sayılır.
+        EncryptedExtensions içinde gelir ve yok sayılır. HelloRetryRequest'ten sonra
+        AYNEN tekrarlanır (§6.2.1); reddedilmiş gerçek ECH'nin uzantısı da öyle.
         """
+        if self._is_retry and self._ech_ext:
+            return self._ech_ext
         cfg = self.profile.get("ech_grease", {})
         aead = _SYS_RANDOM.choice(cfg.get("aead_ids", [0x0001]))
         plen = _SYS_RANDOM.choice(cfg.get("payload_lens", [144, 176, 208, 240]))
@@ -419,7 +449,8 @@ class TLSImpersonator:
             + struct.pack("!H", 32) + os.urandom(32)    # enc (X25519 boyutu)
             + struct.pack("!H", plen) + os.urandom(plen)
         )
-        return self._ext(EXT_ECH, body)
+        self._ech_ext = self._ext(EXT_ECH, body)
+        return self._ech_ext
 
     def _pack_padding(self, ext_body_len: int, tail_len: int = 0) -> bytes:
         """BoringSSL tarzı padding (RFC 7685): handshake mesajı 256..511 bayt
@@ -484,7 +515,10 @@ class TLSImpersonator:
         if self.legacy_tls and "encrypt_then_mac" not in order:
             at = len(order) - 1 if order and order[-1] == "GREASE" else len(order)
             order.insert(at, "encrypt_then_mac")
-        if os.environ.get("FASTHTTPC_NO_ECH_GREASE") == "1":
+        if self.ech is not None:
+            if "ech_grease" not in order:
+                order.insert(len(order) - 1 if order and order[-1] == "GREASE" else len(order), "ech_grease")
+        elif os.environ.get("FASTHTTPC_NO_ECH_GREASE") == "1":
             # ECH GREASE'i tanıyıp TLS'i kendisi sonlandıran ara proxy'ler için
             # (ör. kurumsal/sandbox egress proxy'leri) kaçış kapısı. JA4'te
             # extension sayısı 1 azalır; varsayılan KAPALI (gerçek tarayıcı gibi).
@@ -498,9 +532,9 @@ class TLSImpersonator:
         self._ext_order = order
         return order
 
-    def _build_extensions(self, extra_tail_extensions: bytes | None = None) -> bytes:
+    def _extension_parts(self) -> "list[tuple[str, bytes]]":
+        """(ad, telde giden baytlar), sırayla; padding hariç."""
         order = self._effective_order()
-        tail = extra_tail_extensions or b""
         self._grease_ext_idx = 0
         parts = []
         for name in order:
@@ -511,11 +545,14 @@ class TLSImpersonator:
                 continue
             builder = getattr(self, builder_name, None)
             if builder:
-                parts.append(builder())
+                parts.append((name, builder()))
+        return parts
 
-        ext_body = b"".join(parts)
+    def _build_extensions(self, extra_tail_extensions: bytes | None = None) -> bytes:
+        tail = extra_tail_extensions or b""
+        ext_body = b"".join(blob for _, blob in self._extension_parts())
 
-        if "padding" in order:
+        if "padding" in self._effective_order():
             ext_body += self._pack_padding(len(ext_body), len(tail))
 
         # extra_tail_extensions (ör. pre_shared_key) HER ZAMAN en sonda olmalı
@@ -543,6 +580,7 @@ class TLSImpersonator:
         self._cookie = None
         self._is_retry = False
         self._ext_order = None
+        self._ech_ext = b""
         return self._assemble(extra_tail_extensions), self.private_key, self._client_random
 
     def build_retry_client_hello(
@@ -550,47 +588,92 @@ class TLSImpersonator:
         group: int,
         cookie: bytes | None = None,
         extra_tail_extensions: bytes | None = None,
+        ech_accepted: bool = True,
     ) -> bytes:
         """HelloRetryRequest sonrası 2. ClientHello'yu üretir (RFC 8446 §4.1.2).
 
         Aynı client_random, session_id, cipher listesi, GREASE değerleri ve
         extension sırası korunur; key_share yalnızca ``group`` için YENİ bir
         anahtar içerir, HRR'de cookie varsa cookie extension'ı eklenir.
-        Yeni özel anahtar ``self.key_shares`` içindedir.
+        Yeni özel anahtar ``self.key_shares`` içindedir. ``ech_accepted=False``: sunucu
+        HRR'de ECH'yi onaylamadı; dış ClientHello şifreli uzantısı değişmeden tekrarlanır.
         """
         if self._client_random is None:
-            raise RuntimeError("build_retry_client_hello, build_client_hello'dan önce çağrılamaz.")
+            raise RuntimeError("build_retry_client_hello cannot be called before build_client_hello.")
         if group not in self.advertised_groups():
             # RFC 8446 §4.1.4: HRR'nin grubu 1. ClientHello'nun supported_groups'unda olmalı.
-            raise ValueError(f"HRR grubu supported_groups'ta ilan edilmedi: {group_name(group)}")
+            raise ValueError(f"HRR group was not announced in supported_groups: {group_name(group)}")
         if group not in SUPPORTED_GROUPS:
-            raise ValueError(f"HRR grubu desteklenmiyor: {group_name(group)}")
+            raise ValueError(f"Unsupported HRR group: {group_name(group)}")
         self.key_shares = KeyShareSet([group])
         self._cookie = cookie
         self._is_retry = True
-        return self._assemble(extra_tail_extensions)
+        return self._assemble(extra_tail_extensions, ech_accepted)
 
-    def _assemble(self, extra_tail_extensions: bytes | None) -> bytes:
-        client_random = self._client_random
-        session_id_payload = struct.pack("!B32s", 32, self._session_id)
+    # TLS 1.2'ye özgü uzantılar iç ClientHello'da yoktur (Chromium gibi).
+    _TLS12_ONLY = frozenset({"extended_master_secret", "renegotiation_info", "ec_point_formats",
+                             "session_ticket", "encrypt_then_mac"})
 
-        cipher_payload = self._build_cipher_suites()
-        comp_payload = struct.pack("!BB", 1, 0x00)
-        extensions = self._build_extensions(extra_tail_extensions)
+    def _assemble_ech(self, ech: "ECHOffer") -> bytes:
+        """Dış ClientHello gövdesi; iç olan ``self.inner_hello``'ya yazılır (RFC 9849 §6.1).
 
-        client_hello_body = (
-            struct.pack("!H", 0x0303) +
-            client_random +
-            session_id_payload +
-            cipher_payload +
-            comp_payload +
-            extensions
-        )
+        İçin düzeni BoringSSL'inkidir: önce ada/sürüme özgü uzantılar, sonra dışla ortak
+        olanlar; şifrelenen kopyada ortaklar tek ``ech_outer_extensions`` ile anılır."""
+        parts = self._extension_parts()
+        own = shared = refs = b""
+        for name, blob in parts:
+            if name == "sni":
+                own += self._pack_sni(self.target_host)
+            elif name == "ech_grease":
+                own += self._ext(EXT_ECH, b"\x01")           # ECHClientHelloType: inner
+            elif name == "supported_versions":
+                own += self._pack_supported_versions(only_13=True)
+            elif name not in self._TLS12_ONLY:
+                shared += blob
+                at = 0
+                while at < len(blob):                       # key_share, HRR cookie'sini de taşır
+                    refs += blob[at:at + 2]
+                    at += 4 + struct.unpack("!H", blob[at + 2:at + 4])[0]
+        suites = b"".join(struct.pack("!H", c) for c in self._cipher_suite_list()
+                          if c in self._TLS13_SUITES or c in self._GREASE_SET)
+        head = struct.pack("!H", 0x0303) + ech.inner_random
+        tail = struct.pack("!H", len(suites)) + suites + b"\x01\x00"
+
+        def hello(session_id: bytes, exts: bytes) -> bytes:
+            return (head + struct.pack("!B", len(session_id)) + session_id + tail
+                    + struct.pack("!H", len(exts)) + exts)
+        inner = hello(self._session_id or b"", own + shared)
+        self.inner_hello = b"\x01" + len(inner).to_bytes(3, "big") + inner
+        encoded = ech.padded(hello(b"", own + self._ext(0xFD00, struct.pack("!B", len(refs)) + refs)),
+                             len(self.target_host))
+
+        def outer(payload: bytes) -> bytes:
+            self._ech_ext = self._ext(EXT_ECH, ech.extension_body(payload))
+            return self._hello_body(b"".join(
+                self._ech_ext if name == "ech_grease" else blob for name, blob in parts))
+        placeholder = bytes(len(encoded) + 16)              # AEAD etiketi
+        body = outer(ech.seal(outer(placeholder), encoded))
+        ech.sent()
+        return body
+
+    def _hello_body(self, extensions: bytes) -> bytes:
+        return (struct.pack("!H", 0x0303) + (self._client_random or b"")
+                + struct.pack("!B32s", 32, self._session_id) + self._build_cipher_suites()
+                + b"\x01\x00" + struct.pack("!H", len(extensions)) + extensions)
+
+    def _assemble(self, extra_tail_extensions: bytes | None, ech_accepted: bool = True) -> bytes:
+        if self.ech is not None and ech_accepted:
+            if extra_tail_extensions:
+                raise ValueError("Session resumption is not supported together with ECH.")
+            client_hello_body = self._assemble_ech(self.ech)
+        else:
+            client_hello_body = self._hello_body(self._build_extensions(extra_tail_extensions)[2:])
 
         body_len = len(client_hello_body)
         hs_header = struct.pack("!B", 0x01) + struct.pack("!I", body_len)[1:]
         full_payload = hs_header + client_hello_body
-        record_header = struct.pack("!BHH", 0x16, 0x0301, len(full_payload))
+        # RFC 8446 §5.1: 0x0301 yalnızca İLK ClientHello'da olabilir (Go sunucuları denetler).
+        record_header = struct.pack("!BHH", 0x16, 0x0303 if self._is_retry else 0x0301, len(full_payload))
 
         self.last_client_hello = record_header + full_payload
         return self.last_client_hello

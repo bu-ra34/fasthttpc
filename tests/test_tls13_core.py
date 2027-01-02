@@ -128,10 +128,10 @@ def test_record_sinirlari_ve_handshake_birlestirme(pki, trust, mode):
 
 
 @pytest.mark.parametrize("tamper,match", [
-    ({"double_ccs"}, "ikinci change_cipher_spec"),
-    ({"bad_ccs"}, "geçersiz change_cipher_spec içeriği"),
-    ({"split_records", "no_ccs", "ccs_mid_message"}, "change_cipher_spec, bölünmüş bir handshake"),
-    ({"ccs_after_finished"}, "el sıkışma bittikten sonra"),
+    ({"double_ccs"}, "second change_cipher_spec"),
+    ({"bad_ccs"}, "invalid change_cipher_spec content"),
+    ({"split_records", "no_ccs", "ccs_mid_message"}, "change_cipher_spec between the fragments"),
+    ({"ccs_after_finished"}, "change_cipher_spec record after the end of the handshake"),
 ])
 def test_uyumluluk_ccs_yalnizca_bir_kez_ve_dogru_pencerede(pki, trust, tamper, match):
     """RFC 8446 §5/§5.1/§D.4: tek bayt 0x01'lik CCS el sıkışma sırasında BİR KEZ atlanır;
@@ -148,7 +148,7 @@ def test_server_hello_beklenirken_tip_uzunluktan_once_denetlenir(trust):
     """Şifresiz aşamada mesaj tipi, uzunluk alanına bakılmadan reddedilir (alert sabit)."""
     conn = TLSClientConnection(HOST, "chrome_131", **trust)
     conn.initiate()
-    with pytest.raises(TLSError, match=r"unexpected_message: ServerHello beklenirken hs_type=8"):
+    with pytest.raises(TLSError, match=r"unexpected_message: hs_type=8 while expecting ServerHello"):
         conn.receive_data(b"\x16\x03\x03\x00\x04\x08\xff\xff\xff")
 
 
@@ -225,8 +225,8 @@ def test_close_notify_ve_alert(pki, trust):
 
 # --------------------------------------------- güvenlik: reddedilmeli
 @pytest.mark.parametrize("tamper,match", [
-    ("bad_cv_sig", "kimlik doğrulaması"),
-    ("wrong_key_cv", "kimlik doğrulaması"),
+    ("bad_cv_sig", "authentication failed"),
+    ("wrong_key_cv", "authentication failed"),
     ("bad_finished", "Finished"),
     ("skip_cv", "unexpected_message|CertificateVerify"),
     ("skip_cert", "unexpected_message|Certificate"),
@@ -247,14 +247,14 @@ def test_guvenilmeyen_ca_reddedilir(pki, trust):
     """Başka bir CA'nın imzaladığı (MITM) sertifika."""
     server = FakeTLS13Server(PKI(HOST))
     conn = TLSClientConnection(HOST, "chrome_131", **trust)
-    with pytest.raises(TLSError, match="sertifika doğrulaması"):
+    with pytest.raises(TLSError, match="certificate verification"):
         handshake(conn, server)
 
 
 def test_hostname_uyusmazligi_reddedilir(pki, trust):
     server = FakeTLS13Server(pki)
     conn = TLSClientConnection("baska.example.org", "chrome_131", **trust)
-    with pytest.raises(TLSError, match="sertifika doğrulaması"):
+    with pytest.raises(TLSError, match="certificate verification"):
         handshake(conn, server)
 
 

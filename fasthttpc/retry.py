@@ -31,12 +31,13 @@ import email.utils
 import time
 from typing import Any, Iterable, Optional
 
+from .exceptions import CertificateError
+
 DEFAULT_ALLOWED_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"})
 RETRY_AFTER_STATUS_CODES = frozenset({413, 429, 503})
 DEFAULT_BACKOFF_MAX = 120.0
 
-# Yeniden denenecek ağ hataları. CertificateValidationError Exception'dan
-# türer (OSError değil), dolayısıyla buraya hiç girmez.
+# Yeniden denenecek ağ hataları (CertificateError hariç; bkz. should_retry_error).
 RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError, OSError)
 
 
@@ -65,9 +66,9 @@ class Retry:
         retry_on_connection_errors: bool = True,
     ) -> None:
         if total < 0:
-            raise ValueError("Retry.total negatif olamaz.")
+            raise ValueError("Retry.total cannot be negative.")
         if backoff_factor < 0 or backoff_max < 0:
-            raise ValueError("Retry bekleme değerleri negatif olamaz.")
+            raise ValueError("Retry wait values cannot be negative.")
         self.total = int(total)
         self.backoff_factor = float(backoff_factor)
         self.backoff_max = float(backoff_max)
@@ -90,7 +91,7 @@ class Retry:
             return cls()
         if isinstance(value, int):
             return cls(value)
-        raise TypeError(f"Geçersiz retries değeri: {value!r} (int veya Retry bekleniyor)")
+        raise TypeError(f"Invalid retries value: {value!r} (expected an int or a Retry)")
 
     # --- kararlar --------------------------------------------------------
 
@@ -110,6 +111,7 @@ class Retry:
             attempt < self.total
             and self.retry_on_connection_errors
             and isinstance(error, RETRYABLE_ERRORS)
+            and not isinstance(error, CertificateError)
             and self.is_method_retryable(method)
         )
 
@@ -127,7 +129,7 @@ class Retry:
         value = (value or "").strip()
         if not value:
             return None
-        if value.isdigit():
+        if value.isascii() and value.isdigit():
             return float(value)
         try:
             dt = email.utils.parsedate_to_datetime(value)

@@ -93,26 +93,26 @@ def test_integer_ust_siniri():
 
 
 def test_kesik_integer_hata():
-    with pytest.raises(HpackDecodingError, match="kesik"):
+    with pytest.raises(HpackDecodingError, match="Truncated"):
         HpackDecoder().decode(b"\xff\x80")
 
 
 def test_kesik_string_hata():
     # literal without indexing, yeni isim, isim uzunluğu 10 ama 3 byte var
-    with pytest.raises(HpackDecodingError, match="kesik"):
+    with pytest.raises(HpackDecodingError, match="Truncated"):
         HpackDecoder().decode(b"\x00\x0aabc")
 
 
 def test_eksik_deger_stringi_hata():
     # isim indeksli (4=:path), değer hiç yok
-    with pytest.raises(HpackDecodingError, match="eksik"):
+    with pytest.raises(HpackDecodingError, match="Missing|missing"):
         HpackDecoder().decode(b"\x04")
 
 
 def test_gecersiz_indeks_ve_sifir_indeks_hata():
-    with pytest.raises(HpackDecodingError, match="indeks"):
+    with pytest.raises(HpackDecodingError, match="index"):
         HpackDecoder().decode(b"\xbe")   # 62: dinamik tablo boş
-    with pytest.raises(HpackDecodingError, match="0 olamaz"):
+    with pytest.raises(HpackDecodingError, match="cannot be 0"):
         HpackDecoder().decode(b"\x80")
 
 
@@ -137,12 +137,12 @@ def test_dynamic_table_size_update_siniri():
     d = HpackDecoder(max_table_size=4096)
     d.decode(b"\x3f\xe1\x1f")          # 4096'ya güncelle — izinli
     d.decode(b"\x20")                  # 0 — izinli, tablo boşalır
-    with pytest.raises(HpackDecodingError, match="aşıyor"):
+    with pytest.raises(HpackDecodingError, match="exceeds"):
         d.decode(b"\x3f\xe2\x1f")      # 4097
 
 
 def test_dynamic_table_size_update_blok_basinda_olmali():
-    with pytest.raises(HpackDecodingError, match="başında"):
+    with pytest.raises(HpackDecodingError, match="at the start"):
         HpackDecoder().decode(b"\x82\x20")
 
 

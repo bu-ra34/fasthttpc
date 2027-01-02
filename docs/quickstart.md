@@ -5,12 +5,12 @@
 ```bash
 pip install fasthttpc                  # includes the brotli and zstd decoders
 pip install "fasthttpc[trio]"          # optional: AsyncSession under trio
-pip install "fasthttpc[http3]"         # optional: experimental HTTP/3 (aioquic)
+pip install "fasthttpc[http3]"         # optional: HTTP/3 with older profiles (aioquic)
 pip install "fasthttpc[all]"           # all of the above
 ```
 
 Requires Python 3.10+. Runtime dependencies: `cryptography`, `certifi`,
-`brotli` and `zstandard` (all ship wheels for CPython 3.10 - 3.13 on Linux,
+`brotli` and `zstandard` (all ship wheels for CPython 3.10 - 3.15 on Linux,
 macOS and Windows). The browser profiles advertise `br` (and `zstd` for
 Chrome/Firefox) in `Accept-Encoding`, so the decoders are installed by default;
 on PyPy `brotlicffi` is used and zstd needs `pip install "fasthttpc[zstd]"`.
@@ -23,6 +23,14 @@ Post-quantum key exchange (X25519MLKEM768) is only offered when the installed
 `cryptography` is version 47 or newer.
 
 ## First request
+
+```python
+import fasthttpc
+
+print(fasthttpc.get("https://httpbin.org/get").json())
+```
+
+For more than one request use a `Session`, which keeps connections open:
 
 ```python
 from fasthttpc import Session
@@ -52,11 +60,19 @@ with Session() as s:
 ## Errors
 
 ```python
-r = s.get("https://httpbin.org/status/404")
-r.raise_for_status()      # raises fasthttpc.HTTPStatusError
+import fasthttpc
+
+try:
+    r = s.get("https://httpbin.org/status/404")
+    r.raise_for_status()              # fasthttpc.HTTPStatusError
+except fasthttpc.TimeoutException:    # ConnectTimeout, ReadTimeout, PoolTimeout ...
+    ...
+except fasthttpc.HTTPError as e:      # every error of a request
+    print(e)
 ```
 
-Certificate validation failures raise an exception and are never retried.
+See [errors](errors.md) for the whole tree. Certificate validation failures raise
+`CertificateError` and are never retried.
 
 ## Debug logging
 

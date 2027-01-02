@@ -17,7 +17,7 @@ from cryptography.x509.oid import NameOID
 from fasthttpc import AsyncSession, MockTransport, Response, Session
 from fasthttpc.cookies import CookieJar
 from fasthttpc.models.urls import URL
-from fasthttpc.models.headers import check_header_field, check_request_line
+from fasthttpc.models.headers import Headers, check_header_field, check_headers, check_request_line
 from fasthttpc.protocol.http1_parser import HTTP1Parser, parse_chunk_size
 from fasthttpc.security.cert_validator import CertificateValidationError, validate_server_certificate
 from saha.yerel_sunucu import YerelSunucu
@@ -115,7 +115,7 @@ def test_certificate_message_with_request_context_rejected(pki):
 
 def test_certificate_message_with_trailing_bytes_rejected(pki):
     leaf = _leaf(pki, [x509.DNSName("audit.example")])
-    with pytest.raises(CertificateValidationError, match="uzunlu"):
+    with pytest.raises(CertificateValidationError, match="length"):
         validate_server_certificate(_cert_msg(leaf, trailing=b"\x00junk"), "audit.example", ca_path=pki[2])
 
 
@@ -128,11 +128,14 @@ def test_certificate_message_with_trailing_bytes_rejected(pki):
     ("X-Test", "a\x00b"),
     ("X-Te st", "v"),
     ("X-Test\r\nInjected", "v"),
+    ("X-Test\n", "v"),
     ("", "v"),
 ])
 def test_check_header_field_rejects(name, value):
     with pytest.raises(ValueError):
         check_header_field(name, value)
+    with pytest.raises(ValueError):
+        check_headers(Headers([(name, value)]))
 
 
 def test_check_header_field_accepts_normal():
@@ -144,6 +147,7 @@ def test_check_header_field_accepts_normal():
 @pytest.mark.parametrize("method,target", [
     ("GET /x HTTP/1.1\r\nX:", "/"),
     ("GE T", "/"),
+    ("GET\n", "/"),
     ("GET", "/a\r\nX-Injected: 1"),
     ("GET", "/a\x00"),
 ])
@@ -430,7 +434,7 @@ def test_async_rejects_malformed_chunking(sv, path):
 def test_sync_response_header_block_is_bounded(sv):
     with Session(verify=sv.ca_path, timeout=10) as s:
         t = time.monotonic()
-        with pytest.raises(ConnectionError, match="aşıyor"):
+        with pytest.raises(ConnectionError, match="exceeds"):
             s.get(sv.url + "/hdrflood")
         assert time.monotonic() - t < 3          # sunucunun 3 sn beklemesini beklemeden
 
@@ -439,7 +443,7 @@ def test_async_response_header_block_is_bounded(sv):
     async def main():
         async with AsyncSession(verify=sv.ca_path, timeout=10) as s:
             t = time.monotonic()
-            with pytest.raises(ConnectionError, match="aşıyor"):
+            with pytest.raises(ConnectionError, match="exceeds"):
                 await s.get(sv.url + "/hdrflood")
             assert time.monotonic() - t < 3
     asyncio.run(main())
@@ -551,7 +555,7 @@ def test_bomba_bellek_sinirin_otesine_buyumez(enc):
 
 
 def test_kodlama_zinciri_uzunlugu_sinirli():
-    with pytest.raises(DecodeError, match="zinciri"):
+    with pytest.raises(DecodeError, match="chain"):
         decode_body(b"x", ", ".join(["gzip"] * 6))
     z = _bomba("gzip")
     for _ in range(4):
@@ -761,7 +765,7 @@ def test_response_framing(pairs, http10, beklenen):
     [("Transfer-Encoding", "foo")],
 ])
 def test_response_framing_hatalari(pairs):
-    with pytest.raises(ConnectionError, match="çerçeveleme"):
+    with pytest.raises(ConnectionError, match="framing"):
         response_framing("GET", 200, _h(*pairs))
 
 
@@ -806,7 +810,7 @@ def test_sync_aktarim_kodlamalari(sv, c, beklenen, yeni):
 @pytest.mark.parametrize("c", ["cldiff", "clinvalid", "teunknown", "techunkedgzip"])
 def test_sync_gecersiz_cerceveleme_hata(sv, c):
     with Session(verify=sv.ca_path, timeout=5, max_connections=1) as s:
-        with pytest.raises(ConnectionError, match="çerçeveleme"):
+        with pytest.raises(ConnectionError, match="framing"):
             s.get(f"{sv.url}/frame?c={c}")
         assert s.get(sv.url + "/id?i=sonra").content == b"sonra"     # slot sızmadı
 
@@ -852,7 +856,7 @@ def test_async_aktarim_kodlamalari(sv, c, beklenen, yeni):
 def test_async_gecersiz_cerceveleme_hata(sv, c):
     async def main():
         async with AsyncSession(verify=sv.ca_path, timeout=5, max_connections=1) as s:
-            with pytest.raises(ConnectionError, match="çerçeveleme"):
+            with pytest.raises(ConnectionError, match="framing"):
                 await s.get(f"{sv.url}/frame?c={c}")
             assert (await s.get(sv.url + "/id?i=sonra")).content == b"sonra"
     asyncio.run(main())
@@ -928,7 +932,7 @@ def test_sikistirilmis_sertifika_tam_uzunlukta_acilir(alg):
 @pytest.mark.parametrize("fark", [-1, +1])
 def test_sikistirilmis_sertifika_uzunluk_uyusmazligi_bad_certificate(alg, fark):
     body = _cert_body()
-    with pytest.raises(CertificateDecompressionError, match="uyuşmuyor") as ei:
+    with pytest.raises(CertificateDecompressionError, match="does not match") as ei:
         decompress_certificate_message(_ccert(alg, _sikistir_cert(alg, body), len(body) + fark))
     assert ei.value.alert == 42                           # RFC 8879 §4: bad_certificate
     assert isinstance(ei.value, CertificateValidationError)
@@ -965,7 +969,7 @@ def test_uncompressed_length_ust_siniri_acmadan_reddedilir(monkeypatch):
 
     monkeypatch.setattr(_cv, "_decompress_bounded", acma_yok)
     for ilan in (MAX_UNCOMPRESSED_CERTIFICATE + 1, 2 ** 24 - 1):
-        with pytest.raises(CertificateDecompressionError, match="sınırı") as ei:
+        with pytest.raises(CertificateDecompressionError, match="limit") as ei:
             decompress_certificate_message(_ccert("zlib", b"\x78\x9c\x03\x00", ilan))
         assert ei.value.alert == 47                       # illegal_parameter (BoringSSL ile aynı)
 
@@ -1031,7 +1035,7 @@ def test_sansio_cekirdek_bomba_bad_certificate_alert_gonderir(h2pki, h2ca, alg):
     conn = TLSClientConnection("localhost", "chrome_131", ca_path=h2ca)
     server = FakeTLS13Server(h2pki, compress_cert=_bomba_cert(alg))
     to_client = server.receive(conn.initiate())
-    with pytest.raises(TLSError, match="Sıkıştırılmış sertifika"):
+    with pytest.raises(TLSError, match="compressed certificate"):
         conn.receive_data(to_client)
     server.receive(conn.data_to_send())              # istemci handshake anahtarıyla şifreli alert
     assert server.alerts == [b"\x02\x2a"]            # fatal bad_certificate (RFC 8879 §4)
@@ -1043,7 +1047,7 @@ def test_async_oturum_bomba_sertifika_reddedilir_ve_alert_gider(h2pki, h2ca, alg
         srv, port, servers = await start_tls13(h2pki, compress_cert=_bomba_cert(alg))
         async with srv:
             async with AsyncSession(impersonate="chrome_131", verify=h2ca, timeout=5) as s:
-                with pytest.raises(ConnectionError, match="Sıkıştırılmış sertifika"):
+                with pytest.raises(ConnectionError, match="compressed certificate"):
                     await s.get(f"https://localhost:{port}/")
             for _ in range(100):
                 if servers and servers[0].alerts:
@@ -1072,7 +1076,7 @@ def test_sync_tlsadapter_gecerli_ve_bomba_sikistirilmis_sertifika(_no_pki, alg):
     bomba = _ccert(alg, _BOMBA[alg](), 4096)
     srv = FakeTLSServer(flight=[("hs", 8), ("msg", bomba), ("hs", 15), ("hs", 20)])
     sock = FakeSocket(on_send=srv)
-    with pytest.raises(ConnectionError, match="Sıkıştırılmış sertifika"):
+    with pytest.raises(ConnectionError, match="compressed certificate"):
         TLSAdapter.negotiate(sock, "example.com", None)
     st = srv.state
     rec = split_records(sock.sends[-1])[0]
@@ -1103,11 +1107,11 @@ def _es(**state):
 
 def test_fhc11_ccs_after_handshake_rejected():
     from fasthttpc.security.tls_adapter import TLSProtocolError
-    with pytest.raises(TLSProtocolError, match="unexpected_message: el sıkışma bittikten sonra"):
+    with pytest.raises(TLSProtocolError, match="unexpected_message: change_cipher_spec record after the end of the handshake"):
         _es(using_app_keys=True).recv_record()
 
 
 def test_fhc12_second_compat_ccs_rejected():
     from fasthttpc.security.tls_adapter import TLSProtocolError
-    with pytest.raises(TLSProtocolError, match="unexpected_message: ikinci change_cipher_spec"):
+    with pytest.raises(TLSProtocolError, match="unexpected_message: second change_cipher_spec"):
         _es(ccs_seen=True).recv_record()

@@ -209,7 +209,7 @@ def test_13_cert_sigalgs_kisiti_bos_certificate(pki, trust, cca):
 @pytest.mark.parametrize("body,needle", [
     (b"\x00\x00\x00", "signature_algorithms"),                       # zorunlu uzantı yok
     (b"\x01\xaa" + struct.pack("!H", 0), "context"),                 # bağlam boş değil
-    (cr13([0x0403]) + b"\x00", "uzunluğu"),
+    (cr13([0x0403]) + b"\x00", "length"),
 ])
 def test_13_bozuk_certificate_request_reddedilir(pki, trust, body, needle):
     srv = MtlsFake13(pki, cr_body=body)
@@ -224,7 +224,7 @@ def test_13_sunucu_sertifikasi_dogrulamasi_mtls_te_de_zorunlu(cca, trust):
     srv = MtlsFake13(PKI(HOST), cr_body=cr13([0x0403]))      # güvenilmeyen CA'lı sunucu
     cc, _ = mk_client(cca)
     conn = TLSClientConnection(HOST, "chrome_131", client_cert=cc, **trust)
-    with pytest.raises(TLSError, match="sertifika doğrulaması"):
+    with pytest.raises(TLSError, match="certificate verification"):
         handshake(conn, srv)
 
 

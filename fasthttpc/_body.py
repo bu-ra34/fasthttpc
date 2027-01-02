@@ -26,15 +26,12 @@ import os
 import stat
 from typing import Any, AsyncGenerator, Iterator, Optional
 
+from .exceptions import UnrewindableBodyError
+
 __all__ = ["CHUNK_SIZE", "StreamingBody", "UnrewindableBodyError"]
 
 # Dosyadan tek okumada en çok bayt (transport.iotimeout.SEND_CHUNK ile aynı).
 CHUNK_SIZE = 65536
-
-
-class UnrewindableBodyError(RuntimeError):
-    """Akış gövdesinin yeniden gönderilmesi gerekiyor ama kaynak başa sarılamıyor
-    (üreteç/iterator ya da konumu bilinmeyen dosya zaten okundu)."""
 
 
 def _coerce(chunk: Any) -> bytes:
@@ -45,8 +42,8 @@ def _coerce(chunk: Any) -> bytes:
     if isinstance(chunk, (bytearray, memoryview)):
         return bytes(chunk)
     raise TypeError(
-        f"Akış gövdesi parçası bytes, bytearray, memoryview ya da str olmalı; "
-        f"{type(chunk).__name__} geldi.")
+        f"A streaming body chunk must be bytes, bytearray, memoryview or str, "
+        f"got {type(chunk).__name__}.")
 
 
 class StreamingBody:
@@ -151,9 +148,9 @@ class StreamingBody:
         if self._started and self._buffer is None:
             if not self.rewindable:
                 raise UnrewindableBodyError(
-                    "Akış gövdesi (data=) zaten gönderildi ve başa sarılamıyor (üreteç/iterator "
-                    "ya da konumu bilinmeyen dosya); boş ya da yarım gövde gönderilmez. Yeniden "
-                    "gönderilebilmesi için seek edilebilir bir dosya ya da bytes verin.")
+                    "The streaming body (data=) was already sent and cannot be rewound (generator/iterator "
+                    "or a file without a known position); an empty or partial body is never sent. Pass a "
+                    "seekable file or bytes so that it can be sent again.")
             if self.kind == "file":
                 self._src.seek(self._start)
         self._started = True
@@ -171,7 +168,7 @@ class StreamingBody:
             if left is not None:
                 if len(data) > left:
                     raise ValueError(
-                        f"Akış gövdesi bildirilen uzunluktan uzun (Content-Length: {self.length}).")
+                        f"Streaming body is longer than declared (Content-Length: {self.length}).")
                 self._left = left - len(data)
             self.sent += len(data)
         return data
@@ -179,8 +176,8 @@ class StreamingBody:
     def _end(self) -> None:
         if self._left:
             raise ValueError(
-                f"Akış gövdesi bildirilen uzunluktan kısa: {self.sent}/{self.length} bayt "
-                f"(dosya gönderilirken küçüldü ya da iterable erken bitti).")
+                f"Streaming body is shorter than declared: {self.sent}/{self.length} bytes "
+                f"(the file shrank while being sent, or the iterable ended early).")
 
     def _file_reads(self) -> Iterator[Any]:
         read = self._src.read
@@ -203,7 +200,7 @@ class StreamingBody:
                 yield self._buffer
             return
         if self.kind == "aiter":
-            raise TypeError("Async iterable gövde yalnızca AsyncSession ile gönderilebilir.")
+            raise TypeError("An async iterable body can only be sent with AsyncSession.")
         src = self._file_reads() if self.kind == "file" else iter(self._src)
         for chunk in src:
             data = self._take(chunk)

@@ -6,33 +6,42 @@ FAZ 5 — Özellik 27: AsyncSession (asyncio tabanlı tam async motor)
 """
 from __future__ import annotations
 import asyncio
+import functools
 import os
 import ssl
 import warnings
 
 from . import _backend as B
 from ._log import get_logger
+from .profile_check import warn_if_old
 from . import _api
 from ._api import (USE_CLIENT_DEFAULT, AuthArg, Body, CookiesArg, HeaderDict, HeadersArg,
-                   ParamsArg, TimeoutArg)
-from ._body import StreamingBody, UnrewindableBodyError
+                   ParamsArg, ProxyArg, TimeoutArg)
+from ._body import StreamingBody
+from .exceptions import (ConnectTimeout, ECHError, NetworkError, PoolTimeout, ProtocolError, ProxyError, TLSError,
+                         TooManyRedirects, TotalTimeout, UnrewindableBodyError, raise_translated,
+                         translate)
+from .security.ech import ECH, ECHPolicy
 from .auth import resolve_auth, netrc_credentials, BasicAuth
 
 logger = get_logger("async")
+import sys
 import time
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Iterable, Optional, Union
-from .models.urls     import URL
-from .models.headers  import Headers, check_header_field, check_request_line
-from .fingerprint     import drop_h2_only_defaults, merge_default_headers, order_h1
-from .models.response import AsyncBodyStream, Response, HTTPStatusError
+from io import BytesIO
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Iterable, Optional, Union
+from urllib.parse import urlsplit
+from .models.urls     import URL, parsed_url
+from .models.headers  import Headers, check_headers, check_request_line
+from .fingerprint     import PLAIN, default_entries, h1_header_block, request_headers
+from .models.response import AsyncBodyStream, Response
 from .metrics         import RequestMetrics
-from .cache           import ResponseCache
+from .cache           import CacheEntry, CacheExchange, ResponseCache, serve
 from .cookies         import CookieJar
 from .multipart       import encode_multipart
-from .protocol.http1_parser import (MAX_RESPONSE_HEADER_BYTES, BodyFraming, parse_chunk_size,
-                                    response_framing)
+from .protocol.http1_parser import (MAX_INTERIM_RESPONSES, MAX_RESPONSE_HEADER_BYTES, BodyFraming,
+                                    is_interim, parse_chunk_size, parse_head, response_framing)
 from .streaming import DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder, decode_body
 from .models.request  import Request
 from .config          import Limits, Timeout, environ_ca_bundle, resolve_verify
@@ -40,10 +49,13 @@ from .retry           import Retry
 from .tls13 import AsyncTLSStream
 from .protocol.async_h2 import AsyncHttp2Connection, H2StreamRefused
 from .protocol.http2_parser import Http2ConnectionError, Http2StreamError
-from .transport.proxy import (ProxyConfig, ProxyError, absolute_form, async_connect_to_proxy,
+from .protocol.websocket import (CLOSE_NORMAL, DEFAULT_MAX_MESSAGE, GUID, WebSocketCore, WebSocketFrame,
+                                 handshake_request, validate_handshake_response)
+from .transport.proxy import (ProxyConfig, absolute_form, async_connect_to_proxy,
                               async_connect_via_proxy, authority, forward_proxy_headers,
-                              parse_proxy_url, select_proxy)
+                              parse_proxy_url, resolve_proxy, select_proxy)
 from .transport.happy_eyeballs import CONNECTION_ATTEMPT_DELAY
+from .transport.iotimeout import SEND_CHUNK, write_timeout_error
 
 if TYPE_CHECKING:
     from .auth import Auth
@@ -80,6 +92,9 @@ async def _maybe(out: Any) -> Any:
     """Hook düz değer ya da coroutine döndürebilir."""
     import inspect
     return await out if inspect.isawaitable(out) else out
+
+
+_TLS_IN_TLS = sys.version_info >= (3, 11)       # asyncio: TLS taşımasının üstünde start_tls
 
 
 class _InnerTimeout(Exception):
@@ -125,8 +140,9 @@ class ProxyRotator:
         """Proxy'yi başarısız listesine ekle."""
         with self._lock:
             self._bad.add(proxy)
-        print(f"[ProxyRotator] ✗ Başarısız proxy devre dışı: {proxy}")
-        print(f"[ProxyRotator] Kalan aktif: {len(self._proxies) - len(self._bad)}")
+            left = len(self._proxies) - len(self._bad)
+        host = urlsplit(proxy).netloc.rpartition("@")[2]      # parola günlüğe yazılmaz
+        logger.warning("proxy disabled after a failure: %s (%d left)", host, left)
 
     def update_perf(self, proxy: str, ttfb_ms: float) -> None:
         """TTFB ölçümü güncelle (EWMA)."""
@@ -188,6 +204,83 @@ class _StaleConn(Exception):
         self.cause = cause
 
 
+async def _drain(writer: Any, write: Optional[float]) -> None:
+    """``writer.drain()``; ``Timeout.write`` dolarsa :class:`WriteTimeout`."""
+    try:
+        await B.wait_ready(writer.drain(), write)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise write_timeout_error(write) from None
+
+
+async def _write_all(writer: Any, data: bytes, write: Optional[float]) -> None:
+    """``data``'yı en çok ``SEND_CHUNK`` baytlık parçalarla yazar: ``Timeout.write`` gövdenin tamamını
+    değil, ilerlemesiz geçen süreyi sınırlar. Windows büyük tek gönderimi, karşı taraf okumasa da
+    bütün olarak kabul edebilir ve süre hiç işlemezdi."""
+    if len(data) <= SEND_CHUNK:
+        writer.write(data)
+        await _drain(writer, write)
+        return
+    view = memoryview(data)
+    for off in range(0, len(data), SEND_CHUNK):
+        writer.write(bytes(view[off:off + SEND_CHUNK]))
+        await _drain(writer, write)
+
+
+async def _read(reader: Any, n: int, timeout: Optional[float]) -> bytes:
+    """``wait_for(reader.read(n), timeout)``; TLS akışımız bunu zamanlayıcı kurmadan yapar."""
+    within = getattr(reader, "read_within", None)
+    data: bytes = await (B.wait_for(reader.read(n), timeout) if within is None else within(n, timeout))
+    return data
+
+
+@functools.lru_cache(maxsize=64)
+def _tokens(value: str) -> "frozenset[str]":
+    """``Connection`` başlığının belirteçleri."""
+    return frozenset(t.strip() for t in value.lower().split(","))
+
+
+def _total_error(total: float) -> TotalTimeout:
+    return TotalTimeout(f"The request exceeded the total time limit (Timeout.total={total} s).")
+
+
+async def _within_total(aw: "Awaitable[Any]", left: float, total: float) -> Any:
+    """``aw``'ı ``left`` saniyeyle sınırlar; süre dolarsa ``TotalTimeout``. İçteki read/write
+    zaman aşımı ayrı taşınır: kendi türü ve mesajı korunur."""
+    async def inner() -> Any:
+        try:
+            return await aw
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            raise _InnerTimeout(e) from None
+
+    try:
+        return await B.wait_for(inner(), left)
+    except _InnerTimeout as e:
+        raise e.err from None
+    except asyncio.TimeoutError:
+        raise _total_error(total) from None
+
+
+class _TotalBounded:
+    """``Timeout.total``'ı olan isteğin akış gövdesi: her okuma kalan süreyle sınırlıdır."""
+
+    def __init__(self, body: Any, end: float, total: float):
+        self._body, self._end, self._total = body, end, total
+
+    async def read_chunk(self) -> bytes:
+        try:
+            left = self._end - time.perf_counter()
+            if left <= 0:
+                raise _total_error(self._total)
+            chunk: bytes = await _within_total(self._body.read_chunk(), left, self._total)
+            return chunk
+        except TotalTimeout:
+            self._body.close_nowait()           # bağlantı/stream yarıda kaldı
+            raise
+
+    def __getattr__(self, name: str) -> Any:    # aclose, close_nowait
+        return getattr(self._body, name)
+
+
 class _BodyState:
     """``_h1_iter_body`` sonucu: gövde sonrası artakalan bayt sayısı."""
     extra = 0
@@ -213,9 +306,9 @@ class _AsyncH1Stream:
             self._done = True
             await self._s._h1_finish(self._o, self._reusable and self._state.extra == 0)
             return b""
-        except BaseException:
+        except BaseException as e:
             self.close_nowait()
-            raise
+            raise_translated(e)
 
     def close_nowait(self) -> None:
         """Bağlantıyı eşzamanlı kapatır ve slotu iade eder (iptal güvenli)."""
@@ -273,10 +366,10 @@ class _AsyncH2Stream:
             chunk: bytes = await self._h.read_chunk()
             return chunk
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ConnectionError(f"HTTP/2 isteği başarısız: {e}") from e
-        except BaseException:
+            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
+        except BaseException as e:
             self._h.close_nowait()
-            raise
+            raise_translated(e)
 
     def close_nowait(self) -> None:
         self._h.close_nowait()
@@ -318,7 +411,7 @@ async def _discard_stream(resp: Response) -> None:
             if n > 65536:
                 break
     except Exception as e:  # noqa: BLE001
-        logger.debug("yönlendirme gövdesi okunamadı: %s", e)
+        logger.debug("could not read the redirect body: %s", e)
     await resp.aclose()
 
 
@@ -340,8 +433,7 @@ class AsyncSession:
     Parametreler senkron :class:`~fasthttpc.session.Session` ile aynıdır
     (``resolver`` dahil); sıra farkı: ``timeout`` ve ``max_redirects``
     ``max_connections``'tan önce gelir (isimle çağırın). ``max_connections``
-    burada TOPLAM eşzamanlı bağlantıdır (varsayılan 100). ``impersonate=None``
-    stdlib ``ssl`` kullanır (yalnızca HTTP/1.1, ``cert=`` yok).
+    burada TOPLAM eşzamanlı bağlantıdır (varsayılan 100).
 
     Kullanım:
         async with AsyncSession(impersonate="chrome_131") as session:
@@ -355,12 +447,12 @@ class AsyncSession:
 
     def __init__(
         self,
-        impersonate:     str   = "chrome_158",
+        impersonate:     "str | None" = "chrome_158",
         timeout:         "Union[float, int, Timeout]" = 30.0,
         max_redirects:   int   = 10,
         max_connections: int   = 100,
         cache:           "bool | ResponseCache" = False,
-        cache_ttl:       float = 300.0,
+        cache_ttl:       "float | None" = None,
         verify:          "bool | str" = True,
         retries:         "int | Retry | None" = None,
         transport:       "BaseTransport | None" = None,
@@ -378,6 +470,8 @@ class AsyncSession:
         params:          ParamsArg       = None,
         *,
         cert:            "ClientCert | str | os.PathLike[str] | tuple[Any, ...] | None" = None,
+        base_url:        "str | URL"     = "",
+        ech:             "bool | str | ECH | None" = None,
     ) -> None:
         # Eski sunucu uyumluluk modu (bkz. Session ve security/tls12_legacy.py); varsayılan False.
         from .security.tls12_legacy import normalize_legacy
@@ -387,22 +481,22 @@ class AsyncSession:
         # impersonate verilirse TLS, fasthttpc.tls13 çekirdeğiyle (tarayıcı
         # ClientHello'su) kurulur ve profilin ALPN'i (h2, http/1.1) kullanılır;
         # sunucu h2 seçerse HTTP/2 (multiplexing) konuşulur.
-        # impersonate=None -> stdlib ssl, yalnızca HTTP/1.1.
+        # impersonate=None -> sistem OpenSSL'i (security/openssl.py), h2 + HTTP/1.1.
         from .session import _env_proxies, _proxy_spec
         self.impersonate   = impersonate
+        warn_if_old(impersonate)
         # requests/httpx uyumu (Session ile aynı): kimlik, hook'lar, varsayılan params.
         self.auth          = auth
         self.hooks         = _api.normalize_hooks(hooks)
         self.event_hooks   = _api.normalize_event_hooks(event_hooks)
         self.trust_env     = trust_env
+        # Göreli URL'lerin eklendiği taban (httpx gibi); sonradan değiştirilebilir.
+        self.base_url      = _api.check_base_url(base_url)
         self.params        = params
         # mTLS (oturum düzeyi): yol | (cert, key) | (cert, key, parola) | ClientCert
         from .security.client_cert import ClientCert
         self.client_cert   = ClientCert.coerce(cert)
         self._owns_cert    = self.client_cert is not None and not isinstance(cert, ClientCert)
-        if self.client_cert is not None and impersonate is None:
-            # impersonate=None yolu stdlib ssl kullanır; sertifikayı SESSİZCE yok saymak yerine reddet.
-            raise ValueError("cert= (mTLS) için impersonate verilmelidir (impersonate=None desteklemez).")
         # Oturum düzeyi varsayılan başlıklar (mutable; Session ile aynı öncelik:
         # profil başlıkları < headers < istek başlıkları; None değer kaldırır).
         self.headers       = Headers(headers)
@@ -437,15 +531,19 @@ class AsyncSession:
         # HTTP/1.1 keep-alive havuzu: (host, port, proxy, impersonate-mi) -> boşta bağlantılar.
         # Boştaki bağlantı semaphore slotu TUTMAZ (slot yalnızca kullanımdayken).
         self._idle: dict[_ConnKey, list[_Opened]] = {}
-        # HTTP/3 (opsiyonel, aioquic): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
+        self._purged_at = 0.0
+        self._header_sets: dict[Any, tuple[Any, list[Any]]] = {}        # bkz. _base_headers
+        self._h1_blocks: dict[Any, bytes] = {}      # bkz. fingerprint.h1_header_block
+        # HTTP/3 (opsiyonel): True -> Alt-Svc keşfi + h2'ye düşüş, "force" -> doğrudan h3.
         self._h3: "AsyncHttp3 | None" = None
         from .http3.options import Http3Options
         _h3opts = Http3Options.from_value(http3)
+        self._ech = ECHPolicy.from_option(ech, resolver=resolver, impersonate=impersonate, http3=http3)
         if _h3opts is not None and self.client_cert is not None:
             # HTTP/3 yolu istemci sertifikası (mTLS) göndermez: cert= varken h3 KULLANILMAZ
             # (aksi halde istek sertifikasız bir QUIC bağlantısıyla gidebilirdi).
             if _h3opts.mode == "force":
-                raise ValueError("http3='force' ile cert= (mTLS) birlikte kullanılamaz.")
+                raise ValueError("http3='force' cannot be combined with cert= (mTLS).")
             _h3opts = None
         if _h3opts is not None:
             from .http3.manager import AsyncHttp3
@@ -490,6 +588,31 @@ class AsyncSession:
             request_host=url.host, request_path=url.path,
             secure_origin=url.scheme in ("https", "wss"),
         )
+
+    def _base_headers(self, u: URL, given: Any) -> Headers:
+        """Profil + kullanıcı başlıkları, ``Host`` ve ``Connection``; aynı girdide hazır listeden."""
+        profile = default_entries(self.impersonate)
+        key = None
+        if type(given) is dict and len(given) <= 32:
+            key = (u.host, u.port, u.scheme, *given.items())
+            try:
+                hit = self._header_sets.get(key)
+            except TypeError:                   # str/bytes olmayan, karması alınamayan değer
+                key = hit = None
+            if hit is not None and hit[0] is profile:
+                out = Headers()
+                out._list = list(hit[1])
+                return out
+        out = request_headers(self.impersonate, given)
+        if "host" not in out:
+            out["Host"] = authority(u.host, u.port, u.scheme)
+        if "connection" not in out:
+            out["Connection"] = "keep-alive"
+        if key is not None:
+            if len(self._header_sets) >= 32:
+                self._header_sets.clear()
+            self._header_sets[key] = (profile, list(out._list))
+        return out
 
     def _cookie_header(self, url: URL) -> str:
         return self.cookie_jar.header_for(
@@ -561,7 +684,7 @@ class AsyncSession:
                 proxy_cfg, _ = self._select_proxy(u)
                 reader, writer, alpn = await self._connect(u.host, u.port, proxy_cfg)
             except (OSError, asyncio.TimeoutError, ValueError) as e:  # ssl.SSLError ⊂ OSError
-                logger.debug("Ön ısıtma başarısız %s: %s", host, e)
+                logger.debug("Pre-warm failed for %s: %s", host, e)
                 return host, False
             o = _Opened(reader, writer, alpn, lambda: None, key=self._h1_key(u, proxy_cfg),
                         loop=B.current_token())
@@ -578,7 +701,7 @@ class AsyncSession:
                 await self._h1_finish(o, True)
                 return host, True
             except (OSError, asyncio.TimeoutError, ConnectionError) as e:
-                logger.debug("Ön ısıtma başarısız %s: %s", host, e)
+                logger.debug("Pre-warm failed for %s: %s", host, e)
                 return host, False
 
         tasks = [_warm_one(h) for h in hosts for _ in range(count)]
@@ -598,12 +721,20 @@ class AsyncSession:
 
     def _select_proxy(self, u: URL) -> "tuple[Optional[ProxyConfig], Optional[str]]":
         """(ProxyConfig, rotator URL'i). Rotasyon açıksa o, değilse proxy=/proxies=,
-        o da yoksa (trust_env) ortam değişkenleri (NO_PROXY dahil)."""
+        o da yoksa (trust_env) ortam değişkenleri (NO_PROXY dahil). İstek düzeyi ``proxy=``
+        hepsini ezer."""
+        override = _api.proxy_override(self)
+        if override is not USE_CLIENT_DEFAULT:
+            return resolve_proxy(override, u.scheme), None
         if self._rotator is not None:
             url = self._rotator.next()
             if url:
                 return parse_proxy_url(url), url
         return select_proxy(u.scheme, u.host, u.port, self._proxy_spec, self._env_proxies), None
+
+    def _direct(self) -> bool:
+        """Bu istek ``proxy=None`` ile açıkça doğrudan mı gidiyor?"""
+        return _api.proxy_override(self) is None
 
     async def _connect(self, host: str, port: int, proxy: Optional[ProxyConfig], *,
                        alpn: "Optional[list[str]]" = None, tls: bool = True,
@@ -613,13 +744,15 @@ class AsyncSession:
         impersonate: tarayıcı ClientHello'su (ALPN = profilin h2, http/1.1
         listesi; ``alpn=`` ile geçersiz kılınabilir, ör. WebSocket için
         ``["http/1.1"]``); tünel varsa TLS tünelin İÇİNDE, hedef host'a karşı
-        kurulur. impersonate=None: stdlib ssl, yalnızca http/1.1.
+        kurulur. impersonate=None: sistem OpenSSL'i, aynı ALPN listesiyle.
         ``tls=False``: düz TCP (``ws://``, ``http://``), yine proxy tüneli üzerinden olabilir.
         ``forward=True`` (yalnızca ``tls=False`` ile): HTTP proxy'sine tünelsiz bağlanılır
         (düz ``http://`` istekleri proxy'ye mutlak biçimli gider; SOCKS5'te etkisi yok).
         """
         connect_to = self._tmo().connect
         sni = host
+        if self._ech is not None and not tls:
+            self._ech.check_scheme("http", host)
         if proxy is None and self.resolver is not None:
             host = await B.wait_for(self._resolve(host), connect_to)   # DoH: TCP IP'ye, TLS/SNI özgün ada
 
@@ -629,49 +762,70 @@ class AsyncSession:
             if not tls:
                 if proxy is None:
                     reader, writer = await B.open_connection(host, port)
-                elif forward and proxy.scheme == "http":
+                elif forward and proxy.is_http:
                     reader, writer = await async_connect_to_proxy(
-                        proxy, timeout=connect_to, progress=progress)
+                        proxy, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 else:
                     reader, writer = await async_connect_via_proxy(
-                        proxy, host, port, timeout=connect_to, progress=progress)
+                        proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 return reader, writer, ""
             if self.impersonate is not None:
                 kw: dict[str, Any] = {"alpn": list(alpn)} if alpn is not None else {}
+
+                async def _open(**ech_kw: Any) -> AsyncTLSStream:
+                    if proxy is None:
+                        return await AsyncTLSStream.connect(
+                            host, port, self.impersonate, server_hostname=sni,
+                            ca_path=self._ca_path, client_cert=self.client_cert, **kw, **ech_kw)
+                    reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
+                    try:
+                        return await AsyncTLSStream.negotiate(
+                            reader, writer, sni, self.impersonate, ca_path=self._ca_path,
+                            port=port, client_cert=self.client_cert, **kw, **ech_kw)   # bilet anahtarı: proxy'nin değil hedefin portu
+                    except BaseException:
+                        B.drop(writer)
+                        raise
+
                 if self.legacy_tls:
                     kw["legacy_tls"] = True
-                if proxy is None:
-                    stream = await AsyncTLSStream.connect(
-                        host, port, self.impersonate, server_hostname=sni,
-                        ca_path=self._ca_path, client_cert=self.client_cert, **kw)
+                if self._ech is None:
+                    stream = await _open()
                 else:
-                    reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress)
-                    try:
-                        stream = await AsyncTLSStream.negotiate(
-                            reader, writer, sni, self.impersonate, ca_path=self._ca_path,
-                            port=port, client_cert=self.client_cert, **kw)   # bilet anahtarı: proxy'nin değil hedefin portu
-                    except BaseException:
-                        writer.close()
-                        raise
+                    config = await B.run_in_thread(self._ech.config_for, sni, port, proxy is not None)
+                    retried = False
+                    while True:
+                        try:
+                            stream = await _open(ech=config)
+                            break
+                        except ECHError as e:       # yeni bağlantıda sunucunun yapılandırmasıyla
+                            config, retried = self._ech.after_rejection(sni, e, retried), True
                 from .security.tls12_legacy import tls_info as _tls_info
                 self._tls_infos[(sni, port, proxy)] = _tls_info(stream.conn.crypto_state())
                 return stream, stream, stream.conn.alpn
-            ctx = ssl.create_default_context(cafile=self._ca_path)
-            ctx.set_alpn_protocols(["http/1.1"])
+            from .security.openssl import ALPN_DEFAULT, client_context, connection_state
+            ctx = client_context(self._ca_path, ALPN_DEFAULT if alpn is None else alpn,
+                                 self.legacy_tls, self.client_cert)
             if proxy is None:
                 reader, writer = await B.open_connection(
                     host, port, ssl=ctx, server_hostname=sni)
             else:
-                reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress)
+                if proxy.scheme == "https" and not (_TLS_IN_TLS or B._is_trio()):
+                    raise ProxyError("impersonate=None through an https:// proxy needs Python 3.11+ in "
+                                     "AsyncSession (asyncio cannot run TLS inside TLS before that).")
+                reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
+                tcp = B.tcp_under_tls(writer)
                 try:
                     if hasattr(writer, "start_tls"):   # Python 3.11+
                         await writer.start_tls(ctx, server_hostname=sni)
                     else:
                         writer = await _start_tls_py310(reader, writer, ctx, sni)
                 except BaseException:
-                    writer.close()
+                    B.drop(writer, tcp)
                     raise
-            return reader, writer, "http/1.1"
+            from .security.tls12_legacy import tls_info as _tls_info
+            state = connection_state(writer.get_extra_info("ssl_object"), self.legacy_tls)
+            self._tls_infos[(sni, port, proxy)] = _tls_info(state)
+            return reader, writer, state["alpn"] or "http/1.1"
 
         try:
             opened: "tuple[Any, Any, str]" = await B.wait_for(_go(), connect_to)
@@ -680,18 +834,22 @@ class AsyncSession:
             if proxy is not None and not progress.get("proxy_tcp"):
                 # Süre proxy'ye TCP bağlanırken doldu (iç zamanlayıcıyla yarışı dıştaki kazandı):
                 # senkron yol ve async_connect_via_proxy ile aynı anlam -> ProxyError.
-                raise ProxyError(f"Proxy'ye bağlanılamadı ({proxy.host}:{proxy.port}): "
-                                 f"zaman aşımı") from e
-            raise
+                raise ProxyError(f"Could not connect to the proxy ({proxy.host}:{proxy.port}): "
+                                 f"timed out") from e
+            raise ConnectTimeout(f"Could not connect to '{sni}:{port}' within {connect_to} s.") from e
+        except Exception as e:
+            raise_translated(e, connecting=True)
 
     async def _resolve(self, host: str) -> str:
         """DoH çözücüyle (senkron, thread'de) IP'ye çevirir; hata olursa özgün ad."""
-        resolver = self.resolver
+        resolver = self.resolver if self._ech is None else self._ech.dns(self.resolver)
         assert resolver is not None    # yalnızca resolver verilmişse çağrılır
         try:
             ip: Optional[str] = await B.run_in_thread(resolver.resolve_one, host)
+        except ECHError:               # ech="require": şifresiz DNS'e düşülmez
+            raise
         except Exception as e:
-            logger.debug("DoH çözümlemesi başarısız (%s), OS çözücüsüne dönülüyor: %s", host, e)
+            logger.debug("DoH lookup failed (%s), falling back to the OS resolver: %s", host, e)
             return host
         if ip:
             logger.debug("DoH: %s -> %s", host, ip)
@@ -730,7 +888,7 @@ class AsyncSession:
         try:
             o.writer.close()
         except (OSError, RuntimeError) as e:   # kapalı event loop vb.
-            logger.debug("boştaki bağlantı kapatılamadı: %s", e)
+            logger.debug("could not close an idle connection: %s", e)
             return
         self._closing_add(o)
 
@@ -774,7 +932,10 @@ class AsyncSession:
         return sum(len(v) for v in self._idle.values())
 
     def _idle_pop(self, key: _ConnKey) -> "Optional[_Opened]":
-        self._idle_purge()
+        now = time.perf_counter()
+        if now - self._purged_at > 1.0:         # bütün havuz saniyede en çok bir kez taranır
+            self._purged_at = now
+            self._idle_purge()
         lst = self._idle.get(key)
         loop = B.current_token()
         if loop is None:
@@ -783,7 +944,7 @@ class AsyncSession:
             o = lst.pop()               # en son kullanılan (LIFO) en taze olandır
             if not lst:
                 del self._idle[key]
-            if o.loop is loop:
+            if o.loop is loop and not self._idle_expired(o, now) and not self._conn_dead(o):
                 return o
             self._drop_conn(o)
         return None
@@ -793,10 +954,10 @@ class AsyncSession:
         """Havuz slotu alır; boşta uygun HTTP/1.1 bağlantısı varsa onu, yoksa yenisini
         açar. Slot ``release()`` ile geri verilir."""
         try:
-            await B.wait_for(self._sem.acquire(), self._tmo().pool)
+            await B.wait_ready(self._sem.acquire(), self._tmo().pool)
         except asyncio.TimeoutError:
-            raise asyncio.TimeoutError(
-                f"Bağlantı havuzu {self._tmo().pool} sn içinde boşalmadı "
+            raise PoolTimeout(
+                f"No free connection in the pool within {self._tmo().pool} s "
                 f"(max_connections={self.limits.max_connections}).") from None
         release = self._slot_releaser()
         key = self._h1_key(u, proxy)
@@ -821,7 +982,7 @@ class AsyncSession:
         if metrics:
             metrics.connect_end = time.perf_counter()
             metrics.tls_end     = time.perf_counter()
-        fwd = proxy if plain and proxy is not None and proxy.scheme == "http" else None
+        fwd = proxy if plain and proxy is not None and proxy.is_http else None
         return _Opened(reader, writer, alpn, release, key=key,
                        loop=B.current_token(), forward_proxy=fwd)
 
@@ -837,11 +998,16 @@ class AsyncSession:
                 if transport is not None:
                     transport.abort()
             if reusable:
-                self._idle_purge()
+                # Yanıttan sonra elde kalan veri sonraki yanıt sanılmamalı: bağlantı kapatılır.
+                stray = getattr(o.reader, "stray_data", None)
+                reusable = stray is None or not stray()
+            if reusable:
                 o.last_used = time.perf_counter()
                 cap = self.limits.max_keepalive_connections
                 if cap is None:
                     cap = self.limits.max_connections
+                if self._idle_count() >= cap:
+                    self._idle_purge()          # yer, süresi dolanlardan açılır (her istek zaten temizler)
                 exp = self.limits.keepalive_expiry
                 if self._idle_count() < cap and not (exp is not None and exp <= 0):
                     self._idle.setdefault(o.key, []).append(o)
@@ -850,7 +1016,7 @@ class AsyncSession:
             try:
                 await B.wait_closed(o.writer)
             except OSError as e:  # ssl kapanış hataları dahil
-                logger.debug("wait_closed hatası yok sayıldı: %s", e)
+                logger.debug("wait_closed error ignored: %s", e)
             except BaseException:
                 # İptal (ör. anyio iptal kapsamı her await'i yeniden iptal eder): kapanış
                 # yarım kaldı; session.close() bekler.
@@ -882,10 +1048,12 @@ class AsyncSession:
         return conn
 
     async def _start_h2(self, key: _ConnKey, opened: "_Opened") -> AsyncHttp2Connection:
-        stream = opened.writer          # AsyncTLSStream: read/write/drain/close/wait_closed
+        # read/write/drain/close/wait_closed tek nesnede (AsyncTLSStream, AnyioStream); asyncio'nun
+        # ssl bağlantısında okuyucu ve yazıcı ayrıdır.
+        stream = opened.writer if opened.reader is opened.writer else _Duplex(opened.reader, opened.writer)
         conn = AsyncHttp2Connection(
             stream, read_timeout=self._tmo().read, write_timeout=self._tmo().write,
-            on_close=opened.release, profile=self.impersonate,
+            on_close=opened.release, profile=PLAIN if self.impersonate is None else self.impersonate,
         )
         try:
             await B.wait_for(conn.start(), self._tmo().connect)
@@ -897,14 +1065,14 @@ class AsyncSession:
         return conn
 
     async def _timed_exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
-                              req_headers: "dict[str, str]", raw_body: Body,
+                              req_headers: Headers, raw_body: Body,
                               metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """:meth:`_exchange` + ``Timeout.total`` (istek başına toplam süre sınırı).
 
         ``read`` her okuma için ayrı işler; damla damla veri yollayan sunucuyu
         yalnızca ``total`` keser. Sınır bağlantı kurulumunu (ya da havuzdan almayı)
-        ve yanıtı kapsar; ``stream=True`` iken yanıt başlıklarına kadar (akış
-        gövdesi, senkron taraftaki gibi, her okumada ``read`` ile sınırlıdır)."""
+        ve gövdesiyle birlikte yanıtı kapsar; akış gövdesinin okumaları da (bkz.
+        :class:`_TotalBounded`), senkron taraftaki gibi, kalan süreyle sınırlıdır."""
         total = self._tmo().total
         if total is None:
             return await self._exchange(method, u, proxy, req_headers, raw_body, metrics, stream=stream)
@@ -912,24 +1080,15 @@ class AsyncSession:
         # içteki read/write zaman aşımı _InnerTimeout ile taşınır (TimeoutError değildir),
         # dıştaki wait_for'un kendi zaman aşımı ise total'dır. Eskiden "geçen süre < total"
         # karşılaştırması kaba saatli platformlarda (Windows) total'ı içteki hataya bağlıyordu.
-        async def inner() -> _ExchangeResult:
-            try:
-                return await self._exchange(method, u, proxy, req_headers, raw_body, metrics,
-                                            stream=stream)
-            except (TimeoutError, asyncio.TimeoutError) as e:
-                raise _InnerTimeout(e) from None
-
-        try:
-            r: _ExchangeResult = await B.wait_for(inner(), total)
-            return r
-        except _InnerTimeout as e:
-            raise e.err from None        # içteki read/write zaman aşımı: mesajı korunur
-        except asyncio.TimeoutError:
-            raise asyncio.TimeoutError(
-                f"İstek toplam süre sınırını (Timeout.total={total} sn) aştı.") from None
+        end = time.perf_counter() + total
+        r: _ExchangeResult = await _within_total(
+            self._exchange(method, u, proxy, req_headers, raw_body, metrics, stream=stream), total, total)
+        if stream and not isinstance(r[2], (bytes, bytearray)):
+            return r[0], r[1], _TotalBounded(r[2], end, total), r[3], r[4]
+        return r
 
     async def _exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
-                        req_headers: "dict[str, str]", raw_body: Body,
+                        req_headers: Headers, raw_body: Body,
                         metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """Bağlantıyı bulur/kurar ve isteği h2 veya HTTP/1.1 ile yapar.
 
@@ -938,19 +1097,17 @@ class AsyncSession:
         # Telde yazılmadan (bağlantı açılmadan) ÖNCE: CR/LF/NUL içeren başlık ya da
         # bozuk metot/hedef, HTTP/1.1'de istek enjeksiyonuna yol açar (h2/h3'te malformed).
         check_request_line(method, u.raw_path.decode("latin-1"))
-        for k, v in req_headers.items():
-            check_header_field(k, str(v))
+        check_headers(req_headers)
         if (self._h3 is not None and u.scheme == "https"     # h3 yalnızca https
                 and not isinstance(raw_body, StreamingBody)):  # akış: _raw_request belleğe aldı
-            if proxy is not None or self._rotator is not None:
+            if proxy is not None or (self._rotator is not None and not self._direct()):
                 if self._h3.state.force:
-                    raise ConnectionError("http3='force' bir HTTP proxy ile kullanılamaz (UDP).")
+                    raise ProxyError("http3='force' cannot be used with a proxy (UDP).")
             else:
                 t = self._tmo()      # istek düzeyi timeout= dahil
                 r3 = await self._h3.exchange(
                     u.host, u.port, method, u.raw_path.decode("latin-1"),
-                    [(k.lower(), str(v)) for k, v in req_headers.items()
-                     if k.lower() not in self._H2_SKIP],
+                    req_headers._wire(self._H2_SKIP),
                     raw_body, t.total if t.total is not None else t.read_timeout)
                 if r3 is not None:
                     if metrics:
@@ -965,19 +1122,23 @@ class AsyncSession:
                 if metrics:
                     metrics.connection_reused = True
                     metrics.connect_start = metrics.connect_end = time.perf_counter()
-            elif (self.impersonate is not None and u.scheme != "http"
+            elif (u.scheme != "http"
                   and self._origin_proto.get(key) != "h1"):
                 # Protokol henüz bilinmiyor: aynı kaynağa eşzamanlı gelen isteklerin
                 # tek bir h2 bağlantısını paylaşabilmesi için ilk el sıkışma serileşir.
                 async with self._origin_locks.setdefault(key, B.Lock()):
                     conn = self._h2_get(key)
-                    if conn is None:
+                    if conn is None and self._origin_proto.get(key) != "h1":
                         opened = await self._open(u, proxy, metrics)
                         if opened.alpn == "h2":
                             conn = await self._start_h2(key, opened)
                             opened = None
                         else:
                             self._origin_proto[key] = "h1"
+                if conn is None and opened is None:
+                    # İlk el sıkışma beklenirken kaynağın yalnızca HTTP/1.1 konuştuğu anlaşıldı:
+                    # bekleyenler sırayla değil, eşzamanlı bağlanır.
+                    opened = await self._open(u, proxy, metrics)
             else:
                 opened = await self._open(u, proxy, metrics)
 
@@ -987,9 +1148,9 @@ class AsyncSession:
                                                    stream=stream)
                 except H2StreamRefused as e:
                     if attempt == 0 and _api.body_replayable(raw_body):
-                        logger.debug("h2 stream işlenmedi, yeni bağlantıda yeniden: %s", e)
+                        logger.debug("h2 stream was not processed, retrying on a new connection: %s", e)
                         continue
-                    raise ConnectionError(f"HTTP/2 isteği başarısız: {e}") from e
+                    raise ProtocolError(f"HTTP/2 request failed: {e}") from e
             assert opened is not None    # h2 bağlantısı yoksa HTTP/1.1 bağlantısı açıldı
             try:
                 return await self._h1_exchange(opened, method, u, req_headers, raw_body, metrics,
@@ -1001,25 +1162,24 @@ class AsyncSession:
                 if not _api.body_replayable(raw_body):
                     _api.not_replayed(st.cause)
                     raise st.cause from None
-                logger.debug("Bayat bağlantı, yeniden deneniyor (%s)", st.cause)
+                logger.debug("Stale connection, retrying (%s)", st.cause)
                 opened = await self._open(u, proxy, metrics, reuse=False)
                 if opened.alpn == "h2":     # pragma: no cover - h1 olarak bilinen kaynak
                     opened.release()
                     opened.writer.close()
-                    raise ConnectionError("Beklenmeyen ALPN h2 (kaynak h1 olarak biliniyordu).") from st
+                    raise ProtocolError("Unexpected ALPN h2 (the origin was known to speak h1).") from st
                 return await self._h1_exchange(opened, method, u, req_headers, raw_body, metrics,
                                                stream=stream)
-        raise ConnectionError("Tüm bağlantı denemeleri başarısız oldu.")  # pragma: no cover
+        raise NetworkError("All connection attempts failed.")  # pragma: no cover
 
     # RFC 7540 §8.1.2.2: bağlantıya özgü başlıklar h2'de yasaktır; Host -> :authority.
     _H2_SKIP = frozenset({"host", "connection", "keep-alive", "proxy-connection",
                           "transfer-encoding", "upgrade"})
 
     async def _h2_exchange(self, conn: AsyncHttp2Connection, method: str, u: URL,
-                           req_headers: "dict[str, str]", raw_body: Body,
+                           req_headers: Headers, raw_body: Body,
                            metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
-        h2_headers = [(k.lower(), str(v)) for k, v in req_headers.items()
-                      if k.lower() not in self._H2_SKIP]
+        h2_headers = req_headers._wire(self._H2_SKIP)
         host = f"[{u.host}]" if ":" in u.host else u.host
         authority = host if u.port == 443 else f"{host}:{u.port}"
         if metrics:
@@ -1047,7 +1207,7 @@ class AsyncSession:
         except H2StreamRefused:
             raise
         except (Http2StreamError, Http2ConnectionError) as e:
-            raise ConnectionError(f"HTTP/2 isteği başarısız: {e}") from e
+            raise ProtocolError(f"HTTP/2 request failed: {e}") from e
         if metrics:
             if isinstance(raw_body, StreamingBody):
                 metrics.bytes_sent += raw_body.sent
@@ -1073,10 +1233,27 @@ class AsyncSession:
         Eksik gövde ConnectionResetError'dır. ``artakalan_bayt`` > 0 ise bağlantıda
         yanıta ait olmayan veri var demektir (bağlantı yeniden kullanılmamalı).
         """
+        if framing.kind == "length" and framing.length is not None and not framing.codings \
+                and len(first) >= framing.length:
+            return first[:framing.length], len(first) - framing.length     # başlıklarla birlikte geldi
         state = _BodyState()
-        parts = [c async for c in AsyncSession._h1_iter_body(
-            reader, framing, first, read_to, state, max_size=max_size)]
-        return b"".join(parts), state.extra
+        out = BytesIO()
+        read_body = getattr(reader, "read_body", None)
+        if framing.kind == "length" and not framing.codings and framing.length >= 65536 and read_body is not None:
+            out.write(first)
+            while (left := framing.length - out.tell()) > 0:
+                left -= await read_body(out, left, read_to)     # kayıtlar doğrudan out'a çözülür
+                if left:
+                    data = await _read(reader, 65536, read_to)
+                    if not data:
+                        raise ConnectionResetError(
+                            f"Incomplete response body: received {out.tell()}/{framing.length} bytes.")
+                    out.write(memoryview(data)[:left])
+                    state.extra = max(0, len(data) - left)
+            return out.getvalue(), state.extra
+        async for c in AsyncSession._h1_iter_body(reader, framing, first, read_to, state, max_size=max_size):
+            out.write(c)
+        return out.getvalue(), state.extra
 
     @staticmethod
     def _h1_iter_body(reader: Any, framing: BodyFraming, first: bytes,
@@ -1113,8 +1290,7 @@ class AsyncSession:
         bağlantı-kapanışlı (eof) gövdede 2 sn sessizlik gövdenin sonu sayılır
         (eski HTTP/1.0 davranışı); akışta okuma zaman aşımı hata olur."""
         async def more() -> bytes:
-            data: bytes = await B.wait_for(reader.read(65536), timeout=read_to)
-            return data
+            return await _read(reader, 65536, read_to)
 
         if framing.kind == "none":
             state.extra = len(first)    # gövde YOK: bağlantıdan veri beklenmez
@@ -1127,7 +1303,7 @@ class AsyncSession:
                 while nl == -1:
                     c = await more()
                     if not c:
-                        raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                        raise ConnectionResetError("Chunked body was cut off.")
                     buf.extend(c)
                     nl = buf.find(b"\r\n")
                 return nl
@@ -1137,7 +1313,7 @@ class AsyncSession:
                 try:
                     sz = parse_chunk_size(buf[:nl])
                 except ValueError:
-                    raise ConnectionError("Geçersiz chunk boyutu.") from None
+                    raise ProtocolError("Invalid chunk size.") from None
                 del buf[:nl + 2]
                 if sz == 0:
                     # trailer'lar (varsa) boş satıra kadar tüketilir: bağlantı temiz kalsın
@@ -1153,7 +1329,7 @@ class AsyncSession:
                     if not buf:
                         c = await more()
                         if not c:
-                            raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                            raise ConnectionResetError("Chunked body was cut off.")
                         buf.extend(c)
                     take = min(remaining, len(buf))
                     yield bytes(buf[:take])
@@ -1162,30 +1338,28 @@ class AsyncSession:
                 while len(buf) < 2:         # chunk sonu CRLF
                     c = await more()
                     if not c:
-                        raise ConnectionResetError("Chunked gövde yarıda kesildi.")
+                        raise ConnectionResetError("Chunked body was cut off.")
                     buf.extend(c)
                 if buf[:2] != b"\r\n":
-                    raise ConnectionError("Chunked gövde bozuk: chunk verisinden sonra CRLF yok.")
+                    raise ProtocolError("Malformed chunked body: no CRLF after the chunk data.")
                 del buf[:2]
 
         if framing.kind == "length":
             n = framing.length
             got = 0
+            data = first
             while True:
-                if buf:
-                    piece = bytes(buf[:n - got])
+                if data:
+                    piece = bytes(data[:n - got])           # tamamı gövdeyse kopyalanmaz
                     got += len(piece)
-                    if len(buf) > len(piece):
-                        state.extra = len(buf) - len(piece)
-                    buf.clear()
+                    state.extra = len(data) - len(piece)
                     if piece:
                         yield piece
                 if got >= n:
                     return
-                c = await more()
-                if not c:
-                    raise ConnectionResetError(f"Yanıt gövdesi eksik: {got}/{n} bayt alındı.")
-                buf.extend(c)
+                data = await more()
+                if not data:
+                    raise ConnectionResetError(f"Incomplete response body: received {got}/{n} bytes.")
 
         if buf:
             yield bytes(buf)
@@ -1209,26 +1383,25 @@ class AsyncSession:
         parçadan sonra ``drain`` ``Timeout.write`` ile sınırlıdır. Gönderilen bayt sayısı."""
         write_to = self._tmo().write
         writer.write(head)
-        await B.wait_for(writer.drain(), write_to)
+        await _drain(writer, write_to)
         sent = len(head)
         chunks = body.aiter_chunks()
         try:
             async for chunk in chunks:
                 if chunked:
                     chunk = b"".join((b"%x\r\n" % len(chunk), chunk, b"\r\n"))
-                writer.write(chunk)
-                await B.wait_for(writer.drain(), write_to)
+                await _write_all(writer, chunk, write_to)
                 sent += len(chunk)
         finally:
             await chunks.aclose()
         if chunked:
             writer.write(b"0\r\n\r\n")
-            await B.wait_for(writer.drain(), write_to)
+            await _drain(writer, write_to)
             sent += 5
         return sent
 
     async def _h1_exchange(self, opened: "_Opened", method: str, u: URL,
-                           req_headers: "dict[str, str]", raw_body: Body,
+                           req_headers: Headers, raw_body: Body,
                            metrics: Optional[RequestMetrics], stream: bool = False) -> _ExchangeResult:
         """Bağlantıda tek HTTP/1.1 isteği. Bağlantı yeniden kullanılabilirse havuza
         döner; aksi halde (Connection: close, HTTP/1.0, eof çerçeveli gövde, hata,
@@ -1244,67 +1417,55 @@ class AsyncSession:
             fwd = opened.forward_proxy
             if fwd is not None:          # http:// + HTTP proxy: mutlak biçim (CONNECT yok)
                 target = absolute_form(u.host, u.port, target)
-            req_line = f"{method} {target} HTTP/1.1\r\n"
-            pairs = order_h1(self.impersonate, drop_h2_only_defaults(
-                self.impersonate, list(req_headers.items())))
-            if fwd is not None and not any(k.lower() == "proxy-authorization" for k, _ in pairs):
-                pairs += forward_proxy_headers(fwd)
-            for k, v in pairs:
-                req_line += f"{k}: {v}\r\n"
-            req_line += "\r\n"
+            head = f"{method} {target} HTTP/1.1\r\n".encode("latin-1") + h1_header_block(
+                self.impersonate, req_headers, self._h1_blocks)
+            if fwd is not None and "proxy-authorization" not in req_headers:
+                head += "".join([f"{k}: {v}\r\n" for k, v in forward_proxy_headers(fwd)]).encode("latin-1")
+            head += b"\r\n"
             if isinstance(raw_body, StreamingBody):
-                chunked = any(k.lower() == "transfer-encoding" and "chunked" in str(v).lower()
-                              for k, v in req_headers.items())
-                n_sent = await self._send_h1_stream(writer, req_line.encode("ascii"),
+                chunked = "chunked" in req_headers.get("transfer-encoding", "").lower()
+                n_sent = await self._send_h1_stream(writer, head,
                                                     raw_body, chunked)
                 if metrics:
                     metrics.bytes_sent = n_sent
             else:
-                raw_request = req_line.encode("ascii") + (raw_body or b"")
+                raw_request = head + (raw_body or b"")
                 if metrics:
                     metrics.bytes_sent = len(raw_request)
 
-                writer.write(raw_request)
-                await B.wait_for(writer.drain(), self._tmo().write)
+                await _write_all(writer, raw_request, self._tmo().write)
             send_time = time.perf_counter()
 
-            hdr_acc = bytearray()
-            sep     = -1
-            while True:
-                chunk = await B.wait_for(reader.read(4096), timeout=read_to)
-                if not chunk: break
-                got_bytes = True
-                if len(hdr_acc) == 0 and metrics:
-                    metrics.first_byte_time = time.perf_counter()
-                search_from = max(0, len(hdr_acc) - 3)
-                hdr_acc += chunk
-                sep = hdr_acc.find(b"\r\n\r\n", search_from)
-                if sep != -1:
+            first_body_chunk = b""
+            for _ in range(MAX_INTERIM_RESPONSES + 1):
+                hdr_acc: "bytes | bytearray" = first_body_chunk
+                sep = hdr_acc.find(b"\r\n\r\n")
+                while sep == -1:
+                    if len(hdr_acc) > MAX_RESPONSE_HEADER_BYTES:
+                        raise ProtocolError(
+                            f"Response header block exceeds {MAX_RESPONSE_HEADER_BYTES} bytes (no CRLFCRLF).")
+                    chunk = await _read(reader, 65536, read_to)
+                    if not chunk:
+                        raise ConnectionResetError(
+                            "Server closed the connection before the response headers were complete.")
+                    if not got_bytes and metrics:
+                        metrics.first_byte_time = time.perf_counter()
+                    got_bytes = True
+                    search_from = max(0, len(hdr_acc) - 3)
+                    if hdr_acc:
+                        if isinstance(hdr_acc, bytes):
+                            hdr_acc = bytearray(hdr_acc)
+                        hdr_acc += chunk
+                    else:
+                        hdr_acc = chunk             # olağan durum: bütün başlıklar tek kayıtta
+                    sep = hdr_acc.find(b"\r\n\r\n", search_from)
+                headers_raw      = bytes(hdr_acc[:sep])
+                first_body_chunk = bytes(hdr_acc[sep + 4:])
+                status_code, http10, resp_headers = parse_head(headers_raw)
+                if not is_interim(status_code):
                     break
-                if len(hdr_acc) > MAX_RESPONSE_HEADER_BYTES:
-                    raise ConnectionError(
-                        f"Yanıt başlık bloğu {MAX_RESPONSE_HEADER_BYTES} baytı aşıyor (CRLFCRLF yok).")
-            hdr_buf = bytes(hdr_acc)
-            if sep == -1:
-                raise ConnectionResetError("Sunucu yanıt başlıkları tamamlanmadan bağlantıyı kesti.")
-
-            headers_raw      = hdr_buf[:sep]
-            first_body_chunk = hdr_buf[sep + 4:]
-
-            lines = headers_raw.split(b"\r\n")
-            status_code = 0
-            try:
-                status_code = int(lines[0].decode("ascii", errors="ignore").split(" ", 2)[1])
-            except (IndexError, ValueError):
-                logger.debug("Status satırı ayrıştırılamadı: %r", lines[0][:80])
-
-            resp_headers = Headers()
-            for line in lines[1:]:
-                if b":" not in line: continue
-                hk, _, hv = line.partition(b":")
-                resp_headers._list.append((hk.strip(), hk.strip().lower(), hv.strip()))
-
-            http10 = lines[0].upper().startswith(b"HTTP/1.0")
+            else:
+                raise ProtocolError("Server sent too many interim (1xx) responses.")
             # RFC 9112 §6.3; çelişkili/geçersiz çerçeveleme -> ConnectionError (bağlantı kapanır)
             framing = response_framing(method, status_code, resp_headers, http10)
             # TE+CL ya da kapanışla biten gövde: bağlantı bir daha kullanılmaz.
@@ -1313,9 +1474,8 @@ class AsyncSession:
             streamable = stream and framing.kind != "none" and not (
                 framing.kind == "length" and framing.length == 0)
             if streamable:
-                conn_tokens = {t.strip() for t in resp_headers.get("connection", "").lower().split(",")}
-                req_close = any(k.lower() == "connection" and "close" in str(v).lower()
-                                for k, v in req_headers.items())
+                conn_tokens = _tokens(resp_headers.get("connection", ""))
+                req_close = "close" in req_headers.get("connection", "").lower()
                 reusable = (
                     status_code != 101 and not req_close and "close" not in conn_tokens
                     and (not http10 or "keep-alive" in conn_tokens) and not no_reuse)
@@ -1330,9 +1490,8 @@ class AsyncSession:
             body_raw, extra = await self._h1_read_body(
                 reader, framing, first_body_chunk, read_to, max_size)
 
-            conn_tokens = {t.strip() for t in resp_headers.get("connection", "").lower().split(",")}
-            req_close = any(k.lower() == "connection" and "close" in str(v).lower()
-                            for k, v in req_headers.items())
+            conn_tokens = _tokens(resp_headers.get("connection", ""))
+            req_close = "close" in req_headers.get("connection", "").lower()
             reusable = (
                 status_code != 101 and extra == 0 and not req_close
                 and "close" not in conn_tokens
@@ -1354,6 +1513,17 @@ class AsyncSession:
             if not finished:
                 await self._h1_finish(opened, reusable, abort=failed)
 
+    def _from_cache(self, entry: CacheEntry, url: object,
+                    metrics: Optional[RequestMetrics]) -> Response:
+        """Önbellekteki yanıtın bu isteğe ait kopyası (bkz. session._from_cache)."""
+        resp = serve(entry)
+        resp.url = str(url)
+        if metrics:
+            resp.metrics = metrics
+            if metrics.request_start:
+                resp.elapsed = time.perf_counter() - metrics.request_start
+        return resp
+
     async def _raw_request(
         self,
         method:  str,
@@ -1365,7 +1535,7 @@ class AsyncSession:
     ) -> Response:
         """Tek async HTTP isteği (ALPN'e göre HTTP/2 veya HTTP/1.1).
         ``stream=True``: gövde okunmadan döner (``aiter_*``/``aread``/``aclose``)."""
-        u = URL(url) if isinstance(url, str) else url
+        u = parsed_url(url)
 
         proxy_cfg, proxy = self._select_proxy(u)
 
@@ -1375,32 +1545,30 @@ class AsyncSession:
 
         # Profilin tarayıcı başlıkları (User-Agent, Accept-Encoding, sec-ch-ua...)
         # + kullanıcı başlıkları (geçersiz kılar); büyük/küçük harf duyarsız.
-        hh = Headers(merge_default_headers(self.impersonate, req_dict.get("headers") or {}))
-        if "host" not in hh:
-            hh["Host"] = authority(u.host, u.port, u.scheme)
-        if "connection" not in hh:
-            hh["Connection"] = "keep-alive"
-        req_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in hh.raw}
+        req_headers = self._base_headers(u, req_dict.get("headers"))
         cookie_header = self._cookie_header(u)
-        if cookie_header and not any(k.lower() == "cookie" for k in req_headers):
+        if cookie_header and "cookie" not in req_headers:
             req_headers["Cookie"] = cookie_header
 
-        cache_entry = None
-        if self._cache and method.upper() == "GET":
-            cache_entry = self._cache.get(url, method)
-            if cache_entry:
-                cond = self._cache.build_conditional_headers(cache_entry)
-                req_headers.update(cond)
+        cx: "Optional[CacheExchange]" = None
+        if self._cache is not None:
+            cx = CacheExchange(self._cache, str(url), method, req_headers, stream)
+            if cx.hit is not None:                     # taze: ağa çıkılmaz
+                return await self._run_response_hooks(
+                    self._from_cache(cx.hit, url, metrics))
+            for name, value in cx.conditional.items():
+                req_headers[name] = value
 
         raw_body: Body = req_dict.get("body") or b""
         if isinstance(raw_body, StreamingBody) and self._h3_may_try(u, proxy_cfg):
-            # HTTP/3: akış gövdesi belleğe alınır (aioquic gönderimi zaten tamponlar; h3
+            # HTTP/3: akış gövdesi belleğe alınır (QUIC gönderimi zaten tamponlar; h3
             # denemesi h2/h1'e düşebilir ya da yeni bağlantıda yinelenebilir).
             raw_body = await raw_body.aread()
         if isinstance(raw_body, StreamingBody):
             # Çerçeve: uzunluk biliniyorsa Content-Length, yoksa chunked (h2'de başlık düşer).
-            req_headers = {k: v for k, v in req_headers.items()
-                           if k.lower() not in ("content-length", "transfer-encoding")}
+            for name in ("content-length", "transfer-encoding"):
+                if name in req_headers:
+                    del req_headers[name]
             if raw_body.length is not None:
                 req_headers["Content-Length"] = str(raw_body.length)
             else:
@@ -1415,7 +1583,6 @@ class AsyncSession:
             status_code, resp_headers, body_raw, send_time, http_version = await self._timed_exchange(
                 method, u, proxy_cfg, req_headers, raw_body, metrics, stream=stream)
 
-            is_stream = not isinstance(body_raw, (bytes, bytearray))
             if metrics:
                 metrics.transfer_end   = time.perf_counter()
                 metrics.bytes_received = len(body_raw) if isinstance(body_raw, (bytes, bytearray)) else 0
@@ -1423,7 +1590,8 @@ class AsyncSession:
 
             if isinstance(body_raw, (bytes, bytearray)):
                 ce  = resp_headers.get("content-encoding", "").lower()
-                body_final = decode_body(bytes(body_raw), ce, self.limits.max_decompressed_size)
+                body_final = decode_body(bytes(body_raw), ce, self.limits.max_decompressed_size,
+                                         partial=status_code == 206)
             else:
                 body_final = b""
 
@@ -1444,11 +1612,10 @@ class AsyncSession:
             if metrics:
                 resp.metrics = metrics
 
-            if status_code == 304 and cache_entry:
-                resp = cache_entry.response
-
-            if self._cache and method.upper() == "GET" and not is_stream:
-                self._cache.store(url, method, resp)
+            if cx is not None:
+                entry = cx.complete(resp)
+                if entry is not None:                  # 304: gövde önbellekten
+                    resp = self._from_cache(entry, url, metrics)
 
             if proxy and self._rotator and metrics and metrics.first_byte_time:
                 ttfb = (metrics.first_byte_time - send_time) * 1000
@@ -1457,14 +1624,16 @@ class AsyncSession:
             resp = await self._run_response_hooks(resp)
             return resp
 
-        except Exception as e:
+        except Exception as raw:
+            e = translate(raw)
             if proxy and self._rotator:
                 self._rotator.mark_failed(proxy)
             for plugin in self._plugins:
-                e2 = await call_async(plugin, "on_error", e)
-                if e2 is None:
+                if await call_async(plugin, "on_error", e) is None:
                     return Response(0, body=b"")
-            raise
+            if e is raw:
+                raise
+            raise e
 
                                                                                 
     # --- Faz 5 kancaları: transport + retry -------------------------------
@@ -1472,7 +1641,8 @@ class AsyncSession:
     def _h3_may_try(self, u: URL, proxy: Optional[ProxyConfig]) -> bool:
         """Bu istek için HTTP/3 denenecek mi (h3 açık, https, proxy yok, hedef biliniyor)?"""
         h3 = self._h3
-        return (h3 is not None and u.scheme == "https" and proxy is None and self._rotator is None
+        return (h3 is not None and u.scheme == "https" and proxy is None
+                and (self._rotator is None or self._direct())
                 and h3.state.target_for(u.host, u.port) is not None)
 
     async def _send(self, method: str, url: str, headers: Optional[HeaderDict] = None,
@@ -1502,11 +1672,14 @@ class AsyncSession:
             resp = await self.transport.handle_async_request(req)
             self._update_cookies(resp.headers, req.url)
             return await self._run_response_hooks(resp)
-        except Exception as e:
+        except Exception as raw:
+            e = translate(raw)
             for plugin in self._plugins:
                 if await call_async(plugin, "on_error", e) is None:
                     return Response(0, body=b"")
-            raise
+            if e is raw:
+                raise
+            raise e
 
     async def _send_with_retries(self, method: str, url: str, **kwargs: Any) -> Response:
         """``self.retries`` politikasına göre ``_send``'i tekrarlar."""
@@ -1528,13 +1701,13 @@ class AsyncSession:
                 if not retry.should_retry_status(method, resp.status_code, attempt):
                     return resp
                 if not _api.body_replayable(body):
-                    logger.debug("HTTP %s: akış gövdesi başa sarılamıyor, yeniden denenmiyor",
+                    logger.debug("HTTP %s: the streaming body cannot be rewound, not retrying",
                                  resp.status_code)
                     return resp
                 attempt += 1
                 delay = retry.get_delay(attempt, resp)
                 await resp.aclose()      # akış yanıtıysa bağlantıyı bırak
-            logger.debug("%d. yeniden deneme %.2fs sonra", attempt, delay)
+            logger.debug("retry %d in %.2fs", attempt, delay)
             if delay:
                 await B.sleep(delay)
 
@@ -1626,6 +1799,7 @@ class AsyncSession:
         timeout:         TimeoutArg = USE_CLIENT_DEFAULT,
         hooks:           "dict[str, Any] | None" = None,
         stream:          bool       = False,
+        proxy:           ProxyArg   = USE_CLIENT_DEFAULT,
     ) -> Response:
         """HTTP isteği. ``stream=True``: gövde OKUNMADAN döner; ``async for c in
         r.aiter_bytes()``, ``await r.aread()`` ile okunur, ``await r.aclose()`` (ya da
@@ -1634,9 +1808,11 @@ class AsyncSession:
         ``params`` (dict/liste/str; URL'deki sorguya eklenir), ``cookies`` (yalnızca bu
         istek için; yönlendirmede başka origin'e gitmez), ``auth`` (oturumunkini ezer;
         ``None`` oturum auth'unu kapatır), ``timeout`` (float, ``(connect, read)`` ya da
-        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``).
+        :class:`Timeout`; ``None`` sınırsız), ``hooks`` (``{"response": [fn]}``),
+        ``proxy`` (bu istek ve yönlendirmeleri için oturumunkini ezer: URL ya da
+        ``{"https": url}``; ``None`` doğrudan bağlanır, ortam değişkenlerine de bakmaz).
         """
-        url, url_creds = _api.split_userinfo(url)
+        url, url_creds = _api.split_userinfo(_api.join_base(self.base_url, url))
         url = _api.apply_params(url, self.params, params)
         current_url    = url
         redirect_count = 0
@@ -1647,13 +1823,15 @@ class AsyncSession:
         req_hooks = _api.normalize_hooks(hooks)
         req_cookies = _api.parse_cookie_arg(cookies)
         tmo = _api.resolve_timeout(timeout, self.timeout)
-        token = _api.set_timeout_override(self, tmo)
         hkw = _api.hook_kwargs(self, tmo or self.timeout)
-        first_origin = URL(current_url).origin
+        first_origin = parsed_url(current_url).origin
         retry_plugins = [p for p in self._plugins if isinstance(p, RetryPlugin)]
+        # try'dan hemen önce: arada bir hata çıkarsa ayar sonraki isteğe sızmasın.
+        proxy_token = _api.set_proxy_override(self, proxy)
+        token = _api.set_timeout_override(self, tmo)
         try:
             while True:
-                cur = URL(current_url)
+                cur = parsed_url(current_url)
                 same_origin = cur.origin == first_origin
                 hop_auth, _src = self._auth_for(
                     auth if same_origin else None, url_creds if same_origin else None, cur.host)
@@ -1691,7 +1869,7 @@ class AsyncSession:
                     return resp
 
                 if redirect_count >= self.max_redirects:
-                    raise ConnectionError(f"Maksimum yönlendirme sayısına ulaşıldı ({self.max_redirects}).")
+                    raise TooManyRedirects(f"Too many redirects (max_redirects={self.max_redirects}).")
 
                 location = resp.headers.get("location", "")
                 if not location:
@@ -1715,7 +1893,7 @@ class AsyncSession:
                     }
 
                 if resp.status_code in (301, 302, 303):
-                    method = "GET"
+                    method = "HEAD" if method.upper() == "HEAD" else "GET"
                     body   = b""
                     merged = {k: v for k, v in merged.items()
                               if k.lower() not in ("content-type", "content-length",
@@ -1726,9 +1904,10 @@ class AsyncSession:
                         _api.UNREWINDABLE_REDIRECT.format(status=resp.status_code))
 
                 redirect_count += 1
-                logger.debug("Yönlendirme (%s) -> %s", resp.status_code, current_url)
+                logger.debug("Redirect (%s) -> %s", resp.status_code, current_url)
         finally:
             _api.reset_timeout_override(token)
+            _api.reset_proxy_override(proxy_token)
 
     def _merged_headers(self, headers: HeadersArg) -> HeaderDict:
         """Oturum başlıkları + istek başlıkları (istek kazanır; büyük/küçük harf
@@ -1755,70 +1934,77 @@ class AsyncSession:
     async def get(self, url: "str | URL", headers: HeadersArg = None, allow_redirects: bool = True,
                   params: ParamsArg = None, cookies: CookiesArg = None,
                   auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                  hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                  hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                  proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("GET", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks, stream=stream)
+                                  hooks=hooks, stream=stream, proxy=proxy)
 
     async def post(self, url: "str | URL", data: Any = None, json: Any = None,
                    headers: HeadersArg = None, files: "dict[str, Any] | None" = None,
                    allow_redirects: bool = True, params: ParamsArg = None,
                    cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                    timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
-                   stream: bool = False) -> Response:
+                   stream: bool = False,
+                   proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("POST", url, data=data, json=json, headers=headers, files=files,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def put(self, url: "str | URL", data: Any = None, json: Any = None,
                   headers: HeadersArg = None, files: "dict[str, Any] | None" = None,
                   allow_redirects: bool = True, params: ParamsArg = None,
                   cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
-                  stream: bool = False) -> Response:
+                  stream: bool = False,
+                  proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("PUT", url, data=data, json=json, headers=headers, files=files,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def patch(self, url: "str | URL", data: Any = None, json: Any = None,
                     headers: HeadersArg = None, allow_redirects: bool = True,
                     params: ParamsArg = None, cookies: CookiesArg = None,
                     auth: AuthArg = USE_CLIENT_DEFAULT, timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                    hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                    hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                    proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("PATCH", url, data=data, json=json, headers=headers,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def delete(self, url: "str | URL", headers: HeadersArg = None,
                      allow_redirects: bool = True, params: ParamsArg = None,
                      cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                      timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                     hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                     hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                     proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("DELETE", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks, stream=stream)
+                                  hooks=hooks, stream=stream, proxy=proxy)
 
     async def head(self, url: "str | URL", headers: HeadersArg = None,
                    allow_redirects: bool = False, params: ParamsArg = None,
                    cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
-                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None) -> Response:
+                   timeout: TimeoutArg = USE_CLIENT_DEFAULT, hooks: "dict[str, Any] | None" = None,
+                   proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         """HEAD; ``allow_redirects`` varsayılanı ``False`` (requests/httpx gibi)."""
         return await self.request("HEAD", url, headers=headers, allow_redirects=allow_redirects,
                                   params=params, cookies=cookies, auth=auth, timeout=timeout,
-                                  hooks=hooks)
+                                  hooks=hooks, proxy=proxy)
 
     async def options(self, url: "str | URL", headers: HeadersArg = None,
                       allow_redirects: bool = True, params: ParamsArg = None,
                       cookies: CookiesArg = None, auth: AuthArg = USE_CLIENT_DEFAULT,
                       timeout: TimeoutArg = USE_CLIENT_DEFAULT,
-                      hooks: "dict[str, Any] | None" = None, stream: bool = False) -> Response:
+                      hooks: "dict[str, Any] | None" = None, stream: bool = False,
+                      proxy: ProxyArg = USE_CLIENT_DEFAULT) -> Response:
         return await self.request("OPTIONS", url, headers=headers,
                                   allow_redirects=allow_redirects, params=params, cookies=cookies,
                                   auth=auth, timeout=timeout, hooks=hooks,
-                                  stream=stream)
+                                  stream=stream, proxy=proxy)
 
     async def gather(self, *requests: "tuple[Any, ...]") -> list[Response]:
         """
@@ -1838,13 +2024,21 @@ class AsyncSession:
 
                                                                                 
 
-    async def ws_connect(self, url: str) -> "AsyncWebSocket":
-        """Async WebSocket bağlantısı açar."""
-        return await AsyncWebSocket.connect(url, self)
+    async def ws_connect(self, url: str, *, compression: bool = True,
+                         max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
+        """Async WebSocket bağlantısı açar.
 
-    async def websocket(self, url: str) -> "AsyncWebSocket":
+        ``compression``: tarayıcılar gibi permessage-deflate (RFC 7692) teklif edilir; sunucu
+        kabul ederse iki yön de sıkıştırılır. ``max_size``: birleştirilmiş ve açılmış tek
+        mesajın üst sınırı (bayt); aşan bağlantı 1009 ile kapatılır, ``None`` sınırsızdır.
+        """
+        return await AsyncWebSocket.connect(_api.join_base(self.base_url, url), self,
+                                            compression=compression, max_size=max_size)
+
+    async def websocket(self, url: str, *, compression: bool = True,
+                        max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
         """Senkron ``Session.websocket`` ile aynı ad (``ws_connect`` takma adı)."""
-        return await self.ws_connect(url)
+        return await self.ws_connect(url, compression=compression, max_size=max_size)
 
                                                                                 
 
@@ -1886,6 +2080,15 @@ class AsyncSession:
                  
                                                                                
 
+class _Duplex:
+    """``StreamReader`` + ``StreamWriter`` -> :class:`AsyncHttp2Connection`'ın beklediği tek akış."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.read = reader.read
+        self.write, self.writelines, self.drain = writer.write, writer.writelines, writer.drain
+        self.close, self.wait_closed = writer.close, writer.wait_closed
+
+
 class AsyncWebSocket:
     """asyncio tabanlı WebSocket bağlantısı (``ws://`` ve ``wss://``).
 
@@ -1894,122 +2097,122 @@ class AsyncWebSocket:
     yükseltilemez), ``proxy``/``proxies``/rotasyon varsa proxy tüneli üzerinden.
     """
 
-    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    GUID = GUID
 
-    def __init__(self, reader: Any, writer: Any):
+    def __init__(self, reader: Any, writer: Any, core: "WebSocketCore | None" = None,
+                 write_timeout: "float | None" = None):
         self._reader = reader
         self._writer = writer
-        self._buf    = bytearray()
-        self._closed = False
+        self._core = core if core is not None else WebSocketCore()
+        self._write_timeout = write_timeout
+        self._released = False
 
     @classmethod
-    async def connect(cls, url: str, session: AsyncSession) -> "AsyncWebSocket":
-        import base64, hashlib, os
+    async def connect(cls, url: str, session: AsyncSession, compression: bool = True,
+                      max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "AsyncWebSocket":
         from urllib.parse import urlparse
-        from .protocol.http2_parser import _validate_ws_handshake_response
         u   = URL(url)
         tls = u.scheme in ("wss", "https")
+        default = 443 if tls else 80
         # URL modeli şema-varsayılan portu yalnızca http/https için bilir.
-        port = urlparse(str(url)).port or (443 if tls else 80)
-        key = base64.b64encode(os.urandom(16)).decode()
-        expected = base64.b64encode(hashlib.sha1((key + cls.GUID).encode()).digest()).decode()
-
+        port = urlparse(str(url)).port or default
         proxy_cfg, proxy_url = session._select_proxy(u)
         try:
             reader, writer, _ = await session._connect(
                 u.host, port, proxy_cfg, alpn=["http/1.1"], tls=tls)
-        except Exception:
+        except Exception as e:
             if proxy_url and session._rotator:
                 session._rotator.mark_failed(proxy_url)
-            raise
+            raise_translated(e, connecting=True)
 
         try:
-            default = 443 if tls else 80
-            host = f"[{u.host}]" if ":" in u.host else u.host
-            hostport = host if port == default else f"{host}:{port}"
-            req = (
-                f"GET {u.raw_path.decode()} HTTP/1.1\r\n"
-                f"Host: {hostport}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            )
-            writer.write(req.encode("latin-1"))
-            await B.wait_for(writer.drain(), session.timeout.write)
+            req, expected = handshake_request(u.host, port, default, u.raw_path.decode(), compression)
+            writer.write(req)
+            await _drain(writer, session.timeout.write)
 
             resp = bytearray()
             while b"\r\n\r\n" not in resp:
                 chunk = await B.wait_for(reader.read(4096), session.timeout.read)
                 if not chunk:
-                    raise ConnectionError(
-                        f"WebSocket Upgrade yanıtı tamamlanmadan bağlantı kapandı: {bytes(resp[:200])!r}")
+                    raise ProtocolError(
+                        f"Connection closed before the WebSocket Upgrade response was complete: {bytes(resp[:200])!r}")
                 resp += chunk
                 if len(resp) > 65536:
-                    raise ConnectionError("WebSocket Upgrade yanıt başlığı çok büyük.")
+                    raise ProtocolError("WebSocket Upgrade response headers are too large.")
             head, _, leftover = bytes(resp).partition(b"\r\n\r\n")
-            _validate_ws_handshake_response(head, expected)
-        except BaseException:
-            writer.close()
-            raise
+            core = WebSocketCore(validate_handshake_response(head, expected, compression), max_size)
+        except BaseException as e:
+            B.drop(writer)
+            raise_translated(e)
 
-        ws = cls(reader, writer)
-        ws._buf += leftover          # 101'den hemen sonra gelen frame'ler kaybolmasın
-        return ws
+        core.feed(leftover)          # 101'den hemen sonra gelen frame'ler kaybolmasın
+        return cls(reader, writer, core, session.timeout.write)
+
+    async def _send(self, data: bytes) -> None:
+        try:
+            self._writer.write(data)
+            await _drain(self._writer, self._write_timeout)
+        except OSError as e:
+            raise_translated(e)
+
+    async def _flush(self) -> None:
+        """Çekirdeğin ürettiği yanıtlar (pong, kapanış). Karşı taraf kapatmış olabilir."""
+        core = self._core
+        if core.outgoing:
+            data, core.outgoing = bytes(core.outgoing), bytearray()
+            try:
+                self._writer.write(data)
+                await B.wait_for(self._writer.drain(), 2.0 if core.closed else self._write_timeout)
+            except (OSError, asyncio.TimeoutError, RuntimeError) as e:
+                if not core.closed:
+                    raise_translated(e)
+                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
 
     async def send_text(self, text: str) -> None:
-        from .protocol.http2_parser import WebSocketFrame
-        frame = WebSocketFrame(WebSocketFrame.OP_TEXT, text.encode("utf-8"))
-        self._writer.write(frame.serialize())
-        await self._writer.drain()
+        await self._send(self._core.send(WebSocketFrame.OP_TEXT, text.encode("utf-8")))
 
     async def send_binary(self, data: bytes) -> None:
-        from .protocol.http2_parser import WebSocketFrame
-        frame = WebSocketFrame(WebSocketFrame.OP_BINARY, bytes(data))
-        self._writer.write(frame.serialize())
-        await self._writer.drain()
+        await self._send(self._core.send(WebSocketFrame.OP_BINARY, bytes(data)))
 
     async def recv(self) -> "tuple[int, bytes]":
-        """Tek frame oku. Döner: ``(opcode, payload)``; bağlantı kapanırsa ``(OP_CLOSE, b"")``."""
-        from .protocol.http2_parser import WebSocketFrame
+        """Sıradaki TAM mesaj (parçaları birleştirilmiş, sıkıştırması açılmış): ``(opcode, payload)``.
+        Bağlantı kapandıysa ``(OP_CLOSE, kapanış yükü ya da b"")``."""
+        core = self._core
         while True:
-            frame, consumed = WebSocketFrame.parse(bytes(self._buf))
-            if frame:
-                del self._buf[:consumed]
-                if frame.opcode == WebSocketFrame.OP_PING:
-                    pong = WebSocketFrame(WebSocketFrame.OP_PONG, frame.payload)
-                    self._writer.write(pong.serialize())
-                    await self._writer.drain()
-                    continue
-                if frame.opcode == WebSocketFrame.OP_CLOSE:
-                    self._closed = True
-                return frame.opcode, frame.payload
-            chunk = await self._reader.read(4096)
-            if not chunk:
-                self._closed = True
-                return WebSocketFrame.OP_CLOSE, b""
-            self._buf += chunk
+            await self._flush()
+            got = core.next_message()
+            if got is not None:
+                return got
+            try:
+                chunk = await self._reader.read(65536)
+            except OSError as e:
+                raise_translated(e)
+            if chunk:
+                core.feed(chunk)
+            else:
+                core.eof()
 
     async def recv_text(self) -> str:
-        """Sıradaki frame'in metni (kapanışta ``""``)."""
-        _, payload = await self.recv()
-        return payload.decode("utf-8", errors="replace")
+        """Sıradaki mesajın metni (kapanışta ``""``)."""
+        op, payload = await self.recv()
+        return "" if op == WebSocketFrame.OP_CLOSE else payload.decode("utf-8", errors="replace")
 
     async def close(self) -> None:
-        if not self._closed:
-            from .protocol.http2_parser import WebSocketFrame
-            self._closed = True
-            try:
-                self._writer.write(WebSocketFrame(
-                    WebSocketFrame.OP_CLOSE, (1000).to_bytes(2, "big")).serialize())
-                await B.wait_for(self._writer.drain(), 2.0)
-            except (OSError, asyncio.TimeoutError, RuntimeError) as e:
-                logger.debug("WebSocket CLOSE frame'i gönderilemedi: %s", e)
-        self._writer.close()
+        if self._released:
+            return
+        self._released = True
+        core = self._core
+        if not core.closed:
+            core.outgoing += core.close(CLOSE_NORMAL)
+            core.closed = True
+        try:
+            await self._flush()
+        finally:
+            self._writer.close()
         try:
             await B.wait_closed(self._writer)
         except OSError as e:
-            logger.debug("WebSocket wait_closed hatası yok sayıldı: %s", e)
+            logger.debug("WebSocket wait_closed error ignored: %s", e)
 
     async def __aenter__(self) -> "AsyncWebSocket": return self
     async def __aexit__(self, *a: object) -> None: await self.close()
@@ -2030,7 +2233,7 @@ async def _start_tls_py310(reader: asyncio.StreamReader, writer: asyncio.StreamW
     new_transport = await loop.start_tls(
         writer.transport, protocol, ctx, server_hostname=host)
     if new_transport is None:     # pragma: no cover - typeshed: Transport | None
-        raise ConnectionError("TLS yükseltmesi başarısız (transport kapandı).")
+        raise TLSError("TLS upgrade failed (transport closed).")
     # StreamReaderProtocol yeni transport'u bilmeli (3.11: _replace_writer).
     protocol._transport = new_transport
     protocol._over_ssl = True

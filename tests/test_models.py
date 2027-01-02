@@ -67,7 +67,7 @@ def test_parametre_sirasi_korunur():
 
 
 def test_hostsuz_url_acik_hata_verir():
-    with pytest.raises(ValueError, match="host içermiyor"):
+    with pytest.raises(ValueError, match="has no host"):
         URL("/sadece/yol")
 
 

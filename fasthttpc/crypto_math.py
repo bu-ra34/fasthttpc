@@ -1,6 +1,8 @@
 import hashlib
 import hmac
+import io
 import os
+from typing import Callable
 
                                                                               
                                                                              
@@ -21,17 +23,113 @@ try:
     from cryptography.exceptions import InvalidTag as _InvalidTag
 except ImportError as _import_err:
     raise ImportError(
-        "fasthttpc 'cryptography' paketini ZORUNLU olarak gerektirir (AEAD, X25519 ve "
-        "sertifika imza doğrulaması için). Saf Python şifreleme yedeği kaldırıldı. "
-        "Kurulum: `pip install --upgrade cryptography`. "
-        f"Asıl hata: {_import_err!r}"
+        "fasthttpc REQUIRES the 'cryptography' package (for AEAD, X25519 and certificate "
+        "signature verification). The pure Python fallback was removed. "
+        "Install: `pip install --upgrade cryptography`. "
+        f"Original error: {_import_err!r}"
     ) from _import_err
+
+
+# Tek adımlı hmac.digest, hmac.new(...).digest()'ten birkaç kat hızlıdır ama özet adını ister.
+_HASH_NAMES = {hashlib.sha256: ("sha256", 32), hashlib.sha384: ("sha384", 48)}
+
+
+def _hmac(key: bytes, msg: bytes, hash_alg) -> bytes:
+    known = _HASH_NAMES.get(hash_alg)
+    return hmac.digest(key, msg, known[0]) if known else hmac.new(key, msg, hash_alg).digest()
+
+
+def _hash_len(hash_alg) -> int:
+    known = _HASH_NAMES.get(hash_alg)
+    return known[1] if known else hash_alg().digest_size
+
+
+def _open_into(aead) -> "Callable[[bytes, memoryview, memoryview, memoryview], int] | None":
+    """``(nonce, ct||tag, aad, hedef)``: çözülen veriyi doğrudan hedefe yazar (cryptography 47+; eskisinde
+    ``None``). Tag tutmazsa ``ValueError``; o durumda hedefin içeriği kullanılmaz."""
+    decrypt_into = getattr(aead, "decrypt_into", None)
+    if decrypt_into is None:
+        return None
+
+    def open_into(nonce: bytes, ciphertext_and_tag: memoryview, aad: memoryview, out: memoryview) -> int:
+        try:
+            return decrypt_into(nonce, ciphertext_and_tag, aad, out)
+        except _InvalidTag as e:
+            raise ValueError("AEAD authentication tag mismatch.") from e
+    return open_into
+
+
+_MAX_PLAINTEXT, _MAX_CIPHERTEXT, _MAX_SEQ = 2 ** 14, 2 ** 14 + 256, 2 ** 64 - 1     # RFC 8446 §5
+
+
+def open_records(src: memoryview, r: int, w: int,
+                 open_into: "Callable[[bytes, memoryview, memoryview, memoryview], int]",
+                 iv: bytes, seq: int, dst: memoryview, pos: int, end: int) -> "tuple[int, int, int]":
+    """``src[r:w]``'deki tam, dolgusuz TLS 1.3 uygulama verisi kayıtlarını ``dst[pos:end]``'e art arda
+    çözer; yeni ``(r, seq, pos)``. Senkron ve async yolun ortak sıcak döngüsü.
+
+    Kayıt yarımsa, başka türdense, doğrulanmazsa ya da ``end``'i aşacaksa onu tüketmeden durur:
+    hatayı ya da özel işlemi kayıtları tek tek çözen olağan yol yapar.
+
+    Her kaydın içerik türü baytı da yazılır (sonraki kayıt üstüne yazar): ``dst[end]`` da
+    yazılabilir olmalı. ``pos``'tan sonrası çöptür, doğrulanmamış kayıt artığı bile olabilir."""
+    base, size_iv = int.from_bytes(iv, "big"), len(iv)
+    while w - r >= 5:
+        size = (src[r + 3] << 8) | src[r + 4]
+        stop, last = r + 5 + size, pos + size - 17
+        if stop > w or src[r] != 23 or last > end or not 17 < size <= _MAX_CIPHERTEXT or seq > _MAX_SEQ:
+            break
+        try:
+            open_into((base ^ seq).to_bytes(size_iv, "big"), src[r + 5:stop], src[r:r + 5], dst[pos:last + 1])
+        except ValueError:
+            break
+        if dst[last] != 23 or size - 17 > _MAX_PLAINTEXT:
+            break
+        pos, r, seq = last, stop, seq + 1
+    return r, seq, pos
+
+
+class BodyBuffer:
+    """Uzunluğu bilinen büyük gövdenin yazıldığı ``BytesIO``; kayıtlar doğrudan belleğine çözülür.
+
+    Yer, veri geldikçe açılır: bildirilen uzunluk kadar bellek baştan ayrılmaz."""
+
+    __slots__ = ("out", "start", "pos", "goal", "cap")
+
+    def __init__(self, out: "io.BytesIO", need: int):
+        self.out = out
+        self.start = self.pos = self.cap = out.tell()
+        self.goal = self.pos + need
+
+    def fill(self, opener: "Callable[[memoryview, int, int], int]") -> bool:
+        """``opener(dst, pos, end)`` (yeni ``pos``) ile çözer; ilerlediyse ``True``."""
+        before = self.pos
+        while self.pos < self.goal:
+            if self.cap - self.pos <= _MAX_PLAINTEXT and self.cap <= self.goal:
+                self.out.seek(self.cap)
+                self.cap += self.out.write(_ZEROS[:self.goal + 1 - self.cap])
+            with self.out.getbuffer() as dst:
+                new = opener(dst, self.pos, min(self.goal, self.cap - 1))
+            if new == self.pos:
+                break
+            self.pos = new
+        return self.pos != before
+
+    def finish(self) -> int:
+        """Fazla yeri geri verir; eklenen bayt sayısı."""
+        self.out.truncate(self.pos)
+        self.out.seek(self.pos)
+        return self.pos - self.start
+
+
+_ZEROS = bytes(262144)
 
 
 class FastAESGCM:
     """OpenSSL (AES-NI) tabanlı AES-GCM. encrypt_gcm/decrypt_gcm arayüzü."""
     def __init__(self, key: bytes):
         self._aead = AESGCM(key)
+        self.open_into = _open_into(self._aead)
 
     def encrypt_gcm(self, iv: bytes, plaintext: bytes, aad: bytes = b'') -> tuple:
         out = self._aead.encrypt(iv, plaintext, aad)
@@ -42,7 +140,7 @@ class FastAESGCM:
             return self._aead.decrypt(iv, ciphertext + auth_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "GCM authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "GCM authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
     # Record katmanının sıcak yolu: ct||tag tek parça (bölüp yeniden birleştirmek iki
@@ -57,7 +155,7 @@ class FastAESGCM:
             return self._aead.decrypt(iv, ciphertext_and_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "GCM authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "GCM authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
 
@@ -65,6 +163,7 @@ class FastChaCha20Poly1305:
     """OpenSSL tabanlı ChaCha20-Poly1305. encrypt_aead/decrypt_aead arayüzü."""
     def __init__(self, key: bytes):
         self._aead = ChaCha20Poly1305(key)
+        self.open_into = _open_into(self._aead)
 
     def encrypt_aead(self, nonce: bytes, plaintext: bytes, aad: bytes = b'') -> tuple:
         out = self._aead.encrypt(nonce, plaintext, aad)
@@ -75,7 +174,7 @@ class FastChaCha20Poly1305:
             return self._aead.decrypt(nonce, ciphertext + auth_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "Poly1305 authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "Poly1305 authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
     def seal(self, nonce: bytes, plaintext: bytes, aad: bytes = b'') -> bytes:
@@ -88,7 +187,7 @@ class FastChaCha20Poly1305:
             return self._aead.decrypt(nonce, ciphertext_and_tag, aad)
         except _InvalidTag as e:
             raise ValueError(
-                "Poly1305 authentication tag mismatch: veri bozulmuş veya değiştirilmiş olabilir (olası MITM/tampering)."
+                "Poly1305 authentication tag mismatch: data may be corrupted or modified (possible MITM/tampering)."
             ) from e
 
 
@@ -121,18 +220,18 @@ class PureCryptoEngine:
     def hkdf_extract(cls, salt: bytes, input_key_material: bytes, hash_alg=hashlib.sha256) -> bytes:
         if not salt:
             salt = b"\x00" * hash_alg().digest_size
-        return hmac.new(salt, input_key_material, hash_alg).digest()
+        return _hmac(salt, input_key_material, hash_alg)
 
     @classmethod
     def hkdf_expand(cls, prk: bytes, info: bytes, length: int, hash_alg=hashlib.sha256) -> bytes:
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         if length > 255 * hash_len:
-            raise ValueError(f"HKDF-Expand en fazla {255 * hash_len} byte üretebilir.")
+            raise ValueError(f"HKDF-Expand can produce at most {255 * hash_len} bytes.")
         t = b""
         okm = b""
         i = 1
         while len(okm) < length:
-            t = hmac.new(prk, t + info + bytes([i]), hash_alg).digest()
+            t = _hmac(prk, t + info + bytes([i]), hash_alg)
             okm += t
             i += 1
         return okm[:length]
@@ -183,7 +282,7 @@ class PureCryptoEngine:
         Döner: (handshake_secret, c_key, c_iv, s_key, s_iv, c_hts, s_hts)
         s_hts, sunucunun Finished mesajını doğrulamak için gereklidir.
         """
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         empty_hash = hash_alg(b"").digest()
 
         early_secret = cls.hkdf_extract(b"\x00" * hash_len, b"\x00" * hash_len, hash_alg=hash_alg)
@@ -211,7 +310,7 @@ class PureCryptoEngine:
         c_ats/s_ats (application traffic secret) KeyUpdate (RFC 8446 §7.2)
         için saklanmalıdır.
         """
-        hash_len = hash_alg().digest_size
+        hash_len = _hash_len(hash_alg)
         empty_hash = hash_alg(b"").digest()
 
         derived_hs = cls.tls13_hkdf_expand_label(

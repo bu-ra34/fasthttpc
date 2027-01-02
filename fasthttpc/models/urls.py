@@ -1,6 +1,19 @@
                           
+import functools
+import re
 from typing import Any
-from urllib.parse import urlparse, urlencode, parse_qs, unquote
+from urllib.parse import urlsplit, urlencode, parse_qs, quote, unquote
+
+from ..exceptions import InvalidURL
+
+# ASCII dışı, denetim karakterleri ve RFC 3986'nın host'ta izin vermediği imler.
+_BAD_HOST = re.compile(r'[^!$-;=A-Z\[\]_a-z~]')
+_KEEP = "".join(chr(c) for c in range(128) if c != 32)      # denetim karakterini istek yolu reddeder
+
+# Olağan URL (ASCII, kimliksiz, IPv6'sız): istek başına birkaç URL kurulur, genel ayrıştırıcı
+# pahalıdır. Uymayan her şey (büyük harfli şema, IDN, boşluk, hatalar) genel yoldan geçer.
+_SIMPLE = re.compile(r"(https?)://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,4}))?"
+                     r"(/[!\"$->@-~]*)?(?:\?([!\"$-~]*))?(?:#[!-~]*)?")
 
 class QueryParams:
     """Immutable (değişmez) query parametreleri yönetimi."""
@@ -21,13 +34,27 @@ class URL:
     """Immutable URL nesnesi."""
 
     def __init__(self, url: str):
-        parsed = urlparse(url)
+        self._params: "QueryParams | None" = None    # ilk erişimde ayrıştırılır (bkz. property)
+        m = _SIMPLE.fullmatch(url) if type(url) is str else None
+        if m is not None:
+            scheme, host, port, path, query = m.groups()
+            self.scheme: str = scheme
+            self.host: str = host.lower()
+            self.username = self.password = ""
+            self.port: int = (int(port) if port else 0) or (443 if scheme == "https" else 80)
+            self.path: str = path or "/"
+            self.raw_query: str = query or ""
+            return
+        try:
+            parsed = urlsplit(url)
+        except ValueError as e:
+            raise InvalidURL(f"{e}: {url!r}") from e
         self.scheme = (parsed.scheme or "https").lower()
 
         if not parsed.hostname:
-            raise ValueError(
-                f"URL bir host içermiyor: {url!r}. Şema dahil mutlak bir URL bekleniyor "
-                f"(örn. 'https://example.com/yol')."
+            raise InvalidURL(
+                f"URL has no host: {url!r}. An absolute URL with a scheme is expected "
+                f"(e.g. 'https://example.com/path')."
             )
 
         host = parsed.hostname.lower()
@@ -38,6 +65,8 @@ class URL:
             host = host.encode("idna").decode("ascii")
         except UnicodeError:
             pass
+        if _BAD_HOST.search(host):
+            raise InvalidURL(f"Invalid character in the host name: {url!r}")
         self.host = host
         # URL'deki ``user:pass@`` (str(URL)/istek satırına ASLA yazılmaz; auth için).
         self.username = unquote(parsed.username) if parsed.username else ""
@@ -46,7 +75,7 @@ class URL:
         try:
             self.port = parsed.port or (443 if self.scheme in ("https", "wss") else 80)
         except ValueError as e:
-            raise ValueError(f"URL'de geçersiz port: {url!r}") from e
+            raise InvalidURL(f"Invalid port in URL: {url!r}") from e
 
         self.path = parsed.path or "/"
         # Ham query string SAKLANIR. parse_qs -> urlencode turundan geçirmek
@@ -54,9 +83,6 @@ class URL:
         # tekrar eden anahtarların düzeni değişir, kodlama farklılaşır. İmza
         # doğrulayan API'lerde bu doğrudan 403 demektir.
         self.raw_query = parsed.query
-        # ``params`` ilk erişimde ayrıştırılır (bkz. property): istek başına birkaç
-        # URL kurulur ve neredeyse hiçbiri sorguyu sözlük olarak kullanmaz.
-        self._params: "QueryParams | None" = None
 
     @property
     def params(self) -> QueryParams:
@@ -91,17 +117,17 @@ class URL:
     def raw_path(self) -> bytes:
         """İstek satırına basılacak (path + query) bytes verisi.
 
-        Query string kullanıcının verdiği hâliyle korunur, yeniden kodlanmaz.
+        Kullanıcının verdiği hâliyle korunur; yalnız boşluk ve ASCII dışı karakterler
+        (UTF-8 olarak) yüzdelenir, çünkü istek satırında bulunamazlar.
         """
         q = self.raw_query
         full_path = f"{self.path}?{q}" if q else self.path
-        # urlencode zaten non-ASCII karakterleri percent-encode eder, bu yüzden
-        # normalde ascii yeterlidir; yine de elle set edilmiş/encode edilmemiş
-        # bir path gelirse (örn. copy_with ile) patlamaması için latin-1 fallback.
-        try:
+        if full_path.isascii() and " " not in full_path:
             return full_path.encode("ascii")
-        except UnicodeEncodeError:
-            return full_path.encode("utf-8")
+        try:
+            return quote(full_path, safe=_KEEP).encode("ascii")
+        except UnicodeEncodeError as e:
+            raise InvalidURL(f"URL cannot be encoded as UTF-8: {full_path!r}") from e
 
     @property
     def origin(self) -> tuple[str, str, int]:
@@ -109,9 +135,20 @@ class URL:
 
     def __str__(self) -> str:
         default = 443 if self.scheme in ("https", "wss") else 80
-        netloc = self.host if self.port == default else f"{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        netloc = host if self.port == default else f"{host}:{self.port}"
         q = f"?{self.raw_query}" if self.raw_query else ""
         return f"{self.scheme}://{netloc}{self.path}{q}"
 
     def __repr__(self) -> str:
         return f"URL({self})"
+
+
+@functools.lru_cache(maxsize=256)
+def _parsed(url: str) -> URL:
+    return URL(url)
+
+
+def parsed_url(url: "str | URL") -> URL:
+    """İç kullanım: aynı metin için PAYLAŞILAN ``URL``. Kullanıcıya verilmez, değiştirilmez."""
+    return url if isinstance(url, URL) else _parsed(url) if type(url) is str and len(url) <= 2048 else URL(url)

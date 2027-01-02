@@ -14,16 +14,19 @@ import functools
 import struct
 import socket
 import time
-import threading
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Iterable, Iterator, Optional, Generator
 
 from .._log import get_logger
+from ..exceptions import ProtocolError, TLSError, raise_translated
+from ..security.alerts import describe_alert
 from ..transport.iotimeout import (IOTimeouts, is_attributed, send_all, total_timeout_error,
                                   write_timeout_error)
 # Content-Encoding açma tek yerde: fasthttpc.streaming (çıktısı sınırlı açıcı, FHC-07).
 from ..streaming import DEFAULT_MAX_DECOMPRESSED_SIZE, IncrementalDecoder
+from .websocket import (CLOSE_NORMAL, DEFAULT_MAX_MESSAGE, GUID, WebSocketCore, WebSocketFrame, handshake_request,
+                        validate_handshake_response as _validate_ws_handshake_response)
 logger = get_logger("http2")
 
 
@@ -93,6 +96,9 @@ def _strip_data_frame_padding(frame: "HTTP2Frame") -> bytes:
     return payload[1:end]
 
 
+_FRAME_HEAD = struct.Struct("!IBI").pack      # uzunluk (24) + tür (8), bayraklar, stream
+
+
 class HTTP2Frame:
     """Tek bir HTTP/2 frame'i temsil eder."""
     __slots__ = ("length", "type", "flags", "stream_id", "payload")
@@ -120,13 +126,7 @@ class HTTP2Frame:
 
     def serialize(self) -> bytes:
         """Frame'i wire format'a çevir."""
-        header = (
-            struct.pack("!I", self.length)[1:]                  
-            + struct.pack("!B", self.type)
-            + struct.pack("!B", self.flags)
-            + struct.pack("!I", self.stream_id & 0x7FFFFFFF)
-        )
-        return header + self.payload
+        return _FRAME_HEAD((self.length << 8) | self.type, self.flags, self.stream_id & 0x7FFFFFFF) + self.payload
 
     @property
     def end_stream(self) -> bool:
@@ -427,7 +427,59 @@ HPACK_MAX_HEADER_LIST_SIZE = 256 * 1024     # toplam header list boyutu (RFC 754
 HPACK_DEFAULT_TABLE_SIZE = 4096             # SETTINGS_HEADER_TABLE_SIZE varsayılanı
 
 
+# Bayt bayt çözme: (düğüm << 8 | bayt) -> (sonraki düğüm, üretilen semboller); gezildikçe dolar
+# (en çok 256 düğüm x 256 bayt). Geçersiz dizi -> None.
+_HUFFMAN_STEPS: "dict[int, tuple[int, bytes] | None]" = {}
+
+
+def _huffman_step(key: int) -> "tuple[int, bytes] | None":
+    node, byte, out = key >> 8, key & 0xFF, bytearray()
+    step: "tuple[int, bytes] | None" = None
+    for shift in range(7, -1, -1):
+        child = HPACK_HUFFMAN_TRIE[node][(byte >> shift) & 1]
+        if child is None:
+            break
+        if isinstance(child, tuple):
+            if child[1] == 256:
+                break
+            out.append(child[1])
+            node = 0
+        else:
+            node = child
+    else:
+        step = (node, bytes(out))
+    _HUFFMAN_STEPS[key] = step
+    return step
+
+
+def _huffman_end_nodes() -> "frozenset[int]":
+    """Verinin bitebileceği düğümler: kök ve 7 bite kadar tamamı 1 olan dolgu."""
+    nodes, node = [0], 0
+    for _ in range(7):
+        node = HPACK_HUFFMAN_TRIE[node][1]
+        nodes.append(node)
+    return frozenset(nodes)
+
+
+_HUFFMAN_ENDS = _huffman_end_nodes()
+
+
 def _hpack_huffman_decode(data: bytes) -> bytes:
+    """RFC 7541 Ek B Huffman çözümü; hata: HpackDecodingError (bkz. :func:`_huffman_decode_bits`)."""
+    node, out, get = 0, [], _HUFFMAN_STEPS.get
+    for byte in data:
+        key = node << 8 | byte
+        step = get(key) or _huffman_step(key)
+        if step is None:
+            return _huffman_decode_bits(data)        # hatanın ne olduğunu o söyler
+        node, symbols = step
+        out.append(symbols)
+    if node not in _HUFFMAN_ENDS:
+        return _huffman_decode_bits(data)
+    return b"".join(out)
+
+
+def _huffman_decode_bits(data: bytes) -> bytes:
     """
     RFC 7541 Appendix B Huffman kod tablosuna göre decode eder.
     HPACK_HUFFMAN_TRIE üzerinde bit-bit gezinerek çalışır. Sunucudan gelen
@@ -449,13 +501,13 @@ def _hpack_huffman_decode(data: bytes) -> bytes:
             bit = (byte >> shift) & 1
             child = trie[node][bit]
             if child is None:
-                raise HpackDecodingError("Geçersiz Huffman kod dizisi.")
+                raise HpackDecodingError("Invalid Huffman code sequence.")
             pad_bits += 1
             pad_all_ones = pad_all_ones and bit == 1
             if isinstance(child, tuple):
                 symbol = child[1]
                 if symbol == 256:
-                    raise HpackDecodingError("EOS sembolü veri içinde beklenmiyordu.")
+                    raise HpackDecodingError("Unexpected EOS symbol in the data.")
                 out.append(symbol)
                 node = 0
                 pad_bits = 0
@@ -463,9 +515,9 @@ def _hpack_huffman_decode(data: bytes) -> bytes:
             else:
                 node = child
     if pad_bits > 7:
-        raise HpackDecodingError("Huffman padding 7 bitten uzun.")
+        raise HpackDecodingError("Huffman padding is longer than 7 bits.")
     if not pad_all_ones:
-        raise HpackDecodingError("Huffman padding EOS önekiyle (tümü 1) eşleşmiyor.")
+        raise HpackDecodingError("Huffman padding does not match the EOS prefix (all ones).")
     return bytes(out)
 
 
@@ -608,7 +660,7 @@ class HpackDecoder:
         dyn_idx = idx - len(HPACK_STATIC_TABLE)
         if 0 <= dyn_idx < len(self._dynamic):
             return self._dynamic[dyn_idx]
-        raise HpackDecodingError(f"Geçersiz HPACK tablo indeksi: {idx}.")
+        raise HpackDecodingError(f"Invalid HPACK table index: {idx}.")
 
     def _evict(self) -> None:
         while self._dynamic_size > self._max_size and self._dynamic:
@@ -630,7 +682,7 @@ class HpackDecoder:
     def _decode_int(data: bytes, pos: int, prefix_bits: int) -> tuple[int, int]:
         """RFC 7541 §5.1 integer; pos önek byte'ını gösterir."""
         if pos >= len(data):
-            raise HpackDecodingError("HPACK integer kesik.")
+            raise HpackDecodingError("Truncated HPACK integer.")
         mask = (1 << prefix_bits) - 1
         value = data[pos] & mask
         pos += 1
@@ -639,13 +691,13 @@ class HpackDecoder:
         m = 0
         while True:
             if pos >= len(data):
-                raise HpackDecodingError("HPACK integer kesik (devam byte'ı eksik).")
+                raise HpackDecodingError("Truncated HPACK integer (missing continuation byte).")
             bb = data[pos]
             pos += 1
             value += (bb & 0x7F) << m
             m += 7
             if value > HPACK_MAX_INT:
-                raise HpackDecodingError("HPACK integer üst sınırı (2^32) aşıldı.")
+                raise HpackDecodingError("HPACK integer exceeds the upper limit (2^32).")
             if not (bb & 0x80):
                 return value, pos
 
@@ -663,7 +715,7 @@ class HpackDecoder:
             if b & 0x80:                       # §6.1 Indexed Header Field
                 idx, pos = self._decode_int(data, pos, 7)
                 if idx == 0:
-                    raise HpackDecodingError("Indexed header field indeksi 0 olamaz.")
+                    raise HpackDecodingError("Indexed header field index cannot be 0.")
                 name, value = self._table_get(idx)
                 add = False
             elif b & 0x40:                     # §6.2.1 Literal with Incremental Indexing
@@ -673,13 +725,13 @@ class HpackDecoder:
             elif b & 0x20:                     # §6.3 Dynamic Table Size Update
                 if not size_update_allowed:
                     raise HpackDecodingError(
-                        "Dynamic table size update header bloğunun başında olmalı."
+                        "Dynamic table size update must be at the start of the header block."
                     )
                 new_size, pos = self._decode_int(data, pos, 5)
                 if new_size > self._max_allowed:
                     raise HpackDecodingError(
-                        f"Dynamic table size update ({new_size}) ilan edilen üst sınırı "
-                        f"({self._max_allowed}) aşıyor."
+                        f"Dynamic table size update ({new_size}) exceeds the announced limit "
+                        f"({self._max_allowed})."
                     )
                 self._max_size = new_size
                 self._evict()
@@ -693,7 +745,7 @@ class HpackDecoder:
             list_size += len(name) + len(value) + 32
             if list_size > self.max_header_list_size:
                 raise HpackDecodingError(
-                    f"Header list boyutu sınırı ({self.max_header_list_size} byte) aşıldı."
+                    f"Header list size limit ({self.max_header_list_size} bytes) exceeded."
                 )
             if add:
                 self._add_dynamic(name, value)
@@ -712,14 +764,14 @@ class HpackDecoder:
     def _decode_string(self, data: bytes, pos: int) -> tuple[str, int]:
         """Huffman veya literal string decode. Kesik veri HpackDecodingError."""
         if pos >= len(data):
-            raise HpackDecodingError("HPACK string uzunluğu eksik.")
+            raise HpackDecodingError("Missing HPACK string length.")
         huffman = bool(data[pos] & 0x80)
         length, pos = self._decode_int(data, pos, 7)
         if length > self.max_header_list_size:
-            raise HpackDecodingError("HPACK string uzunluğu sınırı aşıyor.")
+            raise HpackDecodingError("HPACK string length exceeds the limit.")
         if pos + length > len(data):
             raise HpackDecodingError(
-                f"HPACK string kesik (beklenen {length}, kalan {len(data) - pos})."
+                f"Truncated HPACK string (expected {length}, left {len(data) - pos})."
             )
         raw = data[pos:pos + length]
         pos += length
@@ -908,11 +960,11 @@ class HpackPolicy:
     def __post_init__(self) -> None:
         for key, allowed in _HPACK_ENUMS.items():
             if getattr(self, key) not in allowed:
-                raise ValueError(f"Geçersiz HPACK politikası: {key}={getattr(self, key)!r} "
-                                 f"(izinli: {', '.join(map(repr, allowed))}).")
+                raise ValueError(f"Invalid HPACK policy: {key}={getattr(self, key)!r} "
+                                 f"(allowed: {', '.join(map(repr, allowed))}).")
         for key in ("cookie_never_index_below", "index_max_entry_divisor", "index_min_table_size"):
             if not isinstance(getattr(self, key), int) or getattr(self, key) < 0:
-                raise ValueError(f"Geçersiz HPACK politikası: {key} negatif olmayan tamsayı olmalı.")
+                raise ValueError(f"Invalid HPACK policy: {key} must be a non-negative integer.")
 
 
 _DEFAULT_HPACK_POLICY = HpackPolicy()
@@ -927,10 +979,10 @@ def hpack_policy(spec: "HpackPolicy | dict | None" = None) -> HpackPolicy:
     if isinstance(spec, HpackPolicy):
         return spec
     if not isinstance(spec, dict):
-        raise TypeError(f"HPACK politikası sözlük olmalı, {type(spec).__name__} verildi.")
+        raise TypeError(f"HPACK policy must be a dict, got {type(spec).__name__}.")
     unknown = set(spec) - set(HpackPolicy.__dataclass_fields__)
     if unknown:
-        raise ValueError(f"Bilinmeyen HPACK politika anahtarı: {', '.join(sorted(unknown))}.")
+        raise ValueError(f"Unknown HPACK policy key: {', '.join(sorted(unknown))}.")
     kw = dict(spec)
     for key in ("always_literal", "never_index", "index_pseudo"):
         if kw.get(key) is not None:
@@ -974,6 +1026,10 @@ class HpackEncoder:
         self._max_size = HPACK_DEFAULT_TABLE_SIZE
         self._update_pending = False
         self._pending_min: Optional[int] = None
+        # Ardışık isteklerde başlıkların çoğu tabloda aynı indekstedir: (ad, değer) -> indeksli
+        # temsil. Tabloya giriş ya da tahliye olunca indeksler kayar, sözlük boşaltılır.
+        self._memo: "dict[tuple[str, str], bytes]" = {}
+        self._memo_at = -1
 
     # -- durum (testler / hata ayıklama) ---------------------------------
     @property
@@ -1015,6 +1071,7 @@ class HpackEncoder:
     # -- dinamik tablo -----------------------------------------------------
     def _evict(self) -> None:
         name, value, size = self._entries.popleft()
+        self._memo_at = -1
         seq = self._insertions - len(self._entries) - 1
         self._size -= size
         key = (name, value)
@@ -1069,7 +1126,8 @@ class HpackEncoder:
         return _STATIC_COUNT + self._insertions - seqs[-1] if seqs else 0
 
     # -- kodlama ------------------------------------------------------------
-    def _field(self, out: bytearray, name: bytes, value: bytes, crumb: bool) -> None:
+    def _field(self, out: bytearray, name: bytes, value: bytes, crumb: bool) -> "bytes | None":
+        """Başlığı ``out``'a yazar; yalnız indeksli temsilse (tabloyu değiştirmez) onu döner."""
         string = self._string
         if name in self._never or (crumb and len(value) < self._cookie_never_below):
             ref = self._name_ref(name, value)
@@ -1080,8 +1138,9 @@ class HpackEncoder:
         else:
             idx = self._exact(name, value)
             if idx:
-                out += _hpack_int(idx, 7, 0x80)              # §6.1 indexed
-                return
+                indexed = _hpack_int(idx, 7, 0x80)           # §6.1 indexed
+                out += indexed
+                return indexed
             ref = self._name_ref(name, None)
             size = len(name) + len(value) + 32
             ip = self._index_pseudo
@@ -1098,10 +1157,11 @@ class HpackEncoder:
                 # Ad referansı EKLEMEDEN ÖNCE hesaplandı: çözücü de adı tahliyeden
                 # önce okur (RFC 7541 §4.4).
                 self._insert(name, value, size)
-                return
+                return None
         if not ref:
             out += string(name)
         out += string(value)
+        return None
 
     def encode(self, headers: "Iterable[tuple[str, str]]") -> bytes:
         """(ad, değer) listesini HPACK başlık bloğuna çevirir (adlar küçük harfe).
@@ -1117,15 +1177,24 @@ class HpackEncoder:
             self._update_pending = False
             self._pending_min = None
         field = self._field
-        crumbs = self._crumbs
+        crumbs, memo = self._crumbs, self._memo
         for name, value in headers:
+            if self._memo_at != self._insertions:
+                memo.clear()
+                self._memo_at = self._insertions
+            known = memo.get((name, value))
+            if known is not None:
+                out += known
+                continue
             n = _hpack_bytes(name.lower())
             v = _hpack_bytes(value)
             if crumbs is not None and n == b"cookie":
                 for c in crumbs(v):
                     field(out, n, c, True)
             else:
-                field(out, n, v, False)
+                known = field(out, n, v, False)
+                if known is not None:
+                    memo[name, value] = known
         return bytes(out)
 
 
@@ -1180,6 +1249,19 @@ def h2_setting(h2: dict, ident: int, default: int) -> int:
     return default
 
 
+_RANKS: "dict[int, tuple[list[str], dict[str, int]]]" = {}
+
+
+def _rank_of(order: "list[str]") -> "dict[str, int]":
+    """Başlık sırası -> ad: sıra no. Profillerin listeleri kalıcıdır, nesne başına bir kez kurulur."""
+    hit = _RANKS.get(id(order))
+    if hit is None or hit[0] is not order or len(hit[1]) != len(order):
+        if len(_RANKS) > 64:
+            _RANKS.clear()
+        hit = _RANKS[id(order)] = (order, {name: i for i, name in enumerate(order)})
+    return hit[1]
+
+
 def h2_request_headers(h2: dict, method: str, authority: str, scheme: str, path: str,
                        headers: "list[tuple[str, str]]") -> "list[tuple[str, str]]":
     """Pseudo-header'lar profil sırasında, ardından başlıklar profil sırasında.
@@ -1194,11 +1276,9 @@ def h2_request_headers(h2: dict, method: str, authority: str, scheme: str, path:
     rest = [(k, v) for k, v in headers if not k.startswith(":")]
     order = h2.get("header_order") or []
     if order:
-        rank = {name: i for i, name in enumerate(order)}
-        indexed = list(enumerate(rest))
-        indexed.sort(key=lambda t: (rank.get(t[1][0].lower(), len(rank)),
-                                    t[0] if t[1][0].lower() not in rank else 0))
-        rest = [kv for _, kv in indexed]
+        rank = _rank_of(order)
+        last, get = len(rank), rank.get
+        rest.sort(key=lambda kv: get(kv[0].lower(), last))       # kararlı: eşitler geldiği sırada
     return pseudo + rest
 
 
@@ -1208,32 +1288,56 @@ def h2_headers_priority_field(h2: dict) -> bytes:
     return _priority_payload(*hp) if hp else b""
 
 
-# Alım tarafı WINDOW_UPDATE toplama eşiğinin üst sınırı. Bkz. h2_wu_thresholds.
+# SETTINGS'imiz onaylanana kadar WINDOW_UPDATE toplama eşiğinin üst sınırı. Bkz. h2_wu_thresholds.
 WU_BATCH_MAX = 32768
 
 
-def _wu_threshold(window: int) -> int:
-    return 1 if window <= Http2Connection.DEFAULT_WINDOW else min(window // 2, WU_BATCH_MAX)
+_DEFAULT_WINDOW = 65535         # RFC 9113 §6.9.2
 
 
-def h2_wu_thresholds(h2: dict) -> "tuple[int, int]":
+def _wu_threshold(window: int, acked: bool) -> int:
+    if window <= _DEFAULT_WINDOW:
+        return 1
+    return window // 2 if acked else min(window // 2, WU_BATCH_MAX)
+
+
+def h2_wu_thresholds(h2: dict, acked: bool = False) -> "tuple[int, int]":
     """(bağlantı, stream) için WINDOW_UPDATE gönderme eşiği (tüketilmiş, henüz geri
     verilmemiş bayt).
 
     Tarayıcılar her DATA frame'i için WINDOW_UPDATE göndermez: Chromium, geri
     verilmemiş kredi pencerenin yarısını aşınca gönderir. İlan ettiğimiz pencere
-    RFC varsayılanından (65535) büyükse aynı şekilde toplarız; eşik
-    ``min(pencere // 2, WU_BATCH_MAX)``. Üst sınır, SETTINGS'imizi yok sayıp
-    pencereyi 65535 sanan uyumsuz bir eşin bile kilitlenmemesi içindir (eşik
-    65535'in altında kaldıkça o eş tükenmeden kredi alır). Varsayılan 65535
+    RFC varsayılanından (65535) büyükse aynı şekilde toplarız: eşik pencerenin yarısıdır.
+    Eş SETTINGS'imizi onaylamadan (``acked=False``) ilan ettiğimiz pencereyi bildiğini
+    varsaymayız: o zamana kadar eşik ``WU_BATCH_MAX`` ile sınırlıdır ve 65535 sanan eş de
+    tükenmeden kredi alır. Varsayılan 65535
     pencerede (``default`` profili) davranış eskisiyle aynıdır: her DATA'da hemen.
     İlan edilen başlangıç değerleri (parmak izi) DEĞİŞMEZ; yalnızca kredinin
     hangi sıklıkla geri verildiği değişir. Geri basınç korunur: kredi yalnızca
     tüketilen veri için verilir.
     """
-    stream_win = h2_setting(h2, 0x4, Http2Connection.DEFAULT_WINDOW)
-    conn_win = Http2Connection.DEFAULT_WINDOW + (h2.get("window_update") or 0)
-    return _wu_threshold(conn_win), _wu_threshold(stream_win)
+    stream_win = h2_setting(h2, 0x4, _DEFAULT_WINDOW)
+    conn_win = _DEFAULT_WINDOW + (h2.get("window_update") or 0)
+    return _wu_threshold(conn_win, acked), _wu_threshold(stream_win, acked)
+
+
+def h2_body_length(method: str, status: int, headers: "Iterable[tuple[str, str]]") -> Optional[int]:
+    """Yanıtın ``content-length``'i: gövde buna uymalıdır (RFC 9113 §8.1.1). Başlık yoksa ya da
+    yanıt tanımı gereği gövdesizse (HEAD, 204, 304: başlık yalnız bilgidir) ``None``."""
+    if method.upper() == "HEAD" or status in (204, 304):
+        return None
+    values = {part.strip() for k, v in headers if k == "content-length" for part in v.split(",")}
+    if not values:
+        return None
+    value = values.pop()
+    if values or not (value.isascii() and value.isdigit()) or len(value) > 19:
+        raise Http2StreamError("malformed response: invalid content-length")
+    return int(value)
+
+
+def h2_length_error(stream_id: int, got: int, want: int) -> "Http2StreamError":
+    return Http2StreamError(f"Stream {stream_id}: malformed response: the body has {got} bytes"
+                            f"{' or more' if got > want else ''}, content-length is {want}.")
 
 
 def _window_update_frame(stream_id: int, increment: int) -> bytes:
@@ -1242,12 +1346,12 @@ def _window_update_frame(stream_id: int, increment: int) -> bytes:
 
 
 
-class Http2StreamError(Exception):
+class Http2StreamError(ProtocolError):
     """Tek bir HTTP/2 stream seviyesinde hata (RST_STREAM vb.)."""
     pass
 
 
-class Http2ConnectionError(Exception):
+class Http2ConnectionError(ProtocolError):
     """Bağlantı seviyesinde HTTP/2 hatası (GOAWAY vb.)."""
     pass
 
@@ -1259,623 +1363,6 @@ class Http2RefusedError(Http2ConnectionError):
     yeniden denemek güvenlidir.
     """
     pass
-
-
-class Http2Connection:
-    """
-    Tek bir TCP/TLS bağlantısı üzerinde çalışan, gerçek istek/yanıt akışını
-    yürüten minimal ama işlevsel HTTP/2 client.
-
-    Desteklenenler:
-      - Connection preface + SETTINGS alışverişi
-      - HEADERS (+ CONTINUATION birleştirme) ile request gönderme
-      - DATA frame'leriyle response body toplama
-      - Connection + stream flow control (WINDOW_UPDATE)
-      - RST_STREAM / GOAWAY hata yönetimi
-      - Tek TLS bağlantısı üzerinden ardışık (sıralı) istekler — her istek
-        kendi stream_id'sini alır, aynı bağlantı yeniden kullanılır.
-
-      - HPACK kodlama profilin tarayıcısı gibi (Huffman, dinamik tablo, cookie
-        parçalama; bkz. HpackPolicy) ve sunucunun SETTINGS_HEADER_TABLE_SIZE'ına
-        göre dinamik tablo boyutu güncellemesi
-
-    Desteklenmeyenler (kapsam dışı, ileride eklenebilir):
-      - Gerçek eşzamanlı multiplexing (aynı anda birden fazla açık stream)
-      - Sunucu PUSH_PROMISE
-    """
-
-    DEFAULT_WINDOW = 65535
-
-    def __init__(self, encrypted_socket, initial_settings: Optional[dict] = None, debug: bool = False,
-                 profile=None):
-        """``profile``: TLS/HTTP2 profil adı (ör. "chrome_131") veya profil sözlüğü;
-        SETTINGS/WINDOW_UPDATE/PRIORITY/pseudo-header sırası ondan gelir.
-        None -> ``default`` profili (eski sabit davranış)."""
-        self.sock = encrypted_socket
-        self._h2 = h2_for_profile(profile)
-        self._next_stream_id = 1
-        # Dinamik tablo üst sınırı = ilan ettiğimiz SETTINGS_HEADER_TABLE_SIZE
-        # (ilan edilmediyse RFC varsayılanı 4096).
-        self._decoder = HpackDecoder(max_table_size=h2_setting(self._h2, 0x1, HPACK_DEFAULT_TABLE_SIZE),
-                                     max_header_list_size=HPACK_MAX_HEADER_LIST_SIZE)
-        # Kodlayıcı bağlantı başınadır; davranışı profilin tarayıcısınınki.
-        self._encoder = HpackEncoder(self._h2.get("hpack"))
-        self._recv_buf = bytearray()
-        self._conn_window_send = self.DEFAULT_WINDOW      # bizim gönderebileceğimiz (server bize izin verdikçe artar)
-        self._conn_window_recv = self.DEFAULT_WINDOW      # server'ın bize gönderebileceği (biz WINDOW_UPDATE yolladıkça artar)
-        self._peer_settings = {"max_frame_size": 16384, "initial_window_size": self.DEFAULT_WINDOW}
-        self._stream_windows: dict[int, int] = {}
-        # GOAWAY alındıysa (last_stream_id, error_code); bağlantı artık yeni
-        # stream açmak için kullanılmaz (RFC 9113 §6.8).
-        self.goaway: Optional[tuple[int, int]] = None
-        self._pending_frames: list[HTTP2Frame] = []
-        self._lock = threading.Lock()
-        self._foreign_hblock = bytearray()
-        # İstek başına zaman aşımı (Session._arm_timeouts her istekte ayarlar):
-        # okuma/yazma süresi ve Timeout.total'ın bitiş anı (perf_counter; None = yok).
-        # write_timeout gövde gönderirken akış kontrolü (WINDOW_UPDATE) beklemesini de
-        # sınırlar; frame gönderimlerinin kendisi soket sarmalayıcısının ``io``'suyla sınırlıdır.
-        self.read_timeout: Optional[float] = None
-        self.write_timeout: Optional[float] = None
-        self.deadline: Optional[float] = None
-        self._send_wait = False      # True: gövde gönderilirken pencere bekleniyor (write süresi)
-        self.debug = debug or __import__("os").environ.get("FASTHTTPC_H2_DEBUG") == "1"
-        # Alım tarafı akış kontrolü: tüketilmiş ama henüz WINDOW_UPDATE ile geri
-        # verilmemiş bayt (bağlantı düzeyi) ve eşikler (bkz. h2_wu_thresholds).
-        self._conn_unacked = 0
-        self._wu_conn_threshold, self._wu_stream_threshold = h2_wu_thresholds(self._h2)
-
-    def _dbg(self, msg: str) -> None:
-        if self.debug:
-            print(f"[H2-DEBUG] {msg}")
-
-    # -- El sıkışma -----------------------------------------------------
-
-    def send_preface_and_settings(self) -> None:
-        """Preface + SETTINGS gönderir.
-
-        Gönderilen SETTINGS kümesi ve sırası, HTTP/2 parmak izinin (Akamai
-        "h2 fingerprint") ilk bileşenidir. ENABLE_PUSH=0 ayrıca gerekli:
-        bu istemci PUSH_PROMISE işlemiyor, açık bırakmak sunucunun bize
-        işleyemeyeceğimiz stream'ler açmasına yol açar.
-
-        İçerik profilden gelir (``fingerprint.PROFILES[ad]["h2"]``): SETTINGS
-        sırası/değerleri, bağlantı WINDOW_UPDATE'i ve PRIORITY frame'leri.
-        Büyük INITIAL_WINDOW_SIZE ilan etmek güvenlidir: alım tarafı her DATA
-        için hemen WINDOW_UPDATE döner, yani pencere hiç daralmaz.
-        """
-        self.sock.send_record(build_client_preface(self._h2), content_type=0x17)
-
-    def _send_goaway(self, error_code: int) -> None:
-        """En iyi çabayla GOAWAY gönderir (bağlantı zaten bozuksa hata yutulur)."""
-        payload = struct.pack("!II", 0, error_code)
-        try:
-            self.sock.send_record(HTTP2Frame(len(payload), FrameType.GOAWAY, 0, 0, payload).serialize())
-        except OSError as e:
-            self._dbg(f"GOAWAY gönderilemedi: {e}")
-
-    def _recv_record(self) -> tuple[bytes, int]:
-        """``sock.recv_record``; istek başına toplam süre sınırı (``deadline``,
-        ``time.perf_counter`` cinsinden; Session ayarlar) varsa soketin zaman
-        aşımı her okumadan önce kalan süreye kısaltılır. Gövde gönderilirken
-        akış kontrolü beklemesinde (``_send_wait``) temel süre ``write_timeout``'tur."""
-        dl = self.deadline
-        if self._send_wait:
-            base = self.write_timeout
-        elif dl is None:
-            rec0: tuple[bytes, int] = self.sock.recv_record(skip_post_handshake=True)
-            return rec0
-        else:
-            base = self.read_timeout
-        # Zaman aşımının nedeni süre KURULURKEN belirlenir (total kısalttı mı?); hata
-        # sonrası saati yeniden okumak kaba çözünürlüklü saatlerde yanlış nedene götürür.
-        by_total = False
-        if dl is not None:
-            left = dl - time.perf_counter()
-            if left <= 0:
-                raise total_timeout_error()
-            if base is None or left < base:
-                base, by_total = left, True
-        if base is not None or dl is not None:
-            raw = self.sock.raw_socket
-            if raw.gettimeout() != base:
-                raw.settimeout(base)
-        try:
-            rec: tuple[bytes, int] = self.sock.recv_record(skip_post_handshake=True)
-        except TimeoutError as e:
-            if is_attributed(e):
-                raise                  # ör. okuma sırasında yapılan gönderimin yazma hatası
-            if by_total:
-                raise total_timeout_error() from None
-            if self._send_wait:
-                raise write_timeout_error(
-                    self.write_timeout,
-                    "HTTP/2 akış kontrolü penceresi (WINDOW_UPDATE) gelmediğinden gövde") from None
-            raise
-        return rec
-
-    def _read_frame(self) -> HTTP2Frame:
-        # Gövde gönderirken pencere beklerken okunmuş ama işlenmemiş frame'ler
-        if self._pending_frames:
-            return self._pending_frames.pop(0)
-        while len(self._recv_buf) < HTTP2Frame.HEADER_SIZE:
-            msg, m_type = self._recv_record()
-            if m_type != 23:
-                continue
-            if not msg:
-                raise Http2ConnectionError("Bağlantı beklenmedik şekilde kapandı.")
-            self._recv_buf += msg
-
-        buf = self._recv_buf
-        length = (buf[0] << 16) | (buf[1] << 8) | buf[2]
-        total = HTTP2Frame.HEADER_SIZE + length
-        while len(buf) < total:
-            msg, m_type = self._recv_record()
-            if m_type != 23:
-                continue
-            if not msg:
-                raise Http2ConnectionError("Frame gövdesi okunurken bağlantı kapandı.")
-            buf += msg
-
-        # Başlık alanları doğrudan tampondan; yük TEK kopyayla (eskiden frame önce
-        # bytes'a, sonra parse() içinde yeniden dilimleniyordu).
-        ftype, flags = buf[3], buf[4]
-        stream_id = ((buf[5] << 24) | (buf[6] << 16) | (buf[7] << 8) | buf[8]) & 0x7FFFFFFF
-        with memoryview(buf) as mv:
-            payload = mv[HTTP2Frame.HEADER_SIZE:total].tobytes()
-        del buf[:total]
-        return HTTP2Frame(length, ftype, flags, stream_id, payload)
-
-    def _handle_settings(self, frame: HTTP2Frame) -> None:
-        if frame.flags & 0x1:          # ACK
-            return
-        payload = frame.payload
-        for i in range(0, len(payload) - 5, 6):
-            ident, value = struct.unpack("!HI", payload[i:i + 6])
-            if ident == 0x1:
-                # Sunucunun çözücü tablosu: kodlayıcı sınırı hemen uygular, size
-                # update'i sonraki HEADERS bloğunun başına yazar (RFC 7541 §4.2).
-                self._encoder.set_peer_table_size(value)
-            elif ident == 0x4:
-                self._peer_settings["initial_window_size"] = value
-            elif ident == 0x5:
-                self._peer_settings["max_frame_size"] = value
-        # ACK dön
-        ack = HTTP2Frame(0, FrameType.SETTINGS, 0x1, 0, b"")
-        self.sock.send_record(ack.serialize())
-
-    def _handle_window_update(self, frame: HTTP2Frame) -> None:
-        increment = struct.unpack("!I", frame.payload[:4])[0] & 0x7FFFFFFF
-        if frame.stream_id == 0:
-            self._conn_window_send += increment
-        else:
-            # Yalnızca bilinen (şu an açık) stream'ler: bitmiş bir stream için geç
-            # gelen WINDOW_UPDATE sözlüğe sonsuza dek kalacak bir girdi eklemesin.
-            if frame.stream_id in self._stream_windows:
-                self._stream_windows[frame.stream_id] += increment
-
-    # -- İstek gönderme ---------------------------------------------------
-
-    def _next_id(self) -> int:
-        sid = self._next_stream_id
-        self._next_stream_id += 2
-        # İstekler bağlantı kilidi altında ardışık işlenir; önceki stream'ler
-        # bitmiştir. Temizlenmezse uzun ömürlü bağlantıda istek başına bir
-        # girdi sızar (soak testinde ~70 bayt/istek).
-        self._stream_windows.clear()
-        self._stream_windows[sid] = self._peer_settings["initial_window_size"]
-        return sid
-
-    def _send_headers(self, stream_id: int, headers: list[tuple[str, str]], end_stream: bool) -> None:
-        # Bağlantı kilidi altında: bloklar telde gidecekleri sırayla kodlanır
-        # (HPACK dinamik tablosu sunucunun çözücüsüyle senkron kalır).
-        block = self._encoder.encode(headers)
-        max_frame = self._peer_settings.get("max_frame_size", 16384)
-        prio = h2_headers_priority_field(self._h2)
-        first = True
-        offset = 0
-        while offset < len(block) or first:
-            # İlk HEADERS'ta PRIORITY alanı (5 bayt) frame yükünün parçasıdır.
-            room = max_frame - (len(prio) if first else 0)
-            chunk = block[offset: offset + room]
-            offset += len(chunk)
-            is_last = offset >= len(block)
-            flags = 0
-            if end_stream and is_last:
-                flags |= FrameFlags.END_STREAM
-            if is_last:
-                flags |= FrameFlags.END_HEADERS
-            if first and prio:
-                flags |= FrameFlags.PRIORITY
-            ftype = FrameType.HEADERS if first else FrameType.CONTINUATION
-            payload = (prio + chunk) if first else chunk
-            frame = HTTP2Frame(len(payload), ftype, flags, stream_id, payload)
-            self.sock.send_record(frame.serialize())
-            first = False
-            if not block:
-                break
-
-    def _on_goaway(self, frame: "HTTP2Frame", stream_id: int) -> None:
-        """GOAWAY'i işler (RFC 9113 §6.8).
-
-        last_stream_id >= stream_id ise sunucu bu stream'i işleyecek: yanıtı
-        okumaya devam edilir, bağlantı yalnızca yeniden kullanılmaz (sunucu
-        bakım/boşta kapatma için error_code=NO_ERROR ile gönderir). Aksi halde
-        istek işlenmedi -> Http2RefusedError (güvenle yeniden denenebilir).
-        """
-        p = frame.payload
-        if len(p) < 8:
-            raise Http2ConnectionError(f"Bozuk GOAWAY frame'i: {p!r}")
-        last_sid = struct.unpack("!I", p[:4])[0] & 0x7FFFFFFF
-        err = struct.unpack("!I", p[4:8])[0]
-        if self.goaway is None or last_sid < self.goaway[0]:
-            self.goaway = (last_sid, err)
-        if stream_id > last_sid:
-            raise Http2RefusedError(
-                f"Sunucu GOAWAY ile bağlantıyı kapatıyor (last_stream_id={last_sid}, "
-                f"error_code={err}); stream {stream_id} işlenmedi."
-            )
-        self._dbg(f"GOAWAY (last_stream_id={last_sid}, error={err}); stream {stream_id} tamamlanacak")
-
-    def _await_window(self, stream_id: int, needed: int) -> None:
-        """Gönderim penceresi açılana kadar sunucudan frame okur.
-
-        Akış kontrolü YOK SAYILAMAZ: başlangıç penceresi 65535 byte'tır ve
-        bundan büyük bir gövdeyi tek seferde göndermek sunucudan
-        FLOW_CONTROL_ERROR / GOAWAY almakla sonuçlanır.
-        """
-        if min(self._conn_window_send, self._stream_windows.get(stream_id, 0)) >= needed:
-            return
-        # Bekleme bir GÖNDERİM aşamasıdır: süre ``write_timeout`` (+ kalan total). Okuma
-        # süresi (soketin önceki zaman aşımı) bekleme bitince geri yüklenir.
-        timed = self.write_timeout is not None or self.deadline is not None
-        prev = self.sock.raw_socket.gettimeout() if timed else None
-        self._send_wait = True
-        try:
-            while min(self._conn_window_send, self._stream_windows.get(stream_id, 0)) < needed:
-                frame = self._read_frame()
-                if frame.type == FrameType.WINDOW_UPDATE:
-                    self._handle_window_update(frame)
-                elif frame.type == FrameType.SETTINGS:
-                    self._handle_settings(frame)
-                elif frame.type == FrameType.PING and not (frame.flags & 0x1):
-                    pong = HTTP2Frame(len(frame.payload), FrameType.PING, 0x1, 0, frame.payload)
-                    self.sock.send_record(pong.serialize())
-                elif frame.type == FrameType.GOAWAY:
-                    self._on_goaway(frame, stream_id)
-                elif frame.type == FrameType.RST_STREAM:
-                    raise Http2StreamError(f"Stream {frame.stream_id} gövde gönderilirken sıfırlandı.")
-                else:
-                    # Yanıt bizden önce gelmeye başlamış olabilir; sonra işlenmek
-                    # üzere sakla (yarı-kapalı stream'de bu tamamen geçerlidir).
-                    self._pending_frames.append(frame)
-        # Zaman aşımları nedeniyle birlikte yükselir: pencere beklemesi _recv_record'da,
-        # araya giren gönderimler (PONG, SETTINGS ACK) send_all'da total/write olarak işaretlenir.
-        finally:
-            self._send_wait = False
-            if timed:
-                try:
-                    if self.sock.raw_socket.gettimeout() != prev:
-                        self.sock.raw_socket.settimeout(prev)
-                except OSError:
-                    pass
-
-    def _send_data(self, stream_id: int, body: "bytes | Iterable[bytes]") -> None:
-        """Gövdeyi DATA frame'leriyle gönderir; END_STREAM SON frame'dedir.
-
-        ``body``: bayt ya da bayt parçaları üreten iterable (akış gövdesi; belleğe
-        alınmaz). Frame'ler ``max_frame_size``'ı ve bağlantı + stream gönderim pencerelerini
-        aşmaz (pencere kapalıysa WINDOW_UPDATE beklenir, bkz. :meth:`_await_window`). Son
-        frame'in hangisi olduğu ancak kaynak bitince bilindiğinden bir parça geride
-        tutulur. Her frame gönderimi soket sarmalayıcısının ``io``'suyla (``Timeout.write``,
-        kalan ``total``) sınırlıdır."""
-        parts: "Iterable[bytes]" = (body,) if isinstance(body, (bytes, bytearray, memoryview)) else body
-        pending: "Optional[memoryview]" = None
-        for chunk in parts:
-            if not chunk:
-                continue
-            max_frame = self._peer_settings.get("max_frame_size", 16384)
-            mv = memoryview(chunk)
-            for off in range(0, len(mv), max_frame):
-                if pending is not None:
-                    self._send_data_frame(stream_id, pending, end_stream=False)
-                pending = mv[off:off + max_frame]
-        self._send_data_frame(stream_id, pending if pending is not None else memoryview(b""),
-                              end_stream=True)
-
-    def _send_data_frame(self, stream_id: int, data: memoryview, end_stream: bool) -> None:
-        """En çok bir frame'lik veri; pencere yetmiyorsa pencereye sığan parçalara bölünür."""
-        off, n = 0, len(data)
-        while True:
-            take = n - off
-            if take:
-                self._await_window(stream_id, 1)
-                take = min(take, self._conn_window_send, self._stream_windows.get(stream_id, 0))
-            last = off + take >= n
-            flags = FrameFlags.END_STREAM if (end_stream and last) else 0
-            self.sock.send_record(_frame_bytes(FrameType.DATA, flags, stream_id,
-                                               data[off:off + take].tobytes()))
-            self._conn_window_send -= take
-            self._stream_windows[stream_id] -= take
-            off += take
-            if last:
-                return
-
-    def request_stream(
-        self,
-        method: str,
-        authority: str,
-        path: str,
-        headers: list[tuple[str, str]],
-        body: "bytes | Iterable[bytes]" = b"",
-        scheme: str = "https",
-    ) -> "H2ClientStream":
-        """İsteği gönderir, yanıt BAŞLIKLARI gelene kadar bekler ve gövdeyi isteğe
-        bağlı (parça parça) okuyan bir :class:`H2ClientStream` döner.
-
-        ``body`` bayt ya da bayt parçaları üreten iterable olabilir (akış gövdesi:
-        DATA frame'leriyle parça parça gönderilir, bkz. :meth:`_send_data`).
-
-        Bağlantı, akış bitene/``close()`` edilene kadar bu akışa aittir (kilit
-        tutulur): bu minimal istemcide aynı anda tek stream vardır. Geri basınç:
-        DATA frame'leri yalnızca tüketici ``read_chunk()`` çağırdıkça okunur ve
-        WINDOW_UPDATE o anda gönderilir; okunmayan veri sınırsız tamponlanmaz.
-        """
-        self._lock.acquire()
-        try:
-            if self.goaway is not None:
-                raise Http2RefusedError(
-                    f"Bağlantı GOAWAY almış (last_stream_id={self.goaway[0]}); yeni stream açılmaz.")
-            stream_id = self._next_id()
-            if self.debug:
-                self._dbg(f"--- REQUEST stream_id={stream_id} {method} {path} ---")
-
-            # Pseudo-header ve başlık SIRASI birer parmak izidir; profilden gelir
-            # (Chrome m,a,s,p; Firefox m,p,a,s; Safari m,s,a,p).
-            full_headers = h2_request_headers(self._h2, method, authority, scheme, path, headers)
-            if self.debug:
-                self._dbg(f"giden headers: {full_headers}")
-
-            in_memory = isinstance(body, (bytes, bytearray, memoryview))
-            self._send_headers(stream_id, full_headers, end_stream=in_memory and not body)
-            if not in_memory or body:
-                self._send_data(stream_id, body)
-
-            st = H2ClientStream(self, stream_id)
-            while not st.headers_done and not st.ended:
-                early = self._step(st)
-                if early:
-                    st._early += early
-            return st
-        except BaseException:
-            self._lock.release()
-            raise
-
-    def request(
-        self,
-        method: str,
-        authority: str,
-        path: str,
-        headers: list[tuple[str, str]],
-        body: "bytes | Iterable[bytes]" = b"",
-        scheme: str = "https",
-    ) -> tuple[int, list[tuple[str, str]], bytes]:
-        """
-        Tek bir HTTP/2 isteği gönderir ve tam yanıtı bekler.
-        Döner: (status_code, header_listesi, body_bytes)
-        Aynı bağlantı üzerinde ardışık çağrılabilir (her çağrı yeni stream_id alır).
-        """
-        st = self.request_stream(method, authority, path, headers, body, scheme)
-        parts: list[bytes] = []
-        try:
-            while True:
-                c = st.read_chunk()
-                if not c:
-                    break
-                parts.append(c)
-        except BaseException:
-            st._release()
-            raise
-        # Tek kopya (bytearray'e ekleyip sonra bytes() almak büyümeler + bir kopya daha).
-        return st.status, st.headers, b"".join(parts)
-
-    _ERR_NAMES = {
-        0: "NO_ERROR", 1: "PROTOCOL_ERROR", 2: "INTERNAL_ERROR",
-        3: "FLOW_CONTROL_ERROR", 4: "SETTINGS_TIMEOUT", 5: "STREAM_CLOSED",
-        6: "FRAME_SIZE_ERROR", 7: "REFUSED_STREAM", 8: "CANCEL",
-        9: "COMPRESSION_ERROR", 10: "CONNECT_ERROR", 11: "ENHANCE_YOUR_CALM",
-        12: "INADEQUATE_SECURITY", 13: "HTTP_1_1_REQUIRED",
-    }
-
-    def _credit(self, st: "Optional[H2ClientStream]", n: int, end_stream: bool) -> None:
-        """Tüketilen ``n`` baytlık DATA için kredi; eşiğe ulaşınca WINDOW_UPDATE.
-
-        Bağlantı kredisi stream bittiğinde de tamamen geri verilir (pencere sızmaz).
-        ``st`` None ise (yabancı/iptal edilmiş stream) yalnızca bağlantı kredisi."""
-        self._conn_unacked += n
-        out = b""
-        if self._conn_unacked >= self._wu_conn_threshold or (end_stream and self._conn_unacked):
-            out = _window_update_frame(0, self._conn_unacked)
-            self._conn_unacked = 0
-        if st is not None:
-            st._unacked += n
-            # Toplama modunda END_STREAM'den sonra stream kredisi anlamsız: gönderme.
-            if st._unacked >= self._wu_stream_threshold and not (
-                    end_stream and self._wu_stream_threshold > 1):
-                out += _window_update_frame(st.stream_id, st._unacked)
-                st._unacked = 0
-        if out:
-            self.sock.send_record(out)
-
-    def _foreign_frame(self, frame: HTTP2Frame) -> None:
-        """Bizim stream'imize ait olmayan frame (ör. CANCEL ile bırakılan eski stream).
-
-        HPACK durumu bağlantı genelinde olduğundan başlık blokları yine de
-        decode edilir; DATA'nın bağlantı penceresi geri açılır (yoksa her iptal
-        bağlantı penceresini kalıcı daraltırdı)."""
-        if frame.type in (FrameType.HEADERS, FrameType.CONTINUATION):
-            if frame.type == FrameType.HEADERS:
-                self._foreign_hblock = bytearray(_strip_headers_frame_fields(frame))
-            else:
-                self._foreign_hblock += frame.payload
-            if frame.end_headers:
-                blk, self._foreign_hblock = bytes(self._foreign_hblock), bytearray()
-                try:
-                    self._decoder.decode(blk)
-                except HpackDecodingError as e:
-                    self._send_goaway(HpackDecodingError.error_code)
-                    raise Http2ConnectionError(f"COMPRESSION_ERROR: {e}") from e
-        elif frame.type == FrameType.DATA and frame.payload:
-            self._credit(None, len(frame.payload), end_stream=False)
-
-    def _step(self, st: "H2ClientStream") -> bytes:
-        """Bir frame okur/işler; DATA ise (padding'siz) gövde baytlarını döner."""
-        frame = self._read_frame()
-        if self.debug:      # f-string/repr her frame'de boşuna değerlendirilmesin
-            self._dbg(f"gelen frame: {frame!r}")
-        stream_id = st.stream_id
-
-        if frame.type == FrameType.PUSH_PROMISE:
-            # ENABLE_PUSH=0 ilan ettik: PUSH_PROMISE bağlantı hatasıdır
-            # (RFC 9113 §6.6, §8.4). Başlık bloğu decode edilmeden yutulsaydı
-            # HPACK dinamik tablosu sunucuyla senkronunu yitirirdi.
-            self._send_goaway(1)
-            raise Http2ConnectionError("PROTOCOL_ERROR: ENABLE_PUSH=0 iken PUSH_PROMISE alındı")
-
-        if frame.stream_id != 0 and frame.stream_id != stream_id:
-            if self.debug:
-                self._dbg(f"  -> beklenmeyen stream_id, yutuluyor (bizim stream={stream_id})")
-            self._foreign_frame(frame)
-            return b""
-
-        if frame.type == FrameType.SETTINGS:
-            self._handle_settings(frame)
-        elif frame.type == FrameType.WINDOW_UPDATE:
-            self._handle_window_update(frame)
-        elif frame.type == FrameType.PING:
-            if not (frame.flags & 0x1):
-                pong = HTTP2Frame(len(frame.payload), FrameType.PING, 0x1, 0, frame.payload)
-                self.sock.send_record(pong.serialize())
-        elif frame.type == FrameType.GOAWAY:
-            self._on_goaway(frame, stream_id)
-        elif frame.type == FrameType.RST_STREAM:
-            err_code = struct.unpack("!I", frame.payload[:4])[0] if len(frame.payload) >= 4 else -1
-            err_name = self._ERR_NAMES.get(err_code, f"UNKNOWN({err_code})")
-            raise Http2StreamError(
-                f"Stream {stream_id} sıfırlandı (RST_STREAM), error_code={err_code} [{err_name}]."
-            )
-        elif frame.type in (FrameType.HEADERS, FrameType.CONTINUATION):
-            # HEADERS frame'i PADDED (0x8) ve/veya PRIORITY (0x20) flag'leri
-            # taşıyabilir; bu alanlar AYIKLANMADAN HPACK'e verilirse header bloğu
-            # bozulur (Cloudflare/Google kullanır). CONTINUATION'da yoktur.
-            if frame.type == FrameType.HEADERS:
-                st._hblock += _strip_headers_frame_fields(frame)
-            else:
-                st._hblock += frame.payload
-            if len(st._hblock) > HPACK_MAX_HEADER_LIST_SIZE:
-                self._send_goaway(0xB)  # ENHANCE_YOUR_CALM
-                raise Http2ConnectionError(
-                    "Sıkıştırılmış header bloğu sınırı aşıldı (HEADERS/CONTINUATION seli)."
-                )
-            if frame.end_headers:
-                try:
-                    decoded = self._decoder.decode(bytes(st._hblock))
-                except HpackDecodingError as e:
-                    self._send_goaway(HpackDecodingError.error_code)
-                    raise Http2ConnectionError(f"COMPRESSION_ERROR: {e}") from e
-                # HPACK durumu bağlantı genelinde: her blok TAM BİR KEZ decode
-                # edilmeli ve tampon sıfırlanmalı (1xx ara yanıtlar, trailer'lar).
-                st._hblock = bytearray()
-                block_status = 0
-                block_headers = []
-                for k, v in decoded:
-                    if k == ":status":
-                        block_status = int(v)
-                    else:
-                        block_headers.append((k, v))
-                if 100 <= block_status < 200:
-                    self._dbg(f"  -> ara yanıt {block_status}, yok sayılıyor")
-                elif st.headers_done:
-                    st.headers.extend(block_headers)      # trailer
-                else:
-                    st.headers_done = True
-                    st.status = block_status
-                    st.headers.extend(block_headers)
-            if frame.type == FrameType.HEADERS and frame.end_stream:
-                st.ended = True
-                if self._conn_unacked:       # trailer ile biten akış: bağlantı kredisini geri ver
-                    self._credit(None, 0, end_stream=True)
-        elif frame.type == FrameType.DATA:
-            # DATA da PADDED olabilir; pencere HAM uzunluk (padding dahil) üzerinden açılır.
-            raw_len = len(frame.payload)
-            data = _strip_data_frame_padding(frame)
-            if frame.end_stream:
-                st.ended = True
-            if raw_len > 0:
-                # Tüketici bu veriyi isteyince (frame ancak o zaman okunur) pencere açılır.
-                self._credit(st, raw_len, frame.end_stream)
-            elif frame.end_stream and self._conn_unacked:
-                self._credit(None, 0, end_stream=True)
-            return data
-        # PRIORITY ve bilinmeyen frame türleri yok sayılır (RFC 9113 §4.1)
-        return b""
-
-
-class H2ClientStream:
-    """:meth:`Http2Connection.request_stream` dönüşü: yanıt başlıkları hazır,
-    gövde ``read_chunk()`` ile parça parça okunur (``b""`` = akış bitti).
-
-    Akış bitince (ya da ``close()``/hata) bağlantı kilidi serbest kalır.
-    ``close()`` bitmemiş akışı RST_STREAM(CANCEL) ile iptal eder; bağlantı yaşar.
-    """
-
-    def __init__(self, conn: Http2Connection, stream_id: int):
-        self._conn = conn
-        self.stream_id = stream_id
-        self.status = 0
-        self.headers: list[tuple[str, str]] = []
-        self.headers_done = False
-        self.ended = False
-        self.cancelled = False
-        self.broken = False           # g/ç hatası: bağlantı yeniden kullanılmamalı
-        self._hblock = bytearray()
-        self._early = bytearray()
-        self._released = False
-        self._unacked = 0             # tüketilmiş, WINDOW_UPDATE ile geri verilmemiş bayt
-
-    def _release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._conn._lock.release()
-
-    def read_chunk(self) -> bytes:
-        if self._early:
-            data, self._early = bytes(self._early), bytearray()
-            return data
-        try:
-            while not self.ended:
-                data = self._conn._step(self)
-                if data:
-                    return data
-        except BaseException:
-            self.broken = True
-            self._release()
-            raise
-        self._release()
-        return b""
-
-    def close(self) -> None:
-        """Bitmediyse stream'i iptal eder (CANCEL) ve bağlantıyı serbest bırakır."""
-        if self._released:
-            return
-        if not self.ended:
-            try:
-                self._conn.sock.send_record(HTTP2Frame(
-                    4, FrameType.RST_STREAM, 0, self.stream_id, struct.pack("!I", 8)).serialize())
-                self.cancelled = True
-            except OSError:
-                self.broken = True
-        self._release()
 
 
 class HTTP2Detector:
@@ -1920,7 +1407,6 @@ class HTTP2Detector:
                                      
                                                                                
 
-import base64, hashlib, os as _os
 
 class _PlainSocketAdapter:
     """
@@ -1947,133 +1433,19 @@ class _PlainSocketAdapter:
         return chunk, 23                                        
 
 
-class WebSocketFrame:
-    """RFC 6455 WebSocket frame."""
-    OP_CONTINUATION = 0x0
-    OP_TEXT         = 0x1
-    OP_BINARY       = 0x2
-    OP_CLOSE        = 0x8
-    OP_PING         = 0x9
-    OP_PONG         = 0xA
-
-    def __init__(self, opcode: int, payload: bytes, fin: bool = True, mask: bool = True):
-        self.opcode  = opcode
-        self.payload = payload
-        self.fin     = fin
-        self.mask    = mask
-
-    def serialize(self) -> bytes:
-        """Frame'i wire bytes'a çevir (client→server: maskelenmiş)."""
-        b0 = (0x80 if self.fin else 0) | (self.opcode & 0x0F)
-        pl = self.payload
-        n  = len(pl)
-
-        if self.mask:
-            masking_key = _os.urandom(4)
-            masked      = bytes(b ^ masking_key[i % 4] for i, b in enumerate(pl))
-        else:
-            masking_key = b""
-            masked      = pl
-
-        mask_bit = 0x80 if self.mask else 0
-
-        if n < 126:
-            header = bytes([b0, mask_bit | n])
-        elif n < 65536:
-            header = bytes([b0, mask_bit | 126]) + struct.pack("!H", n)
-        else:
-            header = bytes([b0, mask_bit | 127]) + struct.pack("!Q", n)
-
-        return header + masking_key + masked
-
-    @classmethod
-    def parse(cls, data: bytes) -> tuple[Optional["WebSocketFrame"], int]:
-        """
-        Wire bytes'tan frame parse et.
-        Döner: (frame, consumed_bytes) veya (None, 0) yetersiz veri ise
-        """
-        if len(data) < 2:
-            return None, 0
-
-        b0     = data[0]; b1 = data[1]
-        fin    = bool(b0 & 0x80)
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        pl_len = b1 & 0x7F
-        pos    = 2
-
-        if pl_len == 126:
-            if len(data) < pos + 2: return None, 0
-            pl_len = struct.unpack("!H", data[pos:pos+2])[0]; pos += 2
-        elif pl_len == 127:
-            if len(data) < pos + 8: return None, 0
-            pl_len = struct.unpack("!Q", data[pos:pos+8])[0]; pos += 8
-
-        if masked:
-            if len(data) < pos + 4: return None, 0
-            mk  = data[pos:pos+4]; pos += 4
-        else:
-            mk  = b""
-
-        if len(data) < pos + pl_len:
-            return None, 0
-
-        payload = bytes(data[pos:pos + pl_len])
-        if masked:
-            payload = bytes(b ^ mk[i % 4] for i, b in enumerate(payload))
-
-        return cls(opcode, payload, fin=fin, mask=False), pos + pl_len
-
-
-def _validate_ws_handshake_response(head: bytes, expected_accept: str) -> None:
-    """RFC 6455 §4.1 — sunucunun Upgrade yanıtını doğrular.
-
-    head: status satırı + header'lar (\r\n\r\n hariç). Status kodu TAM
-    OLARAK 101 olmalı; Upgrade: websocket, Connection: upgrade ve doğru
-    Sec-WebSocket-Accept zorunludur. Aksi hâlde ConnectionError.
-    """
-    lines = head.split(b"\r\n")
-    status_line = lines[0].decode("latin-1", errors="replace")
-    parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
-        raise ConnectionError(f"WebSocket Upgrade yanıtı geçersiz status satırı: {status_line[:100]!r}")
-    if int(parts[1]) != 101:
-        raise ConnectionError(
-            f"WebSocket Upgrade başarısız: sunucu {parts[1]} döndü (101 bekleniyordu): "
-            f"{status_line[:100]!r}"
-        )
-    hdrs: dict[str, list[str]] = {}
-    for line in lines[1:]:
-        if b":" not in line:
-            continue
-        k, _, v = line.partition(b":")
-        hdrs.setdefault(k.strip().lower().decode("latin-1"), []).append(
-            v.strip().decode("latin-1")
-        )
-    if [v.lower() for v in hdrs.get("upgrade", [])] != ["websocket"]:
-        raise ConnectionError("WebSocket Upgrade yanıtında 'Upgrade: websocket' yok.")
-    conn_tokens = {t.strip().lower() for v in hdrs.get("connection", []) for t in v.split(",")}
-    if "upgrade" not in conn_tokens:
-        raise ConnectionError("WebSocket Upgrade yanıtında 'Connection: Upgrade' yok.")
-    accepts = hdrs.get("sec-websocket-accept", [])
-    if not accepts:
-        raise ConnectionError("WebSocket Upgrade yanıtında Sec-WebSocket-Accept yok — reddedildi.")
-    if len(accepts) != 1 or accepts[0] != expected_accept:
-        raise ConnectionError("WebSocket Accept anahtarı hatalı — MITM şüphesi!")
-
-
 class WebSocketConnection:
     """
     HTTP Upgrade → WebSocket bağlantısı.
-    Senkron mesaj gönderme/alma desteği.
+    Senkron mesaj gönderme/alma desteği. Protokol kuralları (parçalı mesajlar, sıkıştırma,
+    kapanış) :class:`~fasthttpc.protocol.websocket.WebSocketCore` içindedir.
     """
-    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    GUID = GUID
 
-    def __init__(self, conn, url: str, wire=None, session=None):
+    def __init__(self, conn, url: str, wire=None, session=None, core: "WebSocketCore | None" = None):
         self._conn    = conn
         self._url     = url
-        self._buf     = bytearray()
-        self._closed  = False
+        self._core    = core if core is not None else WebSocketCore()
+        self._released = False
         self._session = session
         # wire: send_record/recv_record arayüzüne sahip nesne (EncryptedSocket
         # ya da _PlainSocketAdapter). Geriye dönük uyumluluk için verilmezse
@@ -2081,7 +1453,8 @@ class WebSocketConnection:
         self._wire    = wire if wire is not None else conn.socket
 
     @classmethod
-    def handshake(cls, session, url: str) -> "WebSocketConnection":
+    def handshake(cls, session, url: str, compression: bool = True,
+                  max_size: "int | None" = DEFAULT_MAX_MESSAGE) -> "WebSocketConnection":
         """
         HTTP Upgrade handshake gerçekleştirir, WebSocketConnection döner.
         Hem 'wss://' (TLS üzerinden, fingerprint taklidiyle) hem 'ws://'
@@ -2091,11 +1464,6 @@ class WebSocketConnection:
         u = FURL(url) if isinstance(url, str) else url
         use_tls = u.scheme in ("wss", "https")
 
-        key      = base64.b64encode(_os.urandom(16)).decode()
-        expected = base64.b64encode(
-            hashlib.sha1((key + cls.GUID).encode()).digest()
-        ).decode()
-
         # session.timeout bir Timeout nesnesidir; settimeout() float/None ister.
         # Bağlantı/TLS el sıkışması pool'un connect zaman aşımıyla yapılır,
         # sonrasındaki okumalar (Upgrade yanıtı + frame'ler) read zaman aşımıyla.
@@ -2103,22 +1471,36 @@ class WebSocketConnection:
         read_timeout = getattr(tmo, "read_timeout", tmo)
         write_timeout = getattr(tmo, "write_timeout", read_timeout)
 
-        conn = session.pool.acquire(u)
+        ech = getattr(session, "_ech", None)
+        if ech is not None:
+            ech.check_scheme("wss" if use_tls else "ws", u.host)
+
+        connecting = True
+        try:
+            conn = session.pool.acquire(u)
+        except Exception as e:
+            raise_translated(e, connecting)
         try:
             if use_tls:
-                if not conn.tls_established:
-                    from ..security.tls_adapter import TLSAdapter
+                if not conn.tls_established and ech is not None:
+                    conn.socket = session._open_tls(conn, u.host, u.port, alpn=["http/1.1"])
+                    conn.tls_established = True
+                elif not conn.tls_established:
+                    if session.impersonate is None:
+                        from ..security.openssl import negotiate
+                    else:
+                        from ..security.tls_adapter import TLSAdapter
+                        negotiate = TLSAdapter.negotiate
                     # Profilin ALPN'i "h2, http/1.1"; sunucu h2 seçerse HTTP/1.1
                     # Upgrade yapılamaz — async yol gibi yalnızca http/1.1 öneriyoruz.
-                    conn.socket = TLSAdapter.negotiate(conn.socket, u.host, session.impersonate,
-                                                      alpn=["http/1.1"],
-                                                      **_tls_kw(session, u.port))
+                    conn.socket = negotiate(conn.socket, u.host, session.impersonate,
+                                            alpn=["http/1.1"], **_tls_kw(session, u.port))
                     conn.tls_established = True
                 alpn = (getattr(conn.socket, "state", None) or {}).get("alpn", "")
                 if alpn not in ("", "http/1.1") or getattr(conn, "h2_conn", None) is not None:
-                    raise ConnectionError(
-                        f"WebSocket için sunucu ALPN {alpn!r} seçti; yalnızca 'http/1.1' "
-                        "önerilmişti (WebSocket Upgrade HTTP/2 üzerinden yapılamaz)."
+                    raise ProtocolError(
+                        f"Server selected ALPN {alpn!r} for a WebSocket; only 'http/1.1' "
+                        "was offered (WebSocket Upgrade is not possible over HTTP/2)."
                     )
                 conn.socket.raw_socket.settimeout(read_timeout)
                 wire = conn.socket
@@ -2129,94 +1511,107 @@ class WebSocketConnection:
                 # ki WebSocketFrame gönderim/alım kodu değişmeden çalışsın.
                 conn.socket.settimeout(read_timeout)
                 wire = _PlainSocketAdapter(conn.socket)
+            connecting = False
             # Gönderimler (Upgrade isteği, frame'ler) Timeout.write ile sınırlı.
             wire.io = IOTimeouts(read_timeout, write_timeout)
 
-            default_port = 443 if use_tls else 80
-            host = f"[{u.host}]" if ":" in u.host else u.host
-            hostport = host if u.port == default_port else f"{host}:{u.port}"
-            req = (
-                f"GET {u.raw_path.decode()} HTTP/1.1\r\n"
-                f"Host: {hostport}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            )
-            wire.send_record(req.encode("latin-1"))
+            req, expected = handshake_request(u.host, u.port, 443 if use_tls else 80,
+                                              u.raw_path.decode(), compression)
+            wire.send_record(req)
 
             # Yanıt başlığını oku (101'den hemen sonra gelen frame'ler kaybolmasın).
             resp_raw = b""
             while b"\r\n\r\n" not in resp_raw:
                 msg, mt = wire.recv_record(skip_post_handshake=True)
                 if not msg:
-                    raise ConnectionError(
-                        f"WebSocket Upgrade yanıtı tamamlanmadan bağlantı kapandı: {resp_raw[:200]!r}"
+                    raise ProtocolError(
+                        f"Connection closed before the WebSocket Upgrade response was complete: {resp_raw[:200]!r}"
                     )
                 if mt == 23:
                     resp_raw += msg
                 if len(resp_raw) > 65536:
-                    raise ConnectionError("WebSocket Upgrade yanıt başlığı çok büyük.")
+                    raise ProtocolError("WebSocket Upgrade response headers are too large.")
 
             head, _, leftover = resp_raw.partition(b"\r\n\r\n")
-            _validate_ws_handshake_response(head, expected)
-        except BaseException:
+            core = WebSocketCore(_validate_ws_handshake_response(head, expected, compression), max_size)
+        except BaseException as e:
             # Handshake başarısız olduysa (KeyboardInterrupt dahil) bağlantıyı havuzda kilitli/yarım
             # bırakmamak için kapatıp semaphore'u serbest bırakıyoruz.
             conn.close()
             session.pool.release(conn)
-            raise
+            raise_translated(e, connecting)
 
-        ws = cls(conn, url, wire, session=session)
-        ws._buf += leftover
+        ws = cls(conn, url, wire, session=session, core=core)
+        core.feed(leftover)
         return ws
 
+    def _send(self, data: bytes) -> None:
+        try:
+            self._wire.send_record(data)
+        except OSError as e:
+            raise_translated(e)
+
+    def _flush(self) -> None:
+        """Çekirdeğin ürettiği yanıtlar (pong, kapanış). Karşı taraf kapatmış olabilir."""
+        core = self._core
+        if core.outgoing:
+            data, core.outgoing = bytes(core.outgoing), bytearray()
+            try:
+                self._wire.send_record(data)
+            except OSError as e:
+                if not core.closed:
+                    raise_translated(e)
+                logger.debug("Could not send the WebSocket CLOSE frame: %s", e)
+
     def send_text(self, text: str) -> None:
-        frame = WebSocketFrame(WebSocketFrame.OP_TEXT, text.encode("utf-8"))
-        self._wire.send_record(frame.serialize())
+        self._send(self._core.send(WebSocketFrame.OP_TEXT, text.encode("utf-8")))
 
     def send_binary(self, data: bytes) -> None:
-        frame = WebSocketFrame(WebSocketFrame.OP_BINARY, data)
-        self._wire.send_record(frame.serialize())
+        self._send(self._core.send(WebSocketFrame.OP_BINARY, bytes(data)))
 
     def recv(self) -> tuple[int, bytes]:
-        """Tek frame oku. Döner: (opcode, payload)"""
+        """Sıradaki TAM mesaj (parçaları birleştirilmiş, sıkıştırması açılmış): ``(opcode, payload)``.
+        Bağlantı kapandıysa ``(OP_CLOSE, kapanış yükü ya da b"")``."""
+        core = self._core
         while True:
-            frame, consumed = WebSocketFrame.parse(self._buf)
-            if frame:
-                del self._buf[:consumed]
-                if frame.opcode == WebSocketFrame.OP_PING:
-                    pong = WebSocketFrame(WebSocketFrame.OP_PONG, frame.payload)
-                    self._wire.send_record(pong.serialize())
-                    continue
-                return frame.opcode, frame.payload
-
-            msg, mt = self._wire.recv_record(skip_post_handshake=True)
-            if mt == 23:
-                self._buf += msg
-            elif not msg:
-                self._closed = True
-                return WebSocketFrame.OP_CLOSE, b""
+            self._flush()
+            got = core.next_message()
+            if got is not None:
+                return got
+            try:
+                msg, mt = self._wire.recv_record(skip_post_handshake=True)
+            except OSError as e:
+                raise_translated(e)
+            if mt == 23 and msg:
+                core.feed(msg)
+            elif not msg or (mt == 21 and msg[1:2] == b"\x00"):      # TCP EOF / TLS close_notify
+                core.eof()
+            elif mt == 21:
+                raise TLSError(f"Encrypted TLS alert from the server: {describe_alert(bytes(msg))}")
 
     def recv_text(self) -> str:
-        _, payload = self.recv()
-        return payload.decode("utf-8", errors="replace")
+        """Sıradaki mesajın metni (kapanışta ``""``)."""
+        op, payload = self.recv()
+        return "" if op == WebSocketFrame.OP_CLOSE else payload.decode("utf-8", errors="replace")
 
     def close(self) -> None:
-        if not self._closed:
-            frame = WebSocketFrame(WebSocketFrame.OP_CLOSE, struct.pack("!H", 1000))
-            try:
-                self._wire.send_record(frame.serialize())
-            except OSError as e:  # ConnectionError dahil — karşı taraf zaten kapatmış olabilir
-                logger.debug("WebSocket CLOSE frame'i gönderilemedi: %s", e)
-            self._closed = True
-        # WebSocket bağlantısı artık HTTP keep-alive için yeniden kullanılamaz
-        # (protokol Upgrade edildi) — soketi kapatıp havuzdaki semaphore'u
-        # serbest bırakıyoruz. release() olmadan bu bağlantı slotu kalıcı
-        # sızar (daha önce HTTP/2 tarafında düzelttiğimiz sorunla aynı kalıp).
-        self._conn.close()
-        if self._session is not None:
-            self._session.pool.release(self._conn)
+        if self._released:
+            return
+        self._released = True
+        core = self._core
+        if not core.closed:
+            core.outgoing += core.close(CLOSE_NORMAL)
+            core.closed = True
+        try:
+            self._flush()
+        finally:
+            # WebSocket bağlantısı artık HTTP keep-alive için yeniden kullanılamaz
+            # (protokol Upgrade edildi) — soketi kapatıp havuzdaki semaphore'u
+            # serbest bırakıyoruz. release() olmadan bu bağlantı slotu kalıcı
+            # sızar (daha önce HTTP/2 tarafında düzelttiğimiz sorunla aynı kalıp).
+            self._conn.close()
+            if self._session is not None:
+                self._session.pool.release(self._conn)
 
     def __enter__(self): return self
     def __exit__(self, *a): self.close()
@@ -2276,3 +1671,11 @@ def iter_content(
     """
     with session.request(method, url, stream=True, **kwargs) as r:
         yield from r.iter_bytes(chunk_size)
+
+
+def __getattr__(name: str) -> object:
+    """0.8'e kadar bu modülde olan adlar (bağlantı sınıfı artık ``protocol/sync_h2.py``'de)."""
+    if name in ("Http2Connection", "H2ClientStream"):
+        from . import sync_h2
+        return getattr(sync_h2, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

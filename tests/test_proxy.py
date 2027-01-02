@@ -147,7 +147,7 @@ def test_parse_proxy_url():
     assert parse_proxy_url("socks5://h").port == 1080
     assert "p:ss" not in repr(p)
     with pytest.raises(ValueError):
-        parse_proxy_url("https://h:1")
+        parse_proxy_url("socks4://h:1")
     with pytest.raises(ValueError):
         parse_proxy_url("ftp://h:1")
 
@@ -219,7 +219,7 @@ def test_socks5_userpass_ok_and_bad():
     connect_via_proxy(ProxyConfig("socks5", "127.0.0.1", px.port, "u", "p"), "example.com", 443,
                       timeout=5).close()
     px2 = FakeProxy("socks5", auth="u:p")
-    with pytest.raises(ProxyError, match="kimlik"):
+    with pytest.raises(ProxyError, match="authentication"):
         connect_via_proxy(ProxyConfig("socks5", "127.0.0.1", px2.port, "u", "yanlis"),
                           "example.com", 443, timeout=5)
     px3 = FakeProxy("socks5", auth="u:p")
@@ -230,7 +230,7 @@ def test_socks5_userpass_ok_and_bad():
 
 def test_socks5_connect_failure_reply():
     px = FakeProxy("socks5", reply=5)
-    with pytest.raises(ProxyError, match="reddedildi"):
+    with pytest.raises(ProxyError, match="refused"):
         connect_via_proxy(ProxyConfig("socks5", "127.0.0.1", px.port), "example.com", 443,
                           timeout=5)
 
@@ -307,7 +307,7 @@ def test_async_proxy_connect_zaman_asimi_proxyerror(monkeypatch):
     monkeypatch.setattr(B, "open_connection", asili)
 
     async def main():
-        with pytest.raises(ProxyError, match="bağlanılamadı"):
+        with pytest.raises(ProxyError, match="Could not connect"):
             await async_connect_via_proxy(ProxyConfig("http", "127.0.0.1", 9), "example.com", 443,
                                           timeout=0.2)
     asyncio.run(main())
@@ -332,7 +332,7 @@ def test_async_session_proxy_connect_zaman_asimi_proxyerror(monkeypatch, url):
     async def main():
         a = AsyncSession(timeout=0.2, proxy="http://127.0.0.1:9")
         try:
-            with pytest.raises(ProxyError, match="bağlanılamadı"):
+            with pytest.raises(ProxyError, match="Could not connect"):
                 await a.get(url)
         finally:
             await a.close()

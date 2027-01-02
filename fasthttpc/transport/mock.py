@@ -64,7 +64,7 @@ class MockTransport(BaseTransport):
     def _finish(self, request: Request, resp: Response) -> Response:
         if not isinstance(resp, Response):
             raise TypeError(
-                f"MockTransport handler'ı Response döndürmeli, {type(resp).__name__} döndü."
+                f"The MockTransport handler must return a Response, got {type(resp).__name__}."
             )
         resp.request = request
         return resp
@@ -77,7 +77,7 @@ class MockTransport(BaseTransport):
             close = getattr(resp, "close", None)
             if close:
                 close()
-            raise TypeError("Async handler yalnızca AsyncSession ile kullanılabilir.")
+            raise TypeError("An async handler works only with AsyncSession.")
         return self._finish(request, resp)
 
     async def handle_async_request(self, request: Request) -> Response:

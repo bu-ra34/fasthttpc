@@ -8,30 +8,51 @@ and the browser's HPACK encoding: Huffman, dynamic table, cookie splitting; see
 order**. The default is `"chrome_158"` for
 both `Session` and `AsyncSession`.
 
-| Profile | Browser (stable as of 2026-11-16) | Aliases |
+| Profile | Browser | Aliases |
 |---|---|---|
 | `chrome_158` | Chrome 158 (Windows) | `chrome` |
+| `chrome_158_android` | Chrome 158 (Android phone) | `chrome_android` |
+| `edge_159` | Microsoft Edge 159 (Windows) | `edge` |
 | `firefox_160` | Firefox 160 (Windows) | `firefox` |
 | `safari_27` | Safari 27.2 (macOS) | `safari`, `safari_27_2` |
+| `safari_27_ios` | Safari 27 (iPhone) | `safari_ios` |
 | `chrome_131` | Chrome 131 (kept for backward compatibility) | none |
 | `firefox_133` | Firefox 133 (kept for backward compatibility) | `firefox_120` |
 | `safari_18` | Safari 18.0 (kept for backward compatibility) | `safari_17` |
-| `default` | none (no browser impersonation; select it with `impersonate=None`) | none |
+| `default` | none (fasthttpc's own TLS stack with a plain ClientHello) | none |
 
 An unknown name raises `ValueError`; it never silently falls back to `default`.
 Up to 0.6.2 the `chrome`, `firefox` and `safari` aliases (and the `Session`
 default) pointed to `chrome_131`, `firefox_133` and `safari_18`; pass those names
 explicitly to keep the old fingerprints.
 
-There is no separate Edge profile. Edge 157 uses Chromium's network stack, so its
-TLS and HTTP/2 layers follow Chromium. Its User-Agent and `sec-ch-ua` brand differ.
-Edge uses its own root store, and we found no capture showing whether Edge sends
-the trust anchor IDs extension. To look like Edge, use `chrome_158` and override
-`User-Agent` and `sec-ch-ua`. The TLS match is then unverified.
+`impersonate=None` uses no profile: both clients then use the system's OpenSSL
+([details](usage.md#without-a-browser-fingerprint-impersonatenone)).
 
-`impersonate=None` behaves differently in the two clients: `Session` still uses
-fasthttpc's own TLS stack with the plain `default` profile (ALPN `http/1.1`),
-while `AsyncSession` uses Python's `ssl` module (HTTP/1.1 only, no `cert=`).
+## Is a profile out of date?
+
+Looking like an old browser stands out. Two checks help:
+
+```bash
+python -m fasthttpc profiles      # exit code 1 if a profile is behind, 2 if nothing could be checked
+```
+
+```python
+import fasthttpc
+
+for status in fasthttpc.check_profiles():
+    print(status)                 # chrome_158: OUTDATED, the current stable version is 160
+```
+
+They ask the vendors' own version lists (Google, Microsoft, Mozilla). Apple has no
+such list, so Safari is reported as unknown. This is the only code that contacts
+those servers, and it runs only when you call it. Separately, creating a session
+with a current profile that is more than 120 days old logs one warning. That check
+uses the date in the package and no network. The profiles kept for backward
+compatibility never warn.
+
+A newer version number does not by itself mean a different fingerprint. Often only
+the `User-Agent` and `sec-ch-ua` headers are behind.
 
 ```python
 from fasthttpc import Session, available_profiles, get_profile, ja3_for_profile
@@ -51,6 +72,11 @@ and `akamai_h2_string()` work the same way.
 | JA4 | `t13d1517h2_8daaf6152771_cb7bf5808d99` | `t13d1517h2_8daaf6152771_3cbfd9057e0d` | `t13d2013h2_a09f3c656075_7f0f34a4126d` |
 | Akamai HTTP/2 | `1:65536;2:0;4:6291456;6:262144\|15663105\|0\|m,a,s,p` | `1:65536;2:0;4:131072;5:16384\|12517377\|0\|m,p,a,s` | `2:0;3:100;4:2097152;9:1\|10420225\|0\|m,s,a,p` |
 | Extension order | permuted per connection (GREASE at both ends) | fixed | fixed |
+
+| | `edge_159` | `chrome_158_android` | `safari_27_ios` |
+|---|---|---|---|
+| JA4 | `t13d1516h2_8daaf6152771_806a8c22fdea` | as `chrome_158` | as `safari_27` |
+| Akamai HTTP/2 | as `chrome_158` | as `chrome_158` | as `safari_27` |
 
 The JA4 values assume `cryptography` with ML-KEM and ML-DSA (version 48 or newer).
 With an older version the values change; see the footnotes below.
@@ -111,14 +137,34 @@ curl-impersonate `safari270` and a real Safari 26.0.1 capture; webkit.org confir
 - HEADERS frames carry **no** PRIORITY flag.
 - `Accept-Encoding` adds zstd, and `Upgrade-Insecure-Requests` is no longer sent.
 
+**Edge 159** (`edge_159`, compared with `chrome_158`). Sources: a measurement of
+Edge 153 on Windows 11 published by Clearcote Labs (2026-09-25), and Scrapfly's
+public JA4 database, where the same JA4 is the entry for Edge on Windows with about
+10,000 observations. Microsoft's release notes give 2026-12-10 as the stable date of
+159. The one TLS difference is that Edge does **not** send `trust_anchors`. The
+`sec-ch-ua` value uses Chromium's algorithm with the brand `Microsoft Edge`; it was
+checked against real Edge 118, 119 and 120 captures. Over HTTP/3,
+`edge_159` follows a published measurement of Edge 159.
+
+**Chrome 158 on Android** (`chrome_158_android`). Source: the Chromium 158 source,
+where nothing in the ClientHello or HTTP/2 preface depends on Android. Only
+`User-Agent` (the reduced form `Android 10; K`), `sec-ch-ua-mobile: ?1` and
+`sec-ch-ua-platform: "Android"` differ. **Not confirmed by a capture**: the newest
+Android capture found was Chrome 131.
+
+**Safari 27 on iOS** (`safari_27_ios`). Sources: curl-impersonate's Safari 27.0 iOS
+signature, and the same JA4 as the entry for Safari on iOS in Scrapfly's database
+(about 6,600 observations). TLS and HTTP/2 are the same as on macOS; the
+`User-Agent` is the iPhone's.
+
 ## Key exchange groups
 
 | Profile | key_share sent | Also advertised in `supported_groups` |
 |---|---|---|
-| `chrome_158`, `chrome_131` | GREASE, X25519MLKEM768\*, x25519 | secp256r1, secp384r1 |
+| `chrome_158`, `chrome_158_android`, `edge_159`, `chrome_131` | GREASE, X25519MLKEM768\*, x25519 | secp256r1, secp384r1 |
 | `firefox_160` | X25519MLKEM768\*, x25519, secp256r1 | secp384r1, secp521r1 |
 | `firefox_133` | X25519MLKEM768\*, x25519, secp256r1 | secp384r1, secp521r1, ffdhe2048, ffdhe3072 |
-| `safari_27` | GREASE, X25519MLKEM768\*, x25519 | secp256r1, secp384r1, secp521r1 |
+| `safari_27`, `safari_27_ios` | GREASE, X25519MLKEM768\*, x25519 | secp256r1, secp384r1, secp521r1 |
 | `safari_18` | GREASE, x25519 | secp256r1, secp384r1, secp521r1 |
 | `default` | x25519 | secp256r1, secp384r1 |
 
@@ -134,10 +180,10 @@ picked in ServerKeyExchange. No profile advertises x448.
 
 ## HTTP/3
 
-Over HTTP/3 the TLS handshake is performed by aioquic, so the browser
-ClientHello is **not** reproduced there. Only the QUIC transport parameters and
-HTTP/3 SETTINGS follow a profile, and only the Chrome family has one (other
-profiles use aioquic defaults). See [HTTP/3](features/http3.md).
+The current profiles (`chrome_158`, `chrome_158_android`, `edge_159`, `firefox_160`,
+`safari_27`, `safari_27_ios`) also carry the browser's QUIC and HTTP/3 fingerprint.
+Older profiles go through aioquic, whose ClientHello is not a browser's. What is
+reproduced, what is not, and the sources: [HTTP/3](features/http3.md#fingerprint).
 
 !!! info "Honest caveats"
     Profiles are snapshots of specific browser versions and age as browsers

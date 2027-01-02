@@ -146,10 +146,10 @@ def test_select_proxy_no_proxy_ve_acik_proxy_onceligi():
     assert select_proxy("https", "x.test", 443, None, None) is None
 
 
-@pytest.mark.parametrize("url", ["https://p.local:3128", "socks4://p.local:1080"])
+@pytest.mark.parametrize("url", ["socks4://p.local:3128", "socks4://p.local:1080"])
 def test_select_proxy_desteklenmeyen_ortam_proxysi_acik_hata(url):
     env = EnvProxies({"https": url}, {"https": "HTTPS_PROXY"})
-    with pytest.raises(ValueError, match="HTTPS_PROXY ortam değişkenindeki proxy") as ei:
+    with pytest.raises(ValueError, match="HTTPS_PROXY environment variable") as ei:
         select_proxy("https", "x.test", 443, None, env)
     assert "trust_env=False" in str(ei.value)
     assert select_proxy("https", "x.test", 443, None,
@@ -226,9 +226,9 @@ def test_sync_acik_proxy_ortami_ezer(monkeypatch, srv, px):
 
 
 def test_sync_desteklenmeyen_env_proxy_istekte_acik_hata(monkeypatch, srv):
-    monkeypatch.setenv("HTTP_PROXY", "https://p.local:3128")
+    monkeypatch.setenv("HTTP_PROXY", "socks4://p.local:3128")
     with Session(timeout=5) as s:                           # kurulum hata vermez
-        with pytest.raises(ValueError, match="HTTP_PROXY ortam değişkenindeki proxy"):
+        with pytest.raises(ValueError, match="HTTP_PROXY environment variable"):
             s.get("http://hedef.test/")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     with Session(timeout=5) as s:                           # proxy kullanılmayacaksa sorun yok
@@ -267,7 +267,7 @@ def test_async_acik_proxy_ortami_ezer_ve_desteklenmeyen_env(monkeypatch, px):
 
     async def main():
         async with AsyncSession(timeout=5) as s:
-            with pytest.raises(ValueError, match="HTTP_PROXY ortam değişkenindeki proxy"):
+            with pytest.raises(ValueError, match="HTTP_PROXY environment variable"):
                 await s.get("http://hedef.test/")
         async with AsyncSession(timeout=5, proxy=px.url) as s:
             return await s.get("http://hedef.test/q")
@@ -321,7 +321,7 @@ def test_env_ca_bundle_baska_ca_ise_dogrulama_basarisiz(monkeypatch, pki, tmp_pa
     monkeypatch.setenv("SSL_CERT_FILE", str(other))
     with ThreadedHTTPServer(ssl_ctx=tls_context(pki, tmp_path)) as tls:
         with Session(timeout=5) as s:
-            with pytest.raises(Exception, match="(?i)sertifika|certificate|doğrula"):
+            with pytest.raises(Exception, match="(?i)sertifika|certificate|verif"):
                 s.get(tls.base + "/")
 
 

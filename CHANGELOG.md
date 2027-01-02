@@ -2,6 +2,144 @@
 
 ## [Unreleased]
 
+0.9.0 için hazırlanıyor. Bir istekten çıkan bütün hataların ortak ağacı, İngilizce
+mesajlar, gerçekten çalışan bir yanıt önbelleği, `impersonate=None` için sistemin
+OpenSSL'i, Windows ve macOS güven depoları, `fasthttpc.get()` ailesi, SSE, sıkıştırmalı
+WebSocket, Edge / Android / iOS profilleri, Python 3.14 ile 3.15, senkron HTTP/2 çoklama,
+gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
+
+### Uyumluluğu etkileyen değişiklikler
+- **Hata ve günlük mesajları İngilizce.** `str(e)` içinde Türkçe metin arayan kod artık
+  eşleşmez; sınıfa bakın (aşağıdaki ağaç). Eski `except ConnectionError`,
+  `TimeoutError`, `ValueError` blokları aynen çalışır.
+- **`Session(impersonate=None)` artık sistemin OpenSSL'ini kullanır** (HTTP/2 dahil).
+  Eskiden kendi TLS yığınımız sade `default` profiliyle kullanılıyordu; o davranış
+  `impersonate="default"` ile sürer. `AsyncSession(impersonate=None)` artık HTTP/2
+  önerir ve `cert=` kabul eder.
+- **`cache_ttl` varsayılanı `None`:** sunucunun süre vermediği yanıt taze sayılmaz.
+- **WebSocket `recv()` bütün mesaj döner** (parçalar birleştirilir, PONG gösterilmez) ve
+  sıkıştırma varsayılan önerilir (`compression=False` kapatır).
+- **`Timeout.total` akış gövdesini de kapsar.** `stream=True` iken sınır yanıt başlıklarında
+  bitiyordu; artık gövdenin okunması da sayılır ve süre dolunca `TotalTimeout` verilir (aiohttp ve
+  curl'deki gibi). `total` verilmemişse (varsayılan) değişen bir şey yoktur; sonu olmayan akışta (SSE)
+  `total` vermeyin.
+- **`max_connections` senkron HTTP/2'de artık istek sayısını sınırlamaz** (bkz. Eklendi):
+  aynı anda kaç istek gideceğini iş parçacığı sayınızla sınırlayın.
+
+### Eklendi
+- **Senkron `Session`'da HTTP/2 çoklama:** iş parçacıkları aynı bağlantıdan aynı anda istek
+  gönderir, arka planda iş parçacığı açılmaz. Sunucunun stream sınırı dolunca ikinci
+  bağlantı açılır. Bir isteğin zaman aşımı ya da iptali öbürlerini etkilemez; yaşayan
+  bağlantı koparsa işlenmiş olabilecek `POST` ikinci kez gönderilmez.
+- **Encrypted Client Hello (RFC 9849):** `Session(ech="require", resolver=DoHResolver())`.
+  Site adı şifreli gider; anahtar DNS HTTPS kaydından (DoH) ya da `ECH(configs=...)` ile
+  gelir, eskimişse sunucunun doğrulanmış yanıtından yenilenir. `"require"` iken ECH
+  kullanılamıyorsa `ECHError` verilir, ad hiçbir yolda açık gönderilmez; `"prefer"` ECH'siz
+  sürer, günlüğe yazar. `response.tls_info["ech"]`. Yeni sayfa: docs/features/ech.md.
+- **`https://` proxy:** proxy'nin kendisine TLS ile bağlanılır (CONNECT, kimlik doğrulama ve düz
+  `http://` istekleri; senkron ve async, HTTP/2 ve WebSocket dahil). Proxy'nin sertifikası ve adı
+  doğrulanır, uymazsa parola gönderilmeden `ProxyError`. Ayrıntı docs/proxy.md'de.
+- **Ortak hata sınıfları** (`fasthttpc.HTTPError` ağacı, adlar httpx ile aynı):
+  `ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`, `TotalTimeout`,
+  `ConnectError`, `ProxyError`, `TLSError`, `CertificateError`, `ProtocolError`,
+  `TooManyRedirects`, `InvalidURL` ... Her biri eskiden fırlatılan yerleşik hatanın da
+  alt sınıfıdır. Yeni sayfa: docs/errors.md.
+- **`fasthttpc.get()`, `post()` ... `request()`, `stream()`:** tek seferlik istekler.
+- **`base_url=`**, **istek başına `proxy=`**, **`r.cookies`** ve çerezleri Netscape
+  `cookies.txt` biçiminde **`s.cookie_jar.save()` / `load()`** ile saklama (dosya 0600).
+- **Windows sertifika deposu ve macOS anahtar zinciri** `certifi`'nin yanında güven
+  köküdür; depodakilerden sistemin güvenmedikleri alınmaz. Testler GitHub'ın
+  Windows ve macOS makinelerindeki gerçek depoyu okur; şirket kökü yalnız taklitle denendi.
+- **SSE:** `Response.iter_sse()` / `aiter_sse()` ve `ServerSentEvent` (WHATWG kuralları).
+- **WebSocket sıkıştırması** (RFC 7692 `permessage-deflate`) ve `max_size` sınırı
+  (açılmış mesaj, varsayılan 64 MiB).
+- **Profiller:** `edge_159` (`edge`), `chrome_158_android` (`chrome_android`),
+  `safari_27_ios` (`safari_ios`). Kaynaklar docs/profiles.md'de; Android profili
+  Chromium kaynağına dayanır, güncel gerçek kayıt bulunamadı.
+- **Profil eskidi uyarısı:** `python -m fasthttpc profiles`, `check_profiles()` ve 120
+  günden eski profilde günlüğe tek uyarı.
+- **Python 3.14 ve 3.15.**
+- **Sürekli bozuk veri (fuzz) testi:** `python -m fuzz`; ayrıntı docs/testing.md'de.
+- **HTTP/3'te tarayıcı parmak izi.** `chrome_158`, `edge_159`, `firefox_160`, `safari_27`
+  (ve mobil biçimleri) artık kendi QUIC istemcimizle gider: ClientHello, taşıma
+  parametreleri, ilk datagramların düzeni ve SETTINGS tarayıcınınkidir; aioquic gerekmez.
+  Chrome'un JA4'ü FoxIO'nun yayımladığıyla aynıdır. Kaynaklar ve eksikler
+  docs/features/http3.md'de. Yalnızca yerel sunucularla denendi, gerçek sitelerle değil.
+  Öteki profiller eskisi gibi aioquic ister. `fasthttpc.http3.available()` profil alır.
+
+### Hız
+Yerel Linux sunucusunda 0.8.0'a göre: ardışık istek yaklaşık 1,4 kat; 50 eşzamanlı async
+HTTP/1.1'de 1,8, HTTP/2'de 2,1 kat; 64 MiB indirme HTTP/1.1'de 1,5, HTTP/2'de 2,1 kat. Büyük
+indirmede curl_cffi ile başa baş; eşzamanlı async HTTP/1.1'de aiohttp hâlâ yaklaşık %27 önde.
+Koşullar ve öbür istemciler docs/performance.md'de.
+- Uzunluğu bilinen büyük gövde (TLS 1.3) doğrudan sonucun belleğine çözülür, senkron ve async;
+  `cryptography` 47 ve üstü gerekir, eskisinde kayıtlar eskisi gibi kopyalanır.
+- `AsyncSession`: gelen veri asyncio'nun tamponuna uğramaz, okuma başına zamanlayıcı kurulmaz.
+  Olmayan `~/.netrc` saniyede en çok bir kez yeniden aranır.
+- İstek başına Python yükü azaldı: yalın URL'ler, profil başlıkları, başlık sırası, HPACK ve
+  Huffman çözümü hazır sonuçları kullanır; kurulu olmayan `brotli`/`zstandard` her el
+  sıkışmada yeniden aranmaz.
+- HTTP/2 indirmede WINDOW_UPDATE, karşı taraf SETTINGS'imizi onayladıktan sonra tarayıcıdaki
+  gibi pencerenin yarısı tüketilince gider (eskiden 32 KiB'de bir ve her yanıtın sonunda).
+- Büyük gövde bellekte iki kez tutulmaz; TLS kayıtları tampondan kopyalanmadan çözülür.
+- `AsyncSession`: aynı anda başlayan HTTP/2 istekleri sekizerli gruplarla tek gönderimde çıkar.
+
+### Düzeltildi
+- **Kesik sıkıştırılmış gövde sessizce eksik dönüyordu** (gzip, deflate, br, zstd; `get()` ve akış).
+  Artık `DecodeError`; akışta eldeki veri verildikten sonra. 206 yanıtı hariç: istenen aralık zaten
+  bir parçadır. Baştan bozuk veride eski davranış sürer (ham gövde ve günlüğe uyarı).
+- **HTTP/2'de `content-length`'e uymayan gövde** 200 ile dönüyordu; artık `ProtocolError` (RFC 9113
+  §8.1.1). HEAD, 204 ve 304 etkilenmez; bağlantıdaki öbür istekler sürer.
+- HTTP/1.1'de yanıtın sonundan fazla gelen bayt, yeniden kullanılan bağlantıda sonraki yanıt
+  sanılabiliyordu; artık o bağlantı kapatılır. Senkron tarafta boş TLS uygulama kaydı bağlantının
+  sonu sanılıyordu.
+- aioquic kullanan profillerde HTTP/3 ile `HEAD` (ve 304) bağlantıyı koparıyordu.
+- **Güvenlik:** adı satır sonuyla biten başlık (`"X-A\n"`) ve `"GET\n"` gibi bir metot reddedilmeden
+  tele yazılıyordu; güvenilmeyen girdiden başlık adı alan kodda başlık enjeksiyonuna açıktı.
+- URL'nin son yol parçasındaki `;parametre` (`/sayfa;jsessionid=1`) isteğe yazılmıyordu.
+- **Önbellek:** `cache=True` hiçbir yanıtı saklamıyordu. RFC 9111'e göre yeniden yazıldı:
+  `max-age`, `Expires`, `no-store`, `no-cache`, `Vary`, `Age`, 304 ile yenileme, değiştiren
+  metotlarda silme; başka kimliğin yanıtı verilmez, bayat yanıt hata yerine dönmez.
+- **WebSocket:** parçalı mesajlar parça parça geliyordu; kapanan bağlantıda `recv()`
+  sonsuz döngüye girebiliyordu; RFC 6455'e aykırı çerçeveler artık doğru kodla kapatılır.
+- Senkron HTTP/3 isteğinde zaman aşımı `NetworkError` yerine `TimeoutError` verir; yarıda
+  bırakılan HTTP/3 isteği sunucuya da bildirilir.
+- Senkron `pre_warm()` HTTP/2 seçilen bağlantıya HTTP/1.1 isteği yazıyordu.
+- Async tarafta HTTP/1.1 sunucuya giden ilk istek dalgası bağlantıları sırayla açıyordu.
+- `AsyncSession`'da `Timeout.write` HTTP/1.1 gövdesinin tamamını sınırlıyordu: yavaş ama ilerleyen
+  büyük yükleme zaman aşımına uğruyordu. Artık senkrondaki gibi yalnız ilerlemesiz süreyi sınırlar.
+- HelloRetryRequest'ten sonraki ikinci ClientHello'nun TLS kayıt sürümü 0x0301'di (RFC 8446
+  §5.1: 0x0303): Go ile yazılmış sunucular bağlantıyı reddediyordu. ECH GREASE uzantısı da
+  artık tarayıcılardaki gibi aynen tekrarlanır.
+- Sertifika hatası hiçbir yoldan yeniden denenmez.
+
+- **Bozuk veri testinin bulduğu hatalar** (`python -m fuzz`; girdileri `tests/fuzz_girdileri`):
+  - Sunucunun denetim karakterli ya da ASCII dışı çerezi, aynı siteye sonraki her isteği
+    hatayla düşürüyordu; sekmeli çerez kaydedilen `cookies.txt`'yi okunmaz yapıyordu.
+  - Asıl yanıttan önce gelen 1xx (ör. `103 Early Hints`) HTTP/1.1'de son yanıt sanılıyordu.
+  - HTTP/1.x olmayan ya da bozuk durum satırı sessizce kabul ediliyordu: artık `ProtocolError`.
+  - Bozuk `Location`, `Retry-After`, `Alt-Svc`, `Max-Age` ve `charset` değerleri ham
+    `ValueError` / `OverflowError` sızdırıyordu; `ma=nan` Alt-Svc kaydını süresiz yapıyordu;
+    `iter_text()` `charset=zlib` ile metin yerine bayt verebiliyordu.
+  - Göreli yönlendirme (`?x=1`, `../x`, IPv6 adresli sunucu) yanlış çözülüyordu; http(s)
+    dışındaki şemaya yönlendirme `InvalidURL` verir. `HEAD` yönlendirmede `HEAD` kalır.
+  - Zlib sarmalı olmayan `deflate` ve yanlış etiketlenmiş gövde, verinin ağdan nasıl bölünerek
+    geldiğine göre bazen hata veriyordu. Art arda gzip üyelerinin yalnız ilki açılıyordu.
+  - Senkron HTTP/1.1'de ve async'te `é` gibi latin-1 başlık değeri gönderilemiyordu; URL'deki
+    boşluk ve ASCII dışı karakterler artık yüzdelenir; host'taki geçersiz karakter `InvalidURL`.
+  - Şifreli TLS kaydı doğrulanamayınca çıplak `ValueError` yerine `TLSError` (eski
+    `except ValueError` da çalışır). SSE olay sınırı tek parçada gelen olaya uygulanmıyordu.
+
+### Kaldırıldı
+- `fasthttpc.tls_tools.ECHManager`: şifreleme yapmayan taslaktı, yerini `ech=` aldı.
+
+### Güvenlik
+- **FHC-10:** sunucunun seçtiği şifre takımı, grup ve ALPN teklifle karşılaştırılır.
+- **FHC-16:** DoH sorgusundaki ad kodlanır.
+- `impersonate=None`: şifre takımları artık Python'un derlemesine bırakılmaz. Ubuntu'nun 3.12'si
+  gibi yapılar ileri gizliliği olmayan statik RSA takımlarını da teklif ediyordu.
+- Proxy rotasyonu hata mesajında ve günlükte proxy parolasını yazmaz.
+
 ## [0.8.0] — 2026-11-27
 
 Güvenlik sertleştirmeleri (sıkıştırma bombası ve sıkıştırılmış sertifika

@@ -118,7 +118,7 @@ def test_p521_gecersiz_noktalar_reddedilir():
     _, other = KS.generate_key_share(P521)
     egri_disi = other[:-1] + bytes([other[-1] ^ 1])      # aralıkta ama eğri üzerinde değil
     for val in (egri_disi, b"\x04" + b"\xff" * 132, b"\x04" + bytes(132)):
-        with pytest.raises(ValueError, match="eğri üzerinde değil"):
+        with pytest.raises(ValueError, match="not on the curve"):
             KS.compute_shared_secret(P521, priv, val)
     bicimsiz = [
         bytes([2 + (other[-1] & 1)]) + other[1:67],      # sıkıştırılmış nokta
@@ -159,7 +159,7 @@ def test_x448_sifir_sir_kendi_kontrolumuzle_reddedilir():
         def exchange(self, peer):
             return bytes(56)
     _, pub = KS.generate_key_share(X448)
-    with pytest.raises(ValueError, match="x448 paylaşılan sırrı sıfır"):
+    with pytest.raises(ValueError, match="x448 shared secret is zero"):
         KS.compute_shared_secret(X448, _SifirDonen(), pub)
 
 
@@ -186,7 +186,7 @@ def test_ffdhe_yanlis_uzunluk_reddedilir(group):
     for val in (b"", b"\x02", kisa, peer + b"\x00", b"\x00" + peer,
                 (2).to_bytes(plen - 1, "big"),            # dolgusuz (kısa) küçük değer
                 KS.generate_key_share(FF3072 if group == FF2048 else FF2048)[1]):
-        with pytest.raises(ValueError, match=f"{plen} byte olmalı"):
+        with pytest.raises(ValueError, match=f"{plen} bytes"):
             KS.compute_shared_secret(group, priv, val)
 
 
@@ -272,6 +272,8 @@ CH_GROUPS = {
     "safari_27": ([G, *_PQ, 0x001D, 0x0017, 0x0018, 0x0019], [(G, 1), *_PQ_KS, (0x001D, 32)]),
     "default": ([0x001D, 0x0017, 0x0018], [(0x001D, 32)]),
 }
+CH_GROUPS |= {"edge_159": CH_GROUPS["chrome_158"], "chrome_158_android": CH_GROUPS["chrome_158"],
+              "safari_27_ios": CH_GROUPS["safari_27"]}
 
 
 def test_sabitleme_tum_profilleri_kapsar():
@@ -319,7 +321,7 @@ def test_hrr_grubu_ilan_edilmemisse_ikinci_clienthello_uretilmez():
     imp = TLSImpersonator(HOST, profile="chrome_131")
     imp.build_client_hello()
     for g in NEW_GROUPS:
-        with pytest.raises(ValueError, match="ilan edilmedi"):
+        with pytest.raises(ValueError, match="not announced"):
             imp.build_retry_client_hello(g)
 
 
@@ -351,7 +353,7 @@ def test_hrr_ile_yeni_gruba_gecis_senkron(trust_leaf, request, profile, group): 
 ])
 def test_hrr_ilan_edilmemis_grup_reddedilir_senkron(trust_leaf, profile, group):  # noqa: F811
     srv = fts.FakeTLS13Server(hrr_group=group)
-    with pytest.raises(ConnectionError, match="ilan etmediğimiz grubu.*illegal_parameter"):
+    with pytest.raises(ConnectionError, match="did not announce.*illegal_parameter"):
         _connect(srv, profile)
     srv.done.wait(5)
     assert len(srv.client_hellos) == 1                      # 2. ClientHello GÖNDERİLMEDİ
@@ -360,7 +362,7 @@ def test_hrr_ilan_edilmemis_grup_reddedilir_senkron(trust_leaf, profile, group):
 
 def test_hrr_zaten_pay_gonderilen_grup_reddedilir_senkron(trust_leaf):  # noqa: F811
     srv = fts.FakeTLS13Server(hrr_group=KS.GROUP_SECP256R1)     # firefox ilk CH'de P-256 payı yollar
-    with pytest.raises(ConnectionError, match="zaten key_share gönderdiğimiz.*illegal_parameter"):
+    with pytest.raises(ConnectionError, match="key_share we already sent.*illegal_parameter"):
         _connect(srv, "firefox_133")
     srv.close()
 
@@ -368,7 +370,7 @@ def test_hrr_zaten_pay_gonderilen_grup_reddedilir_senkron(trust_leaf):  # noqa: 
 @pytest.mark.parametrize("group", [P521, FF2048])
 def test_hrr_ikinci_kez_gelirse_reddedilir_senkron(trust_leaf, group):  # noqa: F811
     srv = fts.FakeTLS13Server(hrr_group=group, double_hrr=True)
-    with pytest.raises(ConnectionError, match="ikinci bir HelloRetryRequest"):
+    with pytest.raises(ConnectionError, match="second HelloRetryRequest"):
         _connect(srv, "firefox_133")
     srv.close()
 
@@ -404,7 +406,7 @@ def test_hrr_ile_yeni_gruba_gecis_sansio(pki13, trust13, request, profile, group
 def test_hrr_ilan_edilmemis_grup_reddedilir_sansio(pki13, trust13, profile, group):
     server = sansio.FakeTLS13Server(pki13, hrr_group=group)
     conn = TLSClientConnection(HOST, profile, **trust13)
-    with pytest.raises(TLSError, match="illegal_parameter.*ilan edilmedi"):
+    with pytest.raises(TLSError, match="illegal_parameter.*not announced"):
         handshake(conn, server)
     assert len(server.client_hellos) == 1
 
@@ -412,14 +414,14 @@ def test_hrr_ilan_edilmemis_grup_reddedilir_sansio(pki13, trust13, profile, grou
 def test_hrr_zaten_pay_gonderilen_grup_reddedilir_sansio(pki13, trust13):
     server = sansio.FakeTLS13Server(pki13, hrr_group=KS.GROUP_SECP256R1)
     conn = TLSClientConnection(HOST, "firefox_160", **trust13)
-    with pytest.raises(TLSError, match="illegal_parameter.*zaten teklif"):
+    with pytest.raises(TLSError, match="illegal_parameter.*already offered"):
         handshake(conn, server)
 
 
 def test_hrr_ikinci_kez_gelirse_reddedilir_sansio(pki13, trust13):
     server = sansio.FakeTLS13Server(pki13, hrr_group=P521, tamper={"double_hrr"})
     conn = TLSClientConnection(HOST, "firefox_160", **trust13)
-    with pytest.raises(TLSError, match="unexpected_message: ikinci HelloRetryRequest"):
+    with pytest.raises(TLSError, match="unexpected_message: second HelloRetryRequest"):
         handshake(conn, server)
     assert len(server.client_hellos) == 2
 
@@ -470,18 +472,18 @@ def test_tls12_ecdhe_yeni_egriler(pki12, ca12, request, profile, group, suite):
 def test_tls12_gecersiz_ecdhe_noktasi_reddedilir(pki12, ca12, request, profile, group):
     _need(group)
     srv = Fake12Server(pki12, group=group, tamper={"bad_pub"})
-    with pytest.raises(ConnectionError, match="illegal_parameter.*ECDHE anahtarı geçersiz"):
+    with pytest.raises(ConnectionError, match="illegal_parameter.*invalid ECDHE key"):
         _connect12(srv, ca12, _profil(request, profile))
     assert not srv.cke_seen, "geçersiz sunucu anahtarında ClientKeyExchange GÖNDERİLMEMELİ"
 
 
 @pytest.mark.parametrize("profile,group,match", [
-    ("chrome_131", P521, "ilan etmediğimiz eğri"),          # Chrome secp521r1 ilan etmez
-    ("chrome_158", X448, "ilan etmediğimiz eğri"),
-    ("default", P521, "ilan etmediğimiz eğri"),
-    ("firefox_133", FF2048, "desteklenmeyen eğri"),         # ffdhe bir ECDHE eğrisi değildir
-    ("firefox_133", FF3072, "desteklenmeyen eğri"),
-    ("firefox_160", KS.GROUP_X25519MLKEM768, "desteklenmeyen eğri"),   # hibrit grup yalnızca TLS 1.3
+    ("chrome_131", P521, "did not announce"),          # Chrome secp521r1 ilan etmez
+    ("chrome_158", X448, "did not announce"),
+    ("default", P521, "did not announce"),
+    ("firefox_133", FF2048, "unsupported curve"),         # ffdhe bir ECDHE eğrisi değildir
+    ("firefox_133", FF3072, "unsupported curve"),
+    ("firefox_160", KS.GROUP_X25519MLKEM768, "unsupported curve"),   # hibrit grup yalnızca TLS 1.3
 ])
 def test_tls12_ilan_edilmemis_veya_ecdhe_olmayan_grup_reddedilir(pki12, ca12, profile, group, match):
     srv = Fake12Server(pki12, group=group)

@@ -62,13 +62,13 @@ def _content(field: str, raw: Any) -> bytes:
             return data.encode("utf-8")
         if isinstance(data, (bytes, bytearray, memoryview)):
             return bytes(data)
-        raise TypeError(f"files[{field!r}]: read() bytes ya da str döndürmeli, "
-                        f"{type(data).__name__} döndü.")
+        raise TypeError(f"files[{field!r}]: read() must return bytes or str, "
+                        f"got {type(data).__name__}.")
     if isinstance(raw, (bytes, bytearray, memoryview, str)):
         return _bytes(raw)
     raise TypeError(
-        f"files[{field!r}] içeriği geçersiz tip: {type(raw).__name__}. bytes, str ya da "
-        "dosya nesnesi bekleniyor.")
+        f"files[{field!r}] has content of an invalid type: {type(raw).__name__}. Expected bytes, str "
+        "or a file object.")
 
 
 def _pairs(items: Any) -> "list[tuple[Any, Any]]":
@@ -137,8 +137,8 @@ def encode_multipart(
         if isinstance(file_value, tuple):
             if not 2 <= len(file_value) <= 4:
                 raise TypeError(
-                    f"files[{field_name!r}] demeti 2-4 öğeli olmalı: (dosya_adı, içerik[, mime"
-                    f"[, başlıklar]]); {len(file_value)} öğe geldi.")
+                    f"files[{field_name!r}] tuple must have 2-4 items: (filename, content[, mime"
+                    f"[, headers]]); got {len(file_value)}.")
             filename, raw = file_value[0], file_value[1]
             if len(file_value) >= 3 and file_value[2]:
                 mime_type = file_value[2]
@@ -153,9 +153,9 @@ def encode_multipart(
             data = _bytes(file_value)
         else:
             raise TypeError(
-                f"files[{field_name!r}] geçersiz tip: {type(file_value)}. bytes, str, dosya "
-                "nesnesi, (filename, içerik), (filename, içerik, mime) veya "
-                "(filename, içerik, mime, başlıklar) bekleniyor."
+                f"files[{field_name!r}] has an invalid type: {type(file_value)}. Expected bytes, str, a file "
+                "object, (filename, content), (filename, content, mime) or "
+                "(filename, content, mime, headers)."
             )
 
         disp = f'Content-Disposition: form-data; name="{_quote(field_name)}"'

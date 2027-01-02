@@ -363,55 +363,58 @@ def test_h2_settings_initial_window_size_ve_max_frame_size(pki, ca):
 
 
 def test_h2_indirme_akis_kontrolu_window_update_yollar(pki, ca):
-    BODY = bytes(range(256)) * 1200         # 307200 bayt
+    """Gövde ilan edilen stream penceresinden büyük: sunucu pencereleri hiç aşmaz, istemci
+    tarayıcı gibi pencerenin yarısı dolunca kredi verir; indirme takılmadan biter."""
+    BODY = bytes(range(256)) * (9 * 4096)           # 9 MiB
     state = {}
 
     async def script(c):
         await c.handshake()
-        f = await c.next_frame(FrameType.HEADERS)
-        sid = f.stream_id
-        conn_win = stream_win = 65535
-        off = 0
+        p = c.client_settings.payload
+        window = dict(struct.unpack_from("!HI", p, k) for k in range(0, len(p), 6))[4]
+        u = await c.next_frame(FrameType.WINDOW_UPDATE)
+        conn_win, stream_win = 65535 + struct.unpack("!I", u.payload)[0], window
+        sid = (await c.next_frame(FrameType.HEADERS)).stream_id
+        updates = []
+
+        def credit(u):
+            nonlocal conn_win, stream_win
+            inc = struct.unpack("!I", u.payload)[0]
+            if u.stream_id == 0:
+                conn_win += inc
+            else:
+                stream_win += inc
+                updates.append(inc)
+
         c.send(c.response_headers(sid, 200, [("content-length", str(len(BODY)))]))
-        await c.flush()
-        stalls = 0
+        off = 0
         while off < len(BODY):
             n = min(16384, conn_win, stream_win, len(BODY) - off)
             if n <= 0:
-                stalls += 1
-                u = await c.next_frame(FrameType.WINDOW_UPDATE, timeout=3)
-                inc = struct.unpack("!I", u.payload)[0]
-                if u.stream_id == 0:
-                    conn_win += inc
-                else:
-                    stream_win += inc
+                credit(await c.next_frame(FrameType.WINDOW_UPDATE, timeout=3))
                 continue
             c.send(c.data(sid, BODY[off:off + n], end=(off + n == len(BODY))))
             conn_win -= n
             stream_win -= n
             off += n
             await c.flush()
-            # biriken WINDOW_UPDATE'leri işle
-            while not c.frames.empty():
+            while not c.frames.empty():             # biriken WINDOW_UPDATE'ler
                 u = c.frames.get_nowait()
                 if u is not None and u.type == FrameType.WINDOW_UPDATE:
-                    inc = struct.unpack("!I", u.payload)[0]
-                    if u.stream_id == 0:
-                        conn_win += inc
-                    else:
-                        stream_win += inc
-        state["stalls"] = stalls
+                    credit(u)
+        state["updates"], state["window"] = updates, window
         while await c.next_frame() is not None:
             pass
 
     async def main():
         srv, port, conns = await start_h2(pki, script)
         async with srv:
-            s = sess(ca)
+            s = sess(ca, timeout=30)
             r = await s.get(f"https://localhost:{port}/big")
             assert r.body == BODY
             await s.close()
-        assert state["stalls"] >= 1       # sunucu pencereyi gerçekten tüketti ve bekledi
+        assert state["window"] < len(BODY)          # kredi gelmeden bitmesi olanaksızdı
+        assert 1 <= len(state["updates"]) <= 3 and min(state["updates"]) >= state["window"] // 2
     run(main())
 
 
