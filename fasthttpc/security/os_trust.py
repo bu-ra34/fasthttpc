@@ -22,6 +22,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import warnings
 
 from .._log import get_logger
 
@@ -94,8 +95,10 @@ def _macos_roots() -> "list[bytes]":
 def _is_ca(der: bytes) -> bool:
     from cryptography import x509
     try:
-        bc = x509.load_der_x509_certificate(der).extensions.get_extension_for_class(
-            x509.BasicConstraints)
+        with warnings.catch_warnings():         # seri numarası pozitif olmayan eski kökler
+            warnings.simplefilter("ignore")
+            bc = x509.load_der_x509_certificate(der).extensions.get_extension_for_class(
+                x509.BasicConstraints)
     except (x509.ExtensionNotFound, ValueError):
         return False
     return bool(bc.value.ca)

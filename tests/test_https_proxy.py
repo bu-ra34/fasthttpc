@@ -297,8 +297,10 @@ def test_url_ve_ortam(monkeypatch):
     assert (got.scheme, got.port) == ("https", 8443)
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 11), reason="yalnız Python 3.10")
-def test_python_310_async_openssl_acik_hata(certs):
+def test_python_310_async_openssl_acik_hata(certs, monkeypatch):
+    """asyncio'nun TLS içinde TLS kuramadığı sürümde proxy'ye hiç bağlanmadan açık hata."""
+    monkeypatch.setattr("fasthttpc.async_session._TLS_IN_TLS", False)
     with TLSProxy(certs["proxy"]) as px, pytest.raises(ProxyError, match="3.11"):
         run("async", None, lambda c: c("GET", "https://localhost:1/"), impersonate=None, verify=certs["ca"],
             proxy=f"https://localhost:{px.port}")
+    assert not px.snis

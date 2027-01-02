@@ -48,8 +48,8 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
 - **`base_url=`**, **istek başına `proxy=`**, **`r.cookies`** ve çerezleri Netscape
   `cookies.txt` biçiminde **`s.cookie_jar.save()` / `load()`** ile saklama (dosya 0600).
 - **Windows sertifika deposu ve macOS anahtar zinciri** `certifi`'nin yanında güven
-  köküdür; depodakilerden sistemin güvenmedikleri alınmaz. Yalnızca taklitlerle sınandı,
-  gerçek Windows/macOS makinesinde denenmedi.
+  köküdür; depodakilerden sistemin güvenmedikleri alınmaz. Testler GitHub'ın
+  Windows ve macOS makinelerindeki gerçek depoyu okur; şirket kökü yalnız taklitle denendi.
 - **SSE:** `Response.iter_sse()` / `aiter_sse()` ve `ServerSentEvent` (WHATWG kuralları).
 - **WebSocket sıkıştırması** (RFC 7692 `permessage-deflate`) ve `max_size` sınırı
   (açılmış mesaj, varsayılan 64 MiB).

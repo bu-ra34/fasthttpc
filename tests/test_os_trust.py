@@ -7,6 +7,7 @@ from __future__ import annotations
 import ssl
 import subprocess
 import sys
+import warnings
 
 import pytest
 from cryptography.hazmat.primitives.serialization import Encoding
@@ -131,5 +132,10 @@ def test_gercek_depo():
     roots = os_trust.load_os_roots()
     if sys.platform == "win32":
         assert roots
-    for der in roots:
-        x509.load_der_x509_certificate(der)
+    # Gerçek depoda seri numarası pozitif olmayan eski kökler var: cryptography uyarır, kütüphane susturur.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for der in roots:
+            x509.load_der_x509_certificate(der)
+    cv.clear_trust_store_cache()
+    assert cv.load_trust_store() is not None                 # uyarı da hata da vermeden

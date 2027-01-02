@@ -69,8 +69,9 @@
 - `impersonate=None` uses Python's `ssl` module, so it has no fingerprint control,
   and its TLS features are those of the OpenSSL that Python was built with.
 - The Windows certificate store and the macOS keychain are read through the system's
-  own interfaces. Up to now this was only tried with stand-ins for them, not on a
-  real Windows or macOS machine. If reading fails, `certifi` is used alone.
+  own interfaces. The tests read the real stores of GitHub's Windows and macOS
+  runners; a root added by a company has only been tried with stand-ins. If reading
+  fails, `certifi` is used alone.
 - The response cache is in memory only, and it does not store responses to
   `stream=True` requests.
 - WebSocket: no HTTP/2 tunnel (RFC 8441), and no automatic ping.

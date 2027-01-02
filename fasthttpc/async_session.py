@@ -25,6 +25,7 @@ from .security.ech import ECH, ECHPolicy
 from .auth import resolve_auth, netrc_credentials, BasicAuth
 
 logger = get_logger("async")
+import sys
 import time
 import threading
 from dataclasses import dataclass
@@ -91,6 +92,9 @@ async def _maybe(out: Any) -> Any:
     """Hook düz değer ya da coroutine döndürebilir."""
     import inspect
     return await out if inspect.isawaitable(out) else out
+
+
+_TLS_IN_TLS = sys.version_info >= (3, 11)       # asyncio: TLS taşımasının üstünde start_tls
 
 
 class _InnerTimeout(Exception):
@@ -805,14 +809,14 @@ class AsyncSession:
                 reader, writer = await B.open_connection(
                     host, port, ssl=ctx, server_hostname=sni)
             else:
+                if proxy.scheme == "https" and not (_TLS_IN_TLS or B._is_trio()):
+                    raise ProxyError("impersonate=None through an https:// proxy needs Python 3.11+ in "
+                                     "AsyncSession (asyncio cannot run TLS inside TLS before that).")
                 reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 tcp = B.tcp_under_tls(writer)
                 try:
                     if hasattr(writer, "start_tls"):   # Python 3.11+
                         await writer.start_tls(ctx, server_hostname=sni)
-                    elif proxy.scheme == "https":
-                        raise ProxyError("impersonate=None through an https:// proxy needs Python 3.11+ in "
-                                         "AsyncSession (asyncio cannot run TLS inside TLS before that).")
                     else:
                         writer = await _start_tls_py310(reader, writer, ctx, sni)
                 except BaseException:

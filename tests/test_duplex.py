@@ -149,7 +149,7 @@ def test_wake_select_ile_kapanisi_bildirmeyen_sistemde(pair, monkeypatch):
     import fasthttpc.transport.duplex as d
     dup, _ = pair
     monkeypatch.setattr(d, "_POLL", False)
-    monkeypatch.setattr(d, "_wait", lambda sock, mask, t: time.sleep(t) or 0)
+    monkeypatch.setattr(d, "_wait", lambda sock, mask, t: time.sleep(max(0, t)) or 0)
     start = time.perf_counter()
     assert dup._wait_readable(1, start + 0.25) == 0             # dilimler toplam süreyi değiştirmez
     assert 0.2 <= time.perf_counter() - start < 2

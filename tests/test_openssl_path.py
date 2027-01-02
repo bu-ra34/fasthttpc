@@ -266,7 +266,10 @@ def test_baglam_onbellegi_ve_guven_kokleri(certs, tmp_path, monkeypatch):
     with pytest.raises(fh.CertificateError, match="CA bundle"):
         openssl.client_context(str(tmp_path / "yok.pem"))
     # verify=True: işletim sistemi deposu (Windows/macOS) da yüklenir; bozuk tek kök diğerlerini düşürmez
+    everything = len(openssl.client_context().get_ca_certs())
+    monkeypatch.setattr(openssl.cert_validator, "os_roots", lambda: ())
     n = len(openssl.client_context().get_ca_certs())
+    assert everything >= n
     der = ssl.PEM_cert_to_DER_cert(Path(certs[0]).read_text())
     monkeypatch.setattr(openssl.cert_validator, "os_roots", lambda: (b"bozuk", der))
     assert n > 50 and len(openssl.client_context().get_ca_certs()) == n + 1
