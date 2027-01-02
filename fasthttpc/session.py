@@ -22,7 +22,7 @@ from typing import (TYPE_CHECKING, Any, Generator, Iterable, Optional, TypedDict
                     Union)
 from urllib.parse import urljoin, urlsplit
 
-from .models.urls     import URL
+from .models.urls     import URL, parsed_url
 from .models.headers  import Headers, check_headers, check_request_line
 from .models.request  import Request
 from .models.response import Response
@@ -50,7 +50,7 @@ from .security.ech import ECH, ECHPolicy
 from .retry      import Retry
 from .multipart  import encode_multipart
 from .cookies    import CookieJar
-from .fingerprint import PLAIN, h1_header_list, request_headers
+from .fingerprint import PLAIN, h1_header_block, request_headers
 from ._log       import get_logger
 from .profile_check import warn_if_old
 from . import _api
@@ -196,7 +196,7 @@ class _H1BodyStream:
         try:
             chunk: bytes = next(self._gen)
         except StopIteration:
-            self._finish(self._reusable)
+            self._finish(self._reusable and not _leftover(self._conn))
             return b""
         except BaseException as e:
             self._finish(False)
@@ -302,6 +302,12 @@ def _idle_conn_dead(conn: "HTTPConnection") -> bool:
     except (OSError, ValueError):
         return True
     return bool(r)
+
+
+def _leftover(conn: "HTTPConnection") -> bool:
+    """Yanıt bitti ama bağlantıda ona ait olmayan veri var: sonraki yanıt sanılmamalı, bağlantı kapatılır."""
+    stray = getattr(conn.socket, "stray_data", None)
+    return conn.stray or (stray is not None and bool(stray()))
 
 
 def _send_h1_stream(sock: Any, head: bytes, body: StreamingBody, chunked: bool) -> int:
@@ -451,6 +457,7 @@ class Session:
             self._ca_path = environ_ca_bundle()
         self.retries       = Retry.from_value(retries)
         self.transport     = transport
+        self._h1_blocks: dict[Any, bytes] = {}      # bkz. fingerprint.h1_header_block
         self._ech = ECHPolicy.from_option(ech, resolver=resolver, impersonate=impersonate, http3=http3)
         self.limits        = limits if limits is not None else Limits(max_connections=max_connections)
         self.pool          = ConnectionPool(
@@ -766,6 +773,7 @@ class Session:
         if framing is not None and framing.kind == "length" and not framing.codings \
                 and framing.length >= 65536 and read_body is not None:
             out.write(memoryview(first_body_chunk)[:framing.length])
+            conn.stray = len(first_body_chunk) > framing.length
             while (left := framing.length - out.tell()) > 0:
                 left -= read_body(out, left)        # kayıtlar doğrudan out'a çözülür
                 if left:
@@ -774,6 +782,7 @@ class Session:
                         raise ConnectionResetError("Incomplete response body: received "
                                                    f"{out.tell()}/{framing.length} bytes.")
                     out.write(memoryview(chunk)[:left])
+                    conn.stray = len(chunk) > left
             return out.getvalue()
         for chunk in self._iter_body(conn, first_body_chunk, headers, framing):
             out.write(chunk)
@@ -818,6 +827,7 @@ class Session:
         TLS'i düzgün kapatmaz; tarayıcılar/curl da böyle davranır).
         """
         if framing.kind == "none":
+            conn.stray = bool(first_body_chunk)
             return
         if framing.kind == "chunked":
             yield from self._iter_chunked(conn, first_body_chunk)
@@ -830,6 +840,7 @@ class Session:
             while True:
                 if chunk:
                     piece = chunk[:remaining]
+                    conn.stray = len(chunk) > remaining
                     remaining -= len(piece)
                     if piece:
                         yield bytes(piece)
@@ -889,6 +900,7 @@ class Session:
                     bos = nl == 0
                     del buf[:nl + 2]
                     if bos:
+                        conn.stray = bool(buf)
                         return
 
             remaining = chunk_size
@@ -1086,11 +1098,11 @@ class Session:
                 fwd: "ProxyConfig | None" = conn.conn_data.get("forward_proxy")
                 if fwd is not None:      # http:// + HTTP proxy: mutlak biçim (CONNECT yok)
                     target = absolute_form(req.url.host, req.url.port, target)
-                h1_pairs = h1_header_list(self.impersonate, req.headers)
+                head = f"{req.method} {target} HTTP/1.1\r\n".encode("latin-1") + h1_header_block(
+                    self.impersonate, req.headers, self._h1_blocks)
                 if fwd is not None and "proxy-authorization" not in req.headers:
-                    h1_pairs += [(k.encode("latin-1"), v.encode("latin-1")) for k, v in forward_proxy_headers(fwd)]
-                head = b"\r\n".join([f"{req.method} {target} HTTP/1.1".encode("latin-1"),
-                                     *[b"%b: %b" % kv for kv in h1_pairs], b"", b""])
+                    head += "".join([f"{k}: {v}\r\n" for k, v in forward_proxy_headers(fwd)]).encode("latin-1")
+                head += b"\r\n"
                 if req.stream is None:
                     raw_bytes = head + req.body
                     if metrics: metrics.bytes_sent = len(raw_bytes)
@@ -1185,7 +1197,7 @@ class Session:
 
                 self._update_cookies(resp_headers, req.url)
 
-                if ("close" in conn_hdr or no_reuse
+                if ("close" in conn_hdr or no_reuse or _leftover(conn)
                         or (http10 and "keep-alive" not in conn_hdr)):
                     # Yeniden kullanılamaz: kapat VE havuza iade et. release()
                     # kapalı bağlantıyı havuza koymaz ama semaphore slotunu
@@ -1456,14 +1468,14 @@ class Session:
         req_cookies = _api.parse_cookie_arg(cookies)
         tmo = _api.resolve_timeout(timeout, self.timeout)
         hkw = _api.hook_kwargs(self, tmo or self.timeout)
-        first_origin = URL(current_url).origin
+        first_origin = parsed_url(current_url).origin
         retry_plugins = [p for p in self._plugins if isinstance(p, RetryPlugin)]
         # try'dan hemen önce: arada bir hata çıkarsa ayar sonraki isteğe sızmasın.
         proxy_token = _api.set_proxy_override(self, proxy)
         token = _api.set_timeout_override(self, tmo)
         try:
             while True:
-                cur = URL(current_url)
+                cur = parsed_url(current_url)
                 same_origin = cur.origin == first_origin
                 hop_auth, _src = self._auth_for(
                     auth if same_origin else None, url_creds if same_origin else None, cur.host)

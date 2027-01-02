@@ -116,6 +116,10 @@ class OpenSSLSocket:
         except ssl.SSLEOFError as e:
             raise ConnectionResetError("Connection lost while waiting for an encrypted TLS record!") from e
 
+    def stray_data(self) -> bool:
+        """Yanıt bittikten sonra elde kalan uygulama verisi var mı (bkz. ``EncryptedSocket``)?"""
+        return self.raw_socket.pending() > 0
+
     def close(self) -> None:
         self.raw_socket.close()
 

@@ -15,6 +15,9 @@ class RecordQueue:
     def __init__(self):
         self._q: deque = deque()
 
+    def __bool__(self) -> bool:
+        return bool(self._q)
+
     def extend(self, events) -> None:
         self._q.extend(events)
 

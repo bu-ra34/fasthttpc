@@ -26,7 +26,9 @@ from io import BytesIO
 from typing import Callable, Iterable, Optional
 
 from ..crypto_math import (
+    BodyBuffer,
     PureCryptoEngine,
+    open_records,
     FastChaCha20Poly1305 as PureChaCha20Poly1305,
     FastAESGCM as PureAESGCM,
 )
@@ -58,8 +60,6 @@ from .cert_validator import (
 
 logger = get_logger("tls")
 
-_ZEROS = bytes(262144)
-
 # RFC 8446 §4.1.3 — ServerHello.random bu değere eşitse mesaj aslında bir
 # HelloRetryRequest'tir: SHA-256("HelloRetryRequest")
 _HELLO_RETRY_REQUEST_RANDOM = bytes.fromhex(
@@ -82,6 +82,7 @@ MAX_PLAINTEXT = 2 ** 14
 MAX_CIPHERTEXT = 2 ** 14 + 256
 # RFC 8446 §5.3 — sequence number 64 bit; taşmadan önce bağlantı kapatılmalı
 _MAX_SEQ_NUM = 2 ** 64 - 1
+_MAX_EMPTY_RECORDS = 32        # OpenSSL'in sınırı
 # ServerHello için makul üst sınır (birden fazla record'a bölünmüş olabilir)
 _MAX_SERVER_HELLO = 64 * 1024
 
@@ -511,36 +512,17 @@ class EncryptedSocket:
         return pt[:-1]
 
     def open_ready(self, dst: memoryview, pos: int, end: int) -> int:
-        """Tamponda hazır bekleyen uygulama verisi kayıtlarını ``dst[pos:end]``'e art arda çözer;
-        yeni ``pos``. Soketi beklemez. Kayıt ``end``'i aşacaksa ya da :meth:`_open_buffered`'ın
-        bakmayacağı türdense tüketmeden durur: onu :meth:`recv_record` işler.
-
-        Her kaydın içerik türü baytı da yazılır (sonraki kayıt üstüne yazar): ``dst[end]`` da
-        yazılabilir olmalı. ``pos``'tan sonrası çöptür, doğrulanmamış kayıt artığı bile olabilir."""
+        """Tamponda hazır bekleyen uygulama verisi kayıtlarını ``dst``'ye çözer, soketi beklemez
+        (bkz. :func:`~fasthttpc.crypto_math.open_records`); yeni ``pos``."""
         state = self.state
         if self._post_hs_buffer or not (state.get("using_app_keys") and state.get("is_tls13")):
             return pos
         open_into = self._cipher(state["app_server_write_key"])[0].open_into
         if open_into is None:                   # cryptography < 47
             return pos
-        rb, r, w = self._rb, self._r, self._w
-        seq = first = state["app_server_seq_num"]
-        iv = int.from_bytes(state["app_server_write_iv"], "big")
-        while w - r >= 5:
-            size = (rb[r + 3] << 8) | rb[r + 4]
-            stop, last = r + 5 + size, pos + size - 17
-            if stop > w or rb[r] != 23 or last > end or not 17 < size <= MAX_CIPHERTEXT or seq > _MAX_SEQ_NUM:
-                break
-            try:
-                open_into((iv ^ seq).to_bytes(12, "big"), rb[r + 5:stop], rb[r:r + 5], dst[pos:last + 1])
-            except ValueError:
-                break
-            if dst[last] != 23 or size - 17 > MAX_PLAINTEXT:
-                break
-            pos, r, seq = last, stop, seq + 1
-        if seq != first:
-            self._r = r
-            state["app_server_seq_num"] = seq
+        seq = state["app_server_seq_num"]
+        self._r, state["app_server_seq_num"], pos = open_records(
+            self._rb, self._r, self._w, open_into, state["app_server_write_iv"], seq, dst, pos, end)
         return pos
 
     def read_body(self, out: BytesIO, need: int) -> int:
@@ -548,38 +530,29 @@ class EncryptedSocket:
 
         En çok ``need`` bayt ekler ve eklediğini döner. Özel işlem isteyen bir kayıtta (alert,
         KeyUpdate, dolgu, gövdeyi aşan veri) ya da EOF'ta erken döner; çağıran olağan yoldan sürdürür."""
-        start = pos = cap = out.tell()
-        goal = start + need
+        body = BodyBuffer(out, need)
         io = self.io
         try:
-            while pos < goal:
-                if cap - pos <= MAX_PLAINTEXT and cap <= goal:
-                    # Yer, veri geldikçe açılır: bildirilen uzunluk kadar bellek baştan ayrılmaz.
-                    out.seek(cap)
-                    cap += out.write(_ZEROS[:goal + 1 - cap])
-                with out.getbuffer() as dst:
-                    new = self.open_ready(dst, pos, min(goal, cap - 1))
-                if new != pos:
-                    pos = new
-                elif self.record_ready():
+            while True:
+                body.fill(self.open_ready)
+                if body.pos == body.goal or self.record_ready():
                     break
-                elif io is None or io.deadline is None:
+                if io is None or io.deadline is None:
                     if not self._recv_more():
                         break
-                else:
-                    t, by_total = io.limit(io.read)
-                    self.raw_socket.settimeout(t)
-                    try:
-                        if not self._recv_more():
-                            break
-                    except TimeoutError as e:
-                        if by_total and not is_attributed(e):
-                            raise total_timeout_error() from None
-                        raise
+                    continue
+                t, by_total = io.limit(io.read)
+                self.raw_socket.settimeout(t)
+                try:
+                    if not self._recv_more():
+                        break
+                except TimeoutError as e:
+                    if by_total and not is_attributed(e):
+                        raise total_timeout_error() from None
+                    raise
         finally:
-            out.truncate(pos)
-            out.seek(pos)
-        return pos - start
+            added = body.finish()
+        return added
 
     def wait_record(self) -> int:
         """Tamponda baştan sona bir record olana kadar okur; yükünün uzunluğu."""
@@ -658,6 +631,7 @@ class EncryptedSocket:
         saçmalar, "invalid literal for int" gibi hatalar çıkar. Bu yüzden
         application verisi beklerken handshake record'ları burada yutulmalıdır.
         """
+        empty = 0
         while True:
             self.wait_record()
             data = self._open_buffered()
@@ -731,7 +705,19 @@ class EncryptedSocket:
             if using_app and self._post_hs_buffer:
                 raise _unexpected("another record arrived before a split handshake message was complete.")
 
+            if using_app and inner_type == 23 and not inner:
+                # Boş kayıt geçerlidir (RFC 8446 §5.1) ama veri değildir: bağlantının sonu sanılmasın.
+                empty += 1
+                if empty > _MAX_EMPTY_RECORDS:
+                    raise _unexpected("too many consecutive empty application data records.")
+                continue
+
             return inner, inner_type
+
+    def stray_data(self) -> bool:
+        """Yanıt bittikten sonra tamponda hazır bekleyen uygulama verisi var mı? Varsa yanıta ait
+        değildir, sonraki yanıt sanılmamalı (kayıt tüketilir: bağlantı kapatılacaktır)."""
+        return self._w != self._r and bool(self._open_buffered())
 
     def _process_post_handshake_record(self, data: bytes) -> None:
         """Bir handshake record'unu mesajlara böler; KeyUpdate record sınırında bitmeli."""

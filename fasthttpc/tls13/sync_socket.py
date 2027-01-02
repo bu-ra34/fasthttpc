@@ -87,10 +87,16 @@ class SyncTLSSocket:
         if out:
             send_all(self.raw_socket, out, self.io)
 
+    def stray_data(self) -> bool:
+        """Yanıt bittikten sonra elde kalan uygulama verisi var mı (bkz. ``EncryptedSocket``)?"""
+        return bool(self._records.pop_data())
+
     def recv_record(self, skip_post_handshake: bool = False) -> tuple[bytes, int]:
         while True:
             rec = self._records.pop(skip_post_handshake)
             if rec is not None:
+                if rec == (b"", 23):
+                    continue                    # boş kayıt: veri değil, bağlantının sonu da değil
                 return rec
             if self.conn.closed:
                 raise ConnectionResetError("TLS connection is closed.")

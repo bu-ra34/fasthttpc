@@ -332,7 +332,7 @@ def test_wait_ready_beklemeyen_ve_bekleyen():
 
 def test_bos_tls_kaydi_async_okumada_eof_sayilmaz():
     stream = AsyncTLSStream.__new__(AsyncTLSStream)
-    stream._appbuf, stream._eof = bytearray(), False
+    stream._appbuf, stream._eof, stream._inbox = bytearray(), False, None
     stream._records = RecordQueue()
     stream._records.extend([ApplicationData(b""), ApplicationData(b"veri")])
     assert asyncio.run(stream.read(100)) == b"veri"

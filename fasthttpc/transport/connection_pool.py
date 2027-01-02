@@ -70,7 +70,7 @@ class HTTPConnection:
     __slots__ = (
         "origin", "socket", "_dial", "is_closed", "tls_established",
         "conn_data", "ttfb_ms", "_lock", "in_use", "h2_conn", "idle_since", "pool_key",
-        "leased", "opening", "users", "parent",
+        "leased", "opening", "users", "parent", "stray",
     )
 
     def __init__(self, origin: tuple[str, str, int]):
@@ -93,6 +93,7 @@ class HTTPConnection:
         self.leased: bool           = True
         # Kurulmakta ve HTTP/2 olup olmayacağı henüz bilinmiyor (bkz. ConnectionPool.established).
         self.opening: bool          = False
+        self.stray: bool            = False     # HTTP/1.1: yanıttan sonra ona ait olmayan bayt geldi
         # Paylaşılan HTTP/2: asıl bağlantıda kullanıcı sayısı, görünümde asıl bağlantı.
         self.users: int             = 0
         self.parent: "HTTPConnection | None" = None

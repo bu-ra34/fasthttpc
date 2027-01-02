@@ -70,6 +70,7 @@ __all__ = ["AsyncHttp2Connection", "H2Response", "H2StreamHandle", "H2StreamRefu
 
 _MAX_STREAM_ID = 2 ** 31 - 1
 _MAX_WINDOW = 2 ** 31 - 1
+_IN_SIZE = 65536                # çözülmüş veri tamponu; en az bir frame + bir kayıt
 _OUR_MAX_FRAME = 16384          # SETTINGS_MAX_FRAME_SIZE göndermiyoruz -> varsayılan
 
 _ERR_NAMES = {
@@ -283,6 +284,7 @@ class AsyncHttp2Connection:
         profile=None,
     ):
         self._s = stream
+        self._read_into = getattr(stream, "read_into", None)
         self._h2 = h2_for_profile(profile)
         self._profile = profile
         self.read_timeout = read_timeout
@@ -295,7 +297,9 @@ class AsyncHttp2Connection:
         # Dinamik tablo eşin çözücüsüyle senkron kalmalı: bloklar telde gidecekleri
         # sırayla kodlanır (bkz. _send_headers).
         self._encoder = HpackEncoder(self._h2.get("hpack"))
-        self._buf = bytearray()
+        # Çözülmüş, henüz dağıtılmamış baytlar [0, _in_end): en çok yarım bir frame + yeni kayıtlar.
+        self._in = memoryview(bytearray(_IN_SIZE))
+        self._in_end = 0
         self._streams: dict[int, _Stream] = {}
         self._next_stream_id = 1
         self._conn_send = Http2Connection.DEFAULT_WINDOW
@@ -430,45 +434,62 @@ class AsyncHttp2Connection:
             pass
 
     # --------------------------------------------------------- okuma döngüsü
-    def _next_frame(self) -> Optional[HTTP2Frame]:
-        """Tampondaki ilk tam frame (yoksa None)."""
-        buf = self._buf
-        if len(buf) < HTTP2Frame.HEADER_SIZE:
-            return None
-        length = int.from_bytes(buf[0:3], "big")
-        if length > _OUR_MAX_FRAME:
-            raise self._conn_error(6, f"frame too large ({length})")
-        total = HTTP2Frame.HEADER_SIZE + length
-        if len(buf) < total:
-            return None
-        # Alanlar doğrudan tampondan, yük tek kopyayla (bytes(dilim) + parse() içinde
-        # yeniden dilimleme iki kopyaydı).
-        sid = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
-        with memoryview(buf) as mv:
-            payload = mv[HTTP2Frame.HEADER_SIZE:total].tobytes()
-        f = HTTP2Frame(length, buf[3], buf[4], sid, payload)
-        del buf[:total]
-        return f
+    async def _fill(self) -> None:
+        """Yeni veriyi ``_in``'in sonuna alır: TLS akışımız kayıtları doğrudan oraya çözer."""
+        start = end = self._in_end
+        if self._read_into is not None:
+            end = await self._read_into(self._in, start)
+        if end == start:
+            data = await self._s.read(65536)
+            if not data:
+                raise Http2ConnectionError("Connection closed unexpectedly.")
+            end += len(data)
+            if end > len(self._in):
+                grown = memoryview(bytearray(end))
+                grown[:start] = self._in[:start]
+                self._in = grown
+            self._in[start:end] = data
+        self._in_end = end
+
+    async def _dispatch_all(self) -> bool:
+        """Tampondaki tam frame'leri dağıtır; ``False``: okuma biter (GOAWAY tamam ya da kapandı)."""
+        buf, n = self._in, self._in_end
+        off = 0
+        try:
+            while n - off >= 9:
+                length = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2]
+                if length > _OUR_MAX_FRAME:
+                    raise self._conn_error(6, f"frame too large ({length})")
+                end = off + 9 + length
+                if end > n:
+                    break
+                sid = int.from_bytes(buf[off + 5:off + 9], "big") & 0x7FFFFFFF
+                kind, flags = buf[off + 3], buf[off + 4]
+                payload, off = buf[off + 9:end], end
+                if kind == 0 and not flags & 0x8 and not self._hblock_sid:
+                    # DATA, dolgusuz: gövde tampondan doğrudan yerine yazılır, araya kopya girmez.
+                    self._on_data(sid, length, payload, bool(flags & 0x1))
+                else:
+                    self._dispatch(HTTP2Frame(length, kind, flags, sid, payload.tobytes()))
+                if (self._goaway is not None and not self._streams) or self._closed:
+                    return False
+                if self._need_drain:
+                    await self._drain()
+            return True
+        finally:
+            if off:
+                buf[:n - off] = buf[off:n]
+                self._in_end = n - off
 
     async def _read_loop(self) -> None:
         err: BaseException = Http2ConnectionError("HTTP/2 connection closed.")
         try:
             while True:
-                frame = self._next_frame()
-                if frame is None:
-                    data = await self._s.read(65536)
-                    if not data:
-                        raise Http2ConnectionError("Connection closed unexpectedly.")
-                    self._buf += data
-                    continue
-                self._dispatch(frame)
-                if self._goaway is not None and not self._streams:
-                    err = Http2ConnectionError("GOAWAY received; connection closed.")
+                await self._fill()
+                if not await self._dispatch_all():
+                    if self._goaway is not None and not self._streams:
+                        err = Http2ConnectionError("GOAWAY received; connection closed.")
                     return
-                if self._closed:
-                    return
-                if self._need_drain:
-                    await self._drain()
         except B.cancelled_exc_class():
             err = Http2ConnectionError("HTTP/2 connection was closed.")
             raise
@@ -503,7 +524,7 @@ class AsyncHttp2Connection:
         if self._hblock_sid and (t != FrameType.CONTINUATION or f.stream_id != self._hblock_sid):
             raise self._conn_error(1, "CONTINUATION sequence was interrupted")
         if t == FrameType.DATA:
-            self._on_data(f)
+            self._on_data(f.stream_id, len(f.payload), _strip_data_frame_padding(f), f.end_stream)
         elif t in (FrameType.HEADERS, FrameType.CONTINUATION):
             self._on_headers(f)
         elif t == FrameType.RST_STREAM:
@@ -550,22 +571,21 @@ class AsyncHttp2Connection:
             self._fail(st, exc)
         self._wake()
 
-    def _on_data(self, f: HTTP2Frame) -> None:
-        if f.stream_id == 0:
+    def _on_data(self, sid: int, raw_len: int, data: Any, end_stream: bool) -> None:
+        """``raw_len``: dolgu dahil ham uzunluk (akış kontrolü onunla işler); ``data``: içerik."""
+        if sid == 0:
             raise self._conn_error(1, "DATA on stream 0")
-        raw_len = len(f.payload)        # pencere, padding dahil HAM uzunlukla açılır
-        st = self._streams.get(f.stream_id)
+        st = self._streams.get(sid)
         if st is not None:
             st.activity = True
-            data = _strip_data_frame_padding(f)
             st.got += len(data)
             if st.streaming:
-                st.chunks.append((data, raw_len))
+                st.chunks.append((bytes(data), raw_len))
                 st.notify()
             else:
                 st.body.write(data)
             if st.expect is not None and st.got > st.expect:
-                if not f.end_stream:
+                if not end_stream:
                     self._rst(st.id, 1)
                 self._fail_stream(st.id, h2_length_error(st.id, st.got, st.expect))
                 st = None
@@ -580,14 +600,14 @@ class AsyncHttp2Connection:
                 self._conn_unacked = 0
             # Akış modunda stream penceresi TÜKETİCİ okudukça açılır (geri basınç):
             # okunmayan veri en çok ilan edilen stream penceresi kadar tamponlanır.
-            if st is not None and not f.end_stream and not st.streaming:
+            if st is not None and not end_stream and not st.streaming:
                 st.unacked += raw_len
                 if st.unacked >= self._wu_stream_threshold:
-                    wu += _window_update_frame(f.stream_id, st.unacked)
+                    wu += _window_update_frame(sid, st.unacked)
                     st.unacked = 0
             if wu:
                 self._write(wu)
-        if st is not None and f.end_stream:
+        if st is not None and end_stream:
             self._finish(st)
 
     def _on_headers(self, f: HTTP2Frame) -> None:

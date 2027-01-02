@@ -19,6 +19,7 @@ import netrc as _netrc
 import os
 import re
 import threading
+import time
 from typing import TYPE_CHECKING, Callable, Generator, Optional
 
 if TYPE_CHECKING:
@@ -336,13 +337,21 @@ def _netrc_paths(netrc: "Optional[str]", *_home: "Optional[str]") -> "tuple[str,
     return tuple(os.path.expanduser(p) for p in ([netrc] if netrc else ["~/.netrc", "~/_netrc"]))
 
 
+_NETRC_RECHECK = 1.0        # sn: dosyaya en sık bu kadar bakılır (istek başına iki sistem çağrısı yerine)
+_NO_NETRC: "dict[tuple[str, ...], float]" = {}
+
+
 def netrc_credentials(host: str) -> "Optional[tuple[str, str]]":
     """``NETRC`` ortam değişkeni, ``~/.netrc`` ya da ``~/_netrc``'den ``(login, parola)``.
 
     requests gibi bozuk/okunamayan dosya sessizce yok sayılır.
     """
     env = os.environ
-    for path in _netrc_paths(env.get("NETRC"), *map(env.get, _HOME_VARS)):
+    paths = _netrc_paths(env.get("NETRC"), *map(env.get, _HOME_VARS))
+    now = time.monotonic()
+    if now - _NO_NETRC.get(paths, -_NETRC_RECHECK) < _NETRC_RECHECK:
+        return None                             # az önce bakıldı, dosya yoktu
+    for path in paths:
         try:
             st = os.stat(path)
         except OSError:
@@ -355,6 +364,9 @@ def netrc_credentials(host: str) -> "Optional[tuple[str, str]]":
             login, account, password = auth
             return (login or account or "", password or "")
         return None
+    if len(_NO_NETRC) >= 16:
+        _NO_NETRC.clear()
+    _NO_NETRC[paths] = now
     return None
 
 

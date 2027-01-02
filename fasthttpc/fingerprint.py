@@ -1211,7 +1211,7 @@ def default_headers(profile_name: str | None) -> list[tuple[str, str]]:
 _ENTRIES: "dict[tuple[str | None, object, object], tuple[dict, list[tuple[bytes, bytes, bytes]]]]" = {}
 
 
-def _default_entries(profile_name: str | None) -> "list[tuple[bytes, bytes, bytes]]":
+def default_entries(profile_name: str | None) -> "list[tuple[bytes, bytes, bytes]]":
     """:func:`default_headers`, ``Headers`` iç biçiminde; profil ve çözücüler değişmedikçe aynı liste."""
     from .models.headers import Headers
     from .protocol.http1_parser import _BROTLI, _ZSTD
@@ -1229,11 +1229,11 @@ def request_headers(profile_name: str | None, headers) -> "Headers":
     items = headers.items() if hasattr(headers, "items") else list(headers or ())
     out = Headers()
     if not items:
-        out._list = list(_default_entries(profile_name))
+        out._list = list(default_entries(profile_name))
         return out
     given = [(k, v) for k, v in items if v is not None]
     user = {k.lower() for k, _ in items}
-    out._list = [e for e in _default_entries(profile_name) if e[1].decode("latin-1") not in user]
+    out._list = [e for e in default_entries(profile_name) if e[1].decode("latin-1") not in user]
     out._extend_set(given)
     return out
 
@@ -1258,6 +1258,20 @@ def h1_header_list(profile_name: str | None, headers: "Headers") -> "list[tuple[
         last, get = len(rank), rank.get
         lst = sorted(lst, key=lambda e: get(e[1], last))        # kararlı: eşitler ekleniş sırasında
     return [(k, v) for k, _, v in lst]
+
+
+def h1_header_block(profile_name: str | None, headers: "Headers", cache: dict) -> bytes:
+    """:func:`h1_header_list`'in yazılacak biçimi (``ad: değer\\r\\n``...). Aynı başlıklar yinelendikçe
+    ``cache``'ten gelir; önbellek çağıranındır (oturum), çünkü değerler gizli olabilir."""
+    key = (profile_name, id(PROFILES[PROFILE_ALIASES.get(profile_name, profile_name) or "default"]),
+           tuple(headers._list))
+    block = cache.get(key)
+    if block is None:
+        block = b"".join([b"%b: %b\r\n" % kv for kv in h1_header_list(profile_name, headers)])
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = block
+    return block
 
 
 def merge_default_headers(profile_name: str | None, headers) -> list[tuple[str, str]]:

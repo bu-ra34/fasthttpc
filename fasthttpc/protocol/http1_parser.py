@@ -6,6 +6,7 @@ Yenilikler:
   - Chunked decoder iyileştirildi
 """
 from __future__ import annotations
+import functools
 import re
 from typing import NamedTuple
 from ..exceptions import ProtocolError
@@ -107,6 +108,11 @@ def response_framing(method: str, status: int, headers: Headers,
     """
     if method.upper() == "HEAD" or status in (204, 304) or 100 <= status < 200:
         return BodyFraming("none")
+    found = [(name, v) for _, name, v in headers._list
+             if name == b"content-length" or name == b"transfer-encoding"]
+    if len(found) == 1 and found[0][0] == b"content-length" and len(found[0][1]) <= 19 \
+            and found[0][1].isdigit():
+        return BodyFraming("length", int(found[0][1]))          # olağan durum
     te_values = headers.get_list("transfer-encoding")
     cl_values = headers.get_list("content-length")
     if te_values:
@@ -150,6 +156,12 @@ _STATUS_LINE = re.compile(rb"HTTP/(\d)\.(\d) +([1-9]\d\d)(?: .*)?", re.I | re.S)
 MAX_INTERIM_RESPONSES = 32
 
 
+@functools.lru_cache(maxsize=1024)
+def _header_name(k: bytes) -> "tuple[bytes, bytes]":
+    k = k.strip()
+    return k, k.lower()
+
+
 def parse_head(raw: bytes) -> "tuple[int, bool, Headers]":
     """Durum satırı ve başlıklar: ``(durum, HTTP/1.0 mı, başlıklar)``. Durum satırı HTTP/1.x
     değilse :class:`~fasthttpc.exceptions.ProtocolError`; adı ya da iki noktası olmayan satır atlanır."""
@@ -165,9 +177,9 @@ def parse_head(raw: bytes) -> "tuple[int, bool, Headers]":
             out[-1] = (k, lk, (v + b" " + line.strip()).strip())
             continue
         k, colon, v = line.partition(b":")
-        k = k.strip()
-        if k and colon:
-            out.append((k, k.lower(), v.strip()))
+        name = _header_name(k) if len(k) <= 64 else (k.strip(), k.strip().lower())
+        if name[0] and colon:
+            out.append((*name, v.strip()))
     return int(m.group(3)), m.group(2) == b"0", headers
 
 

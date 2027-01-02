@@ -1,4 +1,5 @@
                           
+import functools
 import re
 from typing import Any
 from urllib.parse import urlsplit, urlencode, parse_qs, quote, unquote
@@ -141,3 +142,13 @@ class URL:
 
     def __repr__(self) -> str:
         return f"URL({self})"
+
+
+@functools.lru_cache(maxsize=256)
+def _parsed(url: str) -> URL:
+    return URL(url)
+
+
+def parsed_url(url: "str | URL") -> URL:
+    """İç kullanım: aynı metin için PAYLAŞILAN ``URL``. Kullanıcıya verilmez, değiştirilmez."""
+    return url if isinstance(url, URL) else _parsed(url) if type(url) is str and len(url) <= 2048 else URL(url)

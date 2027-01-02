@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import io
 import os
 from typing import Callable
 
@@ -56,6 +57,72 @@ def _open_into(aead) -> "Callable[[bytes, memoryview, memoryview, memoryview], i
         except _InvalidTag as e:
             raise ValueError("AEAD authentication tag mismatch.") from e
     return open_into
+
+
+_MAX_PLAINTEXT, _MAX_CIPHERTEXT, _MAX_SEQ = 2 ** 14, 2 ** 14 + 256, 2 ** 64 - 1     # RFC 8446 §5
+
+
+def open_records(src: memoryview, r: int, w: int,
+                 open_into: "Callable[[bytes, memoryview, memoryview, memoryview], int]",
+                 iv: bytes, seq: int, dst: memoryview, pos: int, end: int) -> "tuple[int, int, int]":
+    """``src[r:w]``'deki tam, dolgusuz TLS 1.3 uygulama verisi kayıtlarını ``dst[pos:end]``'e art arda
+    çözer; yeni ``(r, seq, pos)``. Senkron ve async yolun ortak sıcak döngüsü.
+
+    Kayıt yarımsa, başka türdense, doğrulanmazsa ya da ``end``'i aşacaksa onu tüketmeden durur:
+    hatayı ya da özel işlemi kayıtları tek tek çözen olağan yol yapar.
+
+    Her kaydın içerik türü baytı da yazılır (sonraki kayıt üstüne yazar): ``dst[end]`` da
+    yazılabilir olmalı. ``pos``'tan sonrası çöptür, doğrulanmamış kayıt artığı bile olabilir."""
+    base, size_iv = int.from_bytes(iv, "big"), len(iv)
+    while w - r >= 5:
+        size = (src[r + 3] << 8) | src[r + 4]
+        stop, last = r + 5 + size, pos + size - 17
+        if stop > w or src[r] != 23 or last > end or not 17 < size <= _MAX_CIPHERTEXT or seq > _MAX_SEQ:
+            break
+        try:
+            open_into((base ^ seq).to_bytes(size_iv, "big"), src[r + 5:stop], src[r:r + 5], dst[pos:last + 1])
+        except ValueError:
+            break
+        if dst[last] != 23 or size - 17 > _MAX_PLAINTEXT:
+            break
+        pos, r, seq = last, stop, seq + 1
+    return r, seq, pos
+
+
+class BodyBuffer:
+    """Uzunluğu bilinen büyük gövdenin yazıldığı ``BytesIO``; kayıtlar doğrudan belleğine çözülür.
+
+    Yer, veri geldikçe açılır: bildirilen uzunluk kadar bellek baştan ayrılmaz."""
+
+    __slots__ = ("out", "start", "pos", "goal", "cap")
+
+    def __init__(self, out: "io.BytesIO", need: int):
+        self.out = out
+        self.start = self.pos = self.cap = out.tell()
+        self.goal = self.pos + need
+
+    def fill(self, opener: "Callable[[memoryview, int, int], int]") -> bool:
+        """``opener(dst, pos, end)`` (yeni ``pos``) ile çözer; ilerlediyse ``True``."""
+        before = self.pos
+        while self.pos < self.goal:
+            if self.cap - self.pos <= _MAX_PLAINTEXT and self.cap <= self.goal:
+                self.out.seek(self.cap)
+                self.cap += self.out.write(_ZEROS[:self.goal + 1 - self.cap])
+            with self.out.getbuffer() as dst:
+                new = opener(dst, self.pos, min(self.goal, self.cap - 1))
+            if new == self.pos:
+                break
+            self.pos = new
+        return self.pos != before
+
+    def finish(self) -> int:
+        """Fazla yeri geri verir; eklenen bayt sayısı."""
+        self.out.truncate(self.pos)
+        self.out.seek(self.pos)
+        return self.pos - self.start
+
+
+_ZEROS = bytes(262144)
 
 
 class FastAESGCM:

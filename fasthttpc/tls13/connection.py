@@ -23,6 +23,7 @@ import struct
 from typing import Callable, Optional
 
 from ..crypto_math import (
+    open_records,
     PureCryptoEngine as _P,
     FastAESGCM as _AESGCM,
     FastChaCha20Poly1305 as _ChaCha,
@@ -118,7 +119,7 @@ def parse_record_size_limit(ee_msg: bytes) -> int:
 class _Direction:
     """Tek yön için AEAD durumu: anahtar, IV, sequence, traffic secret."""
 
-    __slots__ = ("secret", "key", "iv", "seq", "aead", "is_aes")
+    __slots__ = ("secret", "key", "iv", "seq", "aead", "is_aes", "open_into")
 
     def __init__(self, secret: bytes, key: bytes, iv: bytes, cipher_name: str):
         self.secret = secret
@@ -128,6 +129,8 @@ class _Direction:
         self.is_aes = cipher_name.startswith("AES")
         # Cipher nesnesi anahtar değişene kadar önbellekte tutulur.
         self.aead = _AESGCM(key) if self.is_aes else _ChaCha(key)
+
+        self.open_into = self.aead.open_into
 
     def nonce(self) -> bytes:
         # RFC 8446 §5.3: iv XOR seq (tamsayı XOR'u; bayt bayt üreteçten hızlı).
@@ -401,6 +404,41 @@ class TLSClientConnection:
             self.state = ST_CLOSED
             raise
         return events
+
+    # Uygulama verisi kayıtlarının kopyasız yolu: tampon çağıranındır (AsyncTLSStream).
+    def release_input(self) -> Optional[bytes]:
+        """TLS 1.3 el sıkışması bittiyse çekirdekte bekleyen (yarım kayıt) baytları verir; bundan sonra
+        :meth:`receive_data`'ya yalnız tam kayıtlar gelir. El sıkışma sürüyorsa ya da TLS 1.2 ise ``None``."""
+        if self.state != ST_CONNECTED or self._t12 is not None:
+            return None
+        rest = bytes(self._inbuf)
+        self._inbuf.clear()
+        return rest
+
+    def open_record(self, src: memoryview, r: int, end: int) -> Optional[bytes]:
+        """``src[r:end]``: tam bir kayıt. Dolgusuz uygulama verisiyse içeriği; başka her durumda hiçbir
+        şey değişmeden ``None`` (çağıran kaydı :meth:`receive_data`'ya verir)."""
+        keys = self._read
+        if src[r] != CT_APPLICATION_DATA or not 17 < end - r - 5 <= C.MAX_CIPHERTEXT \
+                or self.state != ST_CONNECTED or self._hs_buf or self._inbuf:
+            return None
+        try:
+            pt = keys.aead.open(keys.nonce(), src[r + 5:end], src[r:r + 5].tobytes())
+        except ValueError:
+            return None
+        if pt[-1] != CT_APPLICATION_DATA or len(pt) > C.MAX_PLAINTEXT + 1:
+            return None
+        keys.seq += 1
+        return pt[:-1]
+
+    def open_records(self, src: memoryview, r: int, w: int, dst: memoryview, pos: int,
+                     end: int) -> "tuple[int, int]":
+        """Bkz. :func:`~fasthttpc.crypto_math.open_records`; yeni ``(r, pos)``."""
+        keys = self._read
+        if self.state != ST_CONNECTED or self._hs_buf or self._inbuf or keys.open_into is None:
+            return r, pos
+        r, keys.seq, pos = open_records(src, r, w, keys.open_into, keys.iv, keys.seq, dst, pos, end)
+        return r, pos
 
     # ------------------------------------------------------------ internals
     def _seal(self, content: bytes, content_type: int) -> None:
