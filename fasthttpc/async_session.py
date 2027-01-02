@@ -29,7 +29,7 @@ import time
 import threading
 from dataclasses import dataclass
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Iterable, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Iterable, Optional, Union
 from urllib.parse import urlsplit
 from .models.urls     import URL, parsed_url
 from .models.headers  import Headers, check_headers, check_request_line
@@ -233,6 +233,48 @@ async def _read(reader: Any, n: int, timeout: Optional[float]) -> bytes:
 def _tokens(value: str) -> "frozenset[str]":
     """``Connection`` başlığının belirteçleri."""
     return frozenset(t.strip() for t in value.lower().split(","))
+
+
+def _total_error(total: float) -> TotalTimeout:
+    return TotalTimeout(f"The request exceeded the total time limit (Timeout.total={total} s).")
+
+
+async def _within_total(aw: "Awaitable[Any]", left: float, total: float) -> Any:
+    """``aw``'ı ``left`` saniyeyle sınırlar; süre dolarsa ``TotalTimeout``. İçteki read/write
+    zaman aşımı ayrı taşınır: kendi türü ve mesajı korunur."""
+    async def inner() -> Any:
+        try:
+            return await aw
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            raise _InnerTimeout(e) from None
+
+    try:
+        return await B.wait_for(inner(), left)
+    except _InnerTimeout as e:
+        raise e.err from None
+    except asyncio.TimeoutError:
+        raise _total_error(total) from None
+
+
+class _TotalBounded:
+    """``Timeout.total``'ı olan isteğin akış gövdesi: her okuma kalan süreyle sınırlıdır."""
+
+    def __init__(self, body: Any, end: float, total: float):
+        self._body, self._end, self._total = body, end, total
+
+    async def read_chunk(self) -> bytes:
+        try:
+            left = self._end - time.perf_counter()
+            if left <= 0:
+                raise _total_error(self._total)
+            chunk: bytes = await _within_total(self._body.read_chunk(), left, self._total)
+            return chunk
+        except TotalTimeout:
+            self._body.close_nowait()           # bağlantı/stream yarıda kaldı
+            raise
+
+    def __getattr__(self, name: str) -> Any:    # aclose, close_nowait
+        return getattr(self._body, name)
 
 
 class _BodyState:
@@ -716,12 +758,12 @@ class AsyncSession:
             if not tls:
                 if proxy is None:
                     reader, writer = await B.open_connection(host, port)
-                elif forward and proxy.scheme == "http":
+                elif forward and proxy.is_http:
                     reader, writer = await async_connect_to_proxy(
-                        proxy, timeout=connect_to, progress=progress)
+                        proxy, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 else:
                     reader, writer = await async_connect_via_proxy(
-                        proxy, host, port, timeout=connect_to, progress=progress)
+                        proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 return reader, writer, ""
             if self.impersonate is not None:
                 kw: dict[str, Any] = {"alpn": list(alpn)} if alpn is not None else {}
@@ -731,7 +773,7 @@ class AsyncSession:
                         return await AsyncTLSStream.connect(
                             host, port, self.impersonate, server_hostname=sni,
                             ca_path=self._ca_path, client_cert=self.client_cert, **kw, **ech_kw)
-                    reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress)
+                    reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                     try:
                         return await AsyncTLSStream.negotiate(
                             reader, writer, sni, self.impersonate, ca_path=self._ca_path,
@@ -763,10 +805,13 @@ class AsyncSession:
                 reader, writer = await B.open_connection(
                     host, port, ssl=ctx, server_hostname=sni)
             else:
-                reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress)
+                reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
                 try:
                     if hasattr(writer, "start_tls"):   # Python 3.11+
                         await writer.start_tls(ctx, server_hostname=sni)
+                    elif proxy.scheme == "https":
+                        raise ProxyError("impersonate=None through an https:// proxy needs Python 3.11+ in "
+                                         "AsyncSession (asyncio cannot run TLS inside TLS before that).")
                     else:
                         writer = await _start_tls_py310(reader, writer, ctx, sni)
                 except BaseException:
@@ -932,7 +977,7 @@ class AsyncSession:
         if metrics:
             metrics.connect_end = time.perf_counter()
             metrics.tls_end     = time.perf_counter()
-        fwd = proxy if plain and proxy is not None and proxy.scheme == "http" else None
+        fwd = proxy if plain and proxy is not None and proxy.is_http else None
         return _Opened(reader, writer, alpn, release, key=key,
                        loop=B.current_token(), forward_proxy=fwd)
 
@@ -1021,8 +1066,8 @@ class AsyncSession:
 
         ``read`` her okuma için ayrı işler; damla damla veri yollayan sunucuyu
         yalnızca ``total`` keser. Sınır bağlantı kurulumunu (ya da havuzdan almayı)
-        ve yanıtı kapsar; ``stream=True`` iken yanıt başlıklarına kadar (akış
-        gövdesi, senkron taraftaki gibi, her okumada ``read`` ile sınırlıdır)."""
+        ve gövdesiyle birlikte yanıtı kapsar; akış gövdesinin okumaları da (bkz.
+        :class:`_TotalBounded`), senkron taraftaki gibi, kalan süreyle sınırlıdır."""
         total = self._tmo().total
         if total is None:
             return await self._exchange(method, u, proxy, req_headers, raw_body, metrics, stream=stream)
@@ -1030,21 +1075,12 @@ class AsyncSession:
         # içteki read/write zaman aşımı _InnerTimeout ile taşınır (TimeoutError değildir),
         # dıştaki wait_for'un kendi zaman aşımı ise total'dır. Eskiden "geçen süre < total"
         # karşılaştırması kaba saatli platformlarda (Windows) total'ı içteki hataya bağlıyordu.
-        async def inner() -> _ExchangeResult:
-            try:
-                return await self._exchange(method, u, proxy, req_headers, raw_body, metrics,
-                                            stream=stream)
-            except (TimeoutError, asyncio.TimeoutError) as e:
-                raise _InnerTimeout(e) from None
-
-        try:
-            r: _ExchangeResult = await B.wait_for(inner(), total)
-            return r
-        except _InnerTimeout as e:
-            raise e.err from None        # içteki read/write zaman aşımı: mesajı korunur
-        except asyncio.TimeoutError:
-            raise TotalTimeout(
-                f"The request exceeded the total time limit (Timeout.total={total} s).") from None
+        end = time.perf_counter() + total
+        r: _ExchangeResult = await _within_total(
+            self._exchange(method, u, proxy, req_headers, raw_body, metrics, stream=stream), total, total)
+        if stream and not isinstance(r[2], (bytes, bytearray)):
+            return r[0], r[1], _TotalBounded(r[2], end, total), r[3], r[4]
+        return r
 
     async def _exchange(self, method: str, u: URL, proxy: Optional[ProxyConfig],
                         req_headers: Headers, raw_body: Body,

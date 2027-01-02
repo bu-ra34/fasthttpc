@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import os
 import select
+import ssl
 import threading
 import time
 from io import BytesIO
@@ -297,8 +298,11 @@ def _idle_conn_dead(conn: "HTTPConnection") -> bool:
     """Havuzdan alınan boştaki HTTP/1.1 bağlantısında okunacak bir şey var mı (sunucu
     kapatmış: EOF / beklenmeyen veri)? Başa sarılamayan akış gövdesi böyle bir bağlantıda
     gönderilmeye başlanırsa bayat bağlantı yeniden denemesi yapılamazdı."""
+    raw = conn.socket.raw_socket
     try:
-        r, _, _ = select.select([conn.socket.raw_socket], [], [], 0)
+        if isinstance(raw, ssl.SSLSocket) and raw.pending():        # https:// proxy'si: OpenSSL'in tamponunda
+            return True
+        r, _, _ = select.select([raw], [], [], 0)
     except (OSError, ValueError):
         return True
     return bool(r)
@@ -467,6 +471,7 @@ class Session:
             proxy=_proxy_spec(proxy, proxies),
             tls_scope=self.client_cert.identity if self.client_cert is not None else None,
             env_proxies=_env_proxies(proxy, proxies, trust_env),
+            ca_path=self._ca_path,
         )
         self.limits.apply_to_pool(self.pool)
         self.cookie_jar = CookieJar()
@@ -711,8 +716,7 @@ class Session:
         return io
 
     def _end_deadline(self, conn: "HTTPConnection") -> None:
-        """HTTP/1.1: toplam süre sınırını kaldırır (akış gövdesi yalnızca ``read`` ile sınırlı;
-        istek bitti). Soket, isteğin tam ``read`` süresine döner."""
+        """HTTP/1.1: toplam süre sınırını kaldırır (istek bitti). Soket, isteğin tam ``read`` süresine döner."""
         io: "IOTimeouts | None" = getattr(conn.socket, "io", None)
         if io is not None and io.deadline is not None:
             io.deadline = None
@@ -1085,9 +1089,6 @@ class Session:
 
                 if conn.h2_conn is not None:
                     resp = self._send_h2_request(conn, req, metrics, stream=stream, io=io)
-                    # Başlıklar (akışsızsa gövde de) geldi: total burada biter; akış
-                    # gövdesi h1'deki gibi her okumada isteğin read süresiyle sınırlıdır.
-                    io.deadline = None
                     if resp._stream is None:
                         self.pool.release(conn)       # akışta bağlantıyı akış bırakır
                     if metrics and metrics.request_start:
@@ -1152,10 +1153,8 @@ class Session:
                 no_reuse = framing.close or framing.kind == "eof"
                 if stream and framing.kind != "none" and not (
                         framing.kind == "length" and framing.length == 0):
-                    # Akış: gövdeyi OKUMADAN dön. Toplam süre sınırı (deadline)
-                    # akış gövdesine uygulanmaz; her okuma İSTEĞİN read süresiyle
-                    # sınırlıdır (eskiden oturumunkiyle: istek düzeyi timeout= yok sayılırdı).
-                    self._end_deadline(conn)
+                    # Akış: gövdeyi OKUMADAN dön. Her okuma İSTEĞİN read süresiyle ve kalan
+                    # total ile sınırlı kalır (conn.socket.io; sonraki istek kendi sürelerini kurar).
                     reusable = not ("close" in conn_hdr or no_reuse
                                     or (http10 and "keep-alive" not in conn_hdr))
                     gen = self._iter_body(conn, first_body_chunk, resp_headers, framing)

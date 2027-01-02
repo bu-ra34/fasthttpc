@@ -107,7 +107,8 @@ class HTTPConnection:
         return v
 
     def connect(self, timeout: float = 30.0, resolver=None,
-                proxy: "ProxyConfig | None" = None, io: "IOTimeouts | None" = None) -> None:
+                proxy: "ProxyConfig | None" = None, io: "IOTimeouts | None" = None,
+                ca_path: "str | None" = None) -> None:
         """Hedef sunucuya ham TCP bağlantısı kurar (IPv4 + IPv6).
 
         Args:
@@ -121,16 +122,17 @@ class HTTPConnection:
                 ``conn_data["forward_proxy"]`` işaretlenir (mutlak biçimli istek).
             io: Opsiyonel ``IOTimeouts``; proxy tüneli (CONNECT/SOCKS5) gönderimleri
                 ``io.write`` (kalan ``total`` ile kısaltılmış) ile sınırlanır.
+            ca_path: ``https://`` proxy'sinin sertifikası için güven kökleri (``None``: varsayılan).
         """
         scheme, host, port = self.origin
-        self._dial = (timeout, resolver, proxy, io)
+        self._dial = (timeout, resolver, proxy, io, ca_path)
 
         if proxy is not None:
-            if scheme == "http" and proxy.scheme == "http":
-                self.socket = connect_to_proxy(proxy, timeout=timeout)
+            if scheme == "http" and proxy.is_http:
+                self.socket = connect_to_proxy(proxy, timeout=timeout, ca_path=ca_path)
                 self.conn_data["forward_proxy"] = proxy
             else:
-                self.socket = connect_via_proxy(proxy, host, port, timeout=timeout, io=io)
+                self.socket = connect_via_proxy(proxy, host, port, timeout=timeout, io=io, ca_path=ca_path)
             self.is_closed = False
             return
 
@@ -257,13 +259,15 @@ class ConnectionPool:
 
     def __init__(self, max_connections: int = 10, timeout: float = 30.0,
                  idle_timeout: float = DEFAULT_IDLE_TIMEOUT, resolver=None,
-                 proxy=None, tls_scope=None, env_proxies: "EnvProxies | None" = None):
+                 proxy=None, tls_scope=None, env_proxies: "EnvProxies | None" = None,
+                 ca_path: "str | None" = None):
         self.max_connections = max_connections
         # mTLS: istemci sertifikası kimliği; havuz anahtarına girer, böylece farklı
         # sertifikalı oturumlar (başka havuz örnekleri dahil) bağlantı paylaşmaz.
         self.tls_scope       = tls_scope
         # proxy: None | URL str | ProxyConfig | {"https": url, "all": url}
         self.proxy           = proxy
+        self.ca_path         = ca_path          # https:// proxy'sinin güven kökleri
         # trust_env: ortamdan okunan proxy'ler (yalnızca ``proxy`` None iken kullanılır).
         self.env_proxies     = env_proxies
         self.timeout         = timeout
@@ -333,7 +337,8 @@ class ConnectionPool:
                          proxy=(self.proxy_for(url) if proxy is None
                                 else None if proxy is DIRECT
                                 else resolve_proxy(proxy, url.scheme)),
-                         **({"io": io} if io is not None else {}))
+                         **({"io": io} if io is not None else {}),
+                         **({"ca_path": self.ca_path} if self.ca_path is not None else {}))
         except BaseException:
             # Yer iade edilmezse kalıcı sızar (havuz dolu görünür).
             conn.close()
@@ -548,7 +553,7 @@ class ConnectionPool:
             conn = HTTPConnection(origin)
             try:
                 conn.connect(timeout=self.timeout, resolver=self.resolver,
-                             proxy=self.proxy_for(url))
+                             proxy=self.proxy_for(url), ca_path=self.ca_path)
                 if tls_negotiate_fn:
                     conn.socket = tls_negotiate_fn(conn.socket, url.host, impersonate, port=url.port)
                     conn.tls_established = True

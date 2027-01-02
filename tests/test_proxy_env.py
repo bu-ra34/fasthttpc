@@ -146,7 +146,7 @@ def test_select_proxy_no_proxy_ve_acik_proxy_onceligi():
     assert select_proxy("https", "x.test", 443, None, None) is None
 
 
-@pytest.mark.parametrize("url", ["https://p.local:3128", "socks4://p.local:1080"])
+@pytest.mark.parametrize("url", ["socks4://p.local:3128", "socks4://p.local:1080"])
 def test_select_proxy_desteklenmeyen_ortam_proxysi_acik_hata(url):
     env = EnvProxies({"https": url}, {"https": "HTTPS_PROXY"})
     with pytest.raises(ValueError, match="HTTPS_PROXY environment variable") as ei:
@@ -226,7 +226,7 @@ def test_sync_acik_proxy_ortami_ezer(monkeypatch, srv, px):
 
 
 def test_sync_desteklenmeyen_env_proxy_istekte_acik_hata(monkeypatch, srv):
-    monkeypatch.setenv("HTTP_PROXY", "https://p.local:3128")
+    monkeypatch.setenv("HTTP_PROXY", "socks4://p.local:3128")
     with Session(timeout=5) as s:                           # kurulum hata vermez
         with pytest.raises(ValueError, match="HTTP_PROXY environment variable"):
             s.get("http://hedef.test/")

@@ -94,13 +94,99 @@ def _with_client_cert(ctx: ssl.SSLContext, cert: "ClientCert") -> ssl.SSLContext
     return ctx
 
 
+class NestedTLSSocket:
+    """TLS içinde TLS: ``https://`` proxy'sinin tünelinde hedefle OpenSSL TLS'i.
+
+    ``SSLContext.wrap_socket`` dosya numarasına doğrudan yazar, yani dıştaki TLS'i atlar; burada
+    OpenSSL bellek tamponlarıyla çalışır, şifreli baytları ``outer`` taşır. Engellemesiz kipte
+    ``ssl.SSLSocket`` gibi davranır: :meth:`send` ``SSLWant*Error`` verdiyse AYNI veriyle
+    yinelenmelidir (veri bir kez şifrelenir), bkz. ``DuplexSocket``."""
+
+    def __init__(self, outer: ssl.SSLSocket, ctx: ssl.SSLContext, server_hostname: str):
+        self.outer = outer
+        self._in, self._out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self._tls = ctx.wrap_bio(self._in, self._out, server_hostname=server_hostname)
+        self._unsent = b""                      # şifrelenmiş, dış soketin henüz almadığı baytlar
+        self._taken = 0                         # şifrelendi ama tamamı gitmedi: yinelenen send() boyu
+        while True:
+            try:
+                self._tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self._flush()
+                self._fill()
+            except ssl.SSLError:
+                try:
+                    self._flush()               # karşı tarafa alert
+                except OSError:
+                    pass
+                raise
+        self._flush()
+
+    def _flush(self) -> None:
+        while True:
+            if not self._unsent:
+                self._unsent = self._out.read()
+                if not self._unsent:
+                    return
+            # Hata olursa aynı baytlar aynı uzunlukta yeniden denenir (OpenSSL'in koşulu).
+            self._unsent = self._unsent[self.outer.send(self._unsent):]
+
+    def _fill(self) -> None:
+        data = self.outer.recv(65536)
+        if data:
+            self._in.write(data)
+        else:
+            self._in.write_eof()
+
+    def recv(self, n: int) -> bytes:
+        while True:
+            try:
+                data = self._tls.read(n)
+            except ssl.SSLWantReadError:
+                self._flush()
+                self._fill()
+                continue
+            if self._out.pending:               # ör. KeyUpdate yanıtı
+                try:
+                    self._flush()
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass                        # sonraki çağrı gönderir
+            return data
+
+    def send(self, data: "bytes | bytearray | memoryview") -> int:
+        if not self._taken:
+            self._flush()
+            self._taken = self._tls.write(data[:16384])
+        self._flush()
+        n, self._taken = self._taken, 0
+        return n
+
+    def sendall(self, data: "bytes | bytearray | memoryview") -> None:
+        view, off = memoryview(data), 0
+        while off < len(view):
+            off += self.send(view[off:])
+
+    def pending(self) -> int:
+        return self._tls.pending() + self._in.pending
+
+    def cipher(self) -> Any:
+        return self._tls.cipher()
+
+    def selected_alpn_protocol(self) -> "Optional[str]":
+        return self._tls.selected_alpn_protocol()
+
+    def __getattr__(self, name: str) -> Any:    # fileno, settimeout, setblocking, close, ...
+        return getattr(self.outer, name)
+
+
 class OpenSSLSocket:
     """``ssl.SSLSocket`` üzerinde ``EncryptedSocket`` uyumlu ince arayüz."""
 
     __slots__ = ("raw_socket", "io", "state")
 
-    def __init__(self, sock: ssl.SSLSocket, legacy_tls: bool = False):
-        self.raw_socket = sock
+    def __init__(self, sock: "ssl.SSLSocket | NestedTLSSocket", legacy_tls: bool = False):
+        self.raw_socket: Any = sock
         # İsteğin süreleri (Session her istekte ayarlar; bkz. transport.iotimeout).
         self.io: "Optional[IOTimeouts]" = None
         self.state: "dict[str, Any]" = connection_state(sock, legacy_tls)
@@ -118,13 +204,13 @@ class OpenSSLSocket:
 
     def stray_data(self) -> bool:
         """Yanıt bittikten sonra elde kalan uygulama verisi var mı (bkz. ``EncryptedSocket``)?"""
-        return self.raw_socket.pending() > 0
+        return bool(self.raw_socket.pending())
 
     def close(self) -> None:
         self.raw_socket.close()
 
 
-def connection_state(sock: "ssl.SSLSocket | ssl.SSLObject", legacy_tls: bool = False) -> "dict[str, Any]":
+def connection_state(sock: "ssl.SSLSocket | ssl.SSLObject | NestedTLSSocket", legacy_tls: bool = False) -> "dict[str, Any]":
     """``Response.tls_info`` ve ALPN için ortak durum sözlüğü."""
     name, version, _bits = sock.cipher() or ("", "", 0)
     tls13 = version == "TLSv1.3"
@@ -142,5 +228,7 @@ def negotiate(raw_socket: socket.socket, host: str, profile_name: "Optional[str]
     """``TLSAdapter.negotiate`` ile aynı çağrı biçimi; el sıkışmayı OpenSSL yapar."""
     ctx = client_context(ca_path, ALPN_DEFAULT if alpn is None else alpn, legacy_tls, client_cert)
     server = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if isinstance(raw_socket, ssl.SSLSocket):           # https:// proxy'sinin tüneli
+        return OpenSSLSocket(NestedTLSSocket(raw_socket, ctx, server), legacy_tls)
     return OpenSSLSocket(ctx.wrap_socket(raw_socket, server_hostname=server,
                                          suppress_ragged_eofs=False), legacy_tls)

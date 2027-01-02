@@ -61,13 +61,10 @@
   `Limits.max_connections` limits connections, not requests: over HTTP/2 many
   requests share one connection. To limit how many requests run at once, limit
   your threads. A closed `Session` cannot be reopened.
-- `Timeout.total` does not bound reading a streamed (`stream=True`) body after
-  the headers have arrived; each read there is bounded by `read`.
 - On PyPy, zstd decoding needs `pip install "fasthttpc[zstd]"` (zstandard has no
   PyPy wheels); without it a zstd-encoded response raises `MissingDecoderError`.
-- `https://` proxies are not supported (an explicit or environment proxy with
-  that scheme raises `ValueError`). Proxy and CA bundle environment variables
-  are read once, when the session is created; `SSL_CERT_DIR` is not supported.
+- Supported proxies are `http://`, `https://`, `socks5://` and `socks5h://`; another
+  scheme raises `ValueError`. Proxy and CA bundle environment variables are read once, when the session is created; `SSL_CERT_DIR` is not supported.
   `NO_PROXY` CIDR entries only match IP-literal targets (names are not resolved).
 - `impersonate=None` uses Python's `ssl` module, so it has no fingerprint control,
   and its TLS features are those of the OpenSSL that Python was built with.

@@ -15,7 +15,7 @@ Session(timeout=Timeout(10.0, connect=5.0))      # connect 5, read/write/pool 10
 | `read` | Waiting for data (inactivity period on async) |
 | `write` | Sending data. On `Session`, every send must be handed to the OS within `write`, capped by what is left of `total`. A send is one TLS record (at most 16 KiB), or at most 64 KiB of plain `http://` data. See below |
 | `pool` | Waiting for a free pooled connection. Takes the first argument like the other fields; if it ends up `None`, `Session` uses the connect timeout and `AsyncSession` waits without limit |
-| `total` | Per-request budget for getting/opening the connection plus the whole response including the body (default `None`, no limit); unlike `read` it also catches servers that trickle data slowly. With `stream=True` it covers the request up to the response headers; each read of the streamed body is then bounded by `read` |
+| `total` | Per-request budget for getting/opening the connection plus the whole response including the body (default `None`, no limit); unlike `read` it also catches servers that trickle data slowly. With `stream=True` it also covers reading the streamed body, including the time your code spends between reads. For an endless stream (SSE) leave it out: `timeout=Timeout(read=60)` |
 
 A per-request `timeout=` (number, `(connect, read)` tuple or `Timeout`)
 overrides the session's for that request; `timeout=None` there means no limit.

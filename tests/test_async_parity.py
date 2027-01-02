@@ -150,8 +150,8 @@ def test_proxy_ulasilamaz_proxyerror(ca):
 def test_proxy_parametre_dogrulamasi(ca):
     with pytest.raises(ValueError, match="together"):
         AsyncSession(verify=ca, proxy="http://a:1", proxies={"https": "http://b:1"})
-    with pytest.raises(ValueError, match="https:// prox"):
-        AsyncSession(verify=ca, proxy="https://a:1")
+    with pytest.raises(ValueError, match="Unsupported proxy scheme"):
+        AsyncSession(verify=ca, proxy="socks4://a:1")
     with pytest.raises(ValueError):
         AsyncSession(verify=ca, proxies={"https": "ftp://a"})
     assert AsyncSession(verify=ca, proxies={"http": "http://a:1"})        # https için yok -> doğrudan

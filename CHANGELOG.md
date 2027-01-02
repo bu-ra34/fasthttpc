@@ -19,6 +19,10 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
 - **`cache_ttl` varsayılanı `None`:** sunucunun süre vermediği yanıt taze sayılmaz.
 - **WebSocket `recv()` bütün mesaj döner** (parçalar birleştirilir, PONG gösterilmez) ve
   sıkıştırma varsayılan önerilir (`compression=False` kapatır).
+- **`Timeout.total` akış gövdesini de kapsar.** `stream=True` iken sınır yanıt başlıklarında
+  bitiyordu; artık gövdenin okunması da sayılır ve süre dolunca `TotalTimeout` verilir (aiohttp ve
+  curl'deki gibi). `total` verilmemişse (varsayılan) değişen bir şey yoktur; sonu olmayan akışta (SSE)
+  `total` vermeyin.
 - **`max_connections` senkron HTTP/2'de artık istek sayısını sınırlamaz** (bkz. Eklendi):
   aynı anda kaç istek gideceğini iş parçacığı sayınızla sınırlayın.
 
@@ -32,6 +36,9 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
   gelir, eskimişse sunucunun doğrulanmış yanıtından yenilenir. `"require"` iken ECH
   kullanılamıyorsa `ECHError` verilir, ad hiçbir yolda açık gönderilmez; `"prefer"` ECH'siz
   sürer, günlüğe yazar. `response.tls_info["ech"]`. Yeni sayfa: docs/features/ech.md.
+- **`https://` proxy:** proxy'nin kendisine TLS ile bağlanılır (CONNECT, kimlik doğrulama ve düz
+  `http://` istekleri; senkron ve async, HTTP/2 ve WebSocket dahil). Proxy'nin sertifikası ve adı
+  doğrulanır, uymazsa parola gönderilmeden `ProxyError`. Ayrıntı docs/proxy.md'de.
 - **Ortak hata sınıfları** (`fasthttpc.HTTPError` ağacı, adlar httpx ile aynı):
   `ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`, `TotalTimeout`,
   `ConnectError`, `ProxyError`, `TLSError`, `CertificateError`, `ProtocolError`,
@@ -78,6 +85,9 @@ HTTP/1.1'de 1,7, HTTP/2'de 2 kat; 64 MiB indirme HTTP/1.1'de 1,3, HTTP/2'de 1,6 
   bir parçadır. Baştan bozuk veride eski davranış sürer (ham gövde ve günlüğe uyarı).
 - **HTTP/2'de `content-length`'e uymayan gövde** 200 ile dönüyordu; artık `ProtocolError` (RFC 9113
   §8.1.1). HEAD, 204 ve 304 etkilenmez; bağlantıdaki öbür istekler sürer.
+- HTTP/1.1'de yanıtın sonundan fazla gelen bayt, yeniden kullanılan bağlantıda sonraki yanıt
+  sanılabiliyordu; artık o bağlantı kapatılır. Senkron tarafta boş TLS uygulama kaydı bağlantının
+  sonu sanılıyordu.
 - aioquic kullanan profillerde HTTP/3 ile `HEAD` (ve 304) bağlantıyı koparıyordu.
 - **Güvenlik:** adı satır sonuyla biten başlık (`"X-A\n"`) ve `"GET\n"` gibi bir metot reddedilmeden
   tele yazılıyordu; güvenilmeyen girdiden başlık adı alan kodda başlık enjeksiyonuna açıktı.

@@ -147,7 +147,7 @@ def test_parse_proxy_url():
     assert parse_proxy_url("socks5://h").port == 1080
     assert "p:ss" not in repr(p)
     with pytest.raises(ValueError):
-        parse_proxy_url("https://h:1")
+        parse_proxy_url("socks4://h:1")
     with pytest.raises(ValueError):
         parse_proxy_url("ftp://h:1")
 

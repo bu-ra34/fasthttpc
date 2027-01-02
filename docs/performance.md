@@ -107,7 +107,7 @@ FASTHTTPC_BENCH_SRC=/tmp/old python benchmarks/local_bench.py
 - **Small requests:** `Headers` construction is linear and the fast path of
   `__setitem__` no longer rebuilds the list. `URL.params` is parsed lazily.
   The parsed `.netrc` is cached and re-read when its mtime, size or inode
-  changes.
+  changes. When there is no such file, its absence is remembered for one second.
 - **Per-request work (0.9.0).** Plain URLs skip `urlsplit`. The default headers of
   a profile and their HTTP/1.1 order are prepared once, and HPACK reuses the
   indexed form of headers that did not change. Huffman decoding works per byte

@@ -146,7 +146,7 @@ def test_gecersiz_istek_proxysi_sonraki_istege_sizmaz(mode):
     async def go():
         with AppServer(echo, "plain") as srv:
             async with Client(mode, srv) as c:
-                for bad in ("ftp://x:1", {"https": "https://x:1"}):
+                for bad in ("ftp://x:1", {"https": "socks4://x:1"}):
                     with pytest.raises(ValueError):
                         await c("GET", "/a", proxy=bad)
                 with pytest.raises(ConnectionError):

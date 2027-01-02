@@ -52,7 +52,7 @@ class DuplexSocket:
     def __init__(self, sock: socket.socket):
         self._sock = sock
         sock.setblocking(False)
-        self._is_ssl = isinstance(sock, ssl.SSLSocket)
+        self._is_ssl = hasattr(sock, "pending")     # SSLSocket ya da NestedTLSSocket
         self._io_lock = threading.Lock()        # kuyruk ve (TLS ise) SSL nesnesi
         self._out = bytearray()                 # çekirdeğin henüz almadığı baytlar
         self._again = 0                         # OpenSSL: yinelenen SSL_write aynı uzunlukta olmalı
@@ -210,7 +210,8 @@ class DuplexSocket:
         iş parçacığı uyanır, numara başka bir dosyaya verilip karışmaz."""
         self._woken = True
         try:
-            socket.socket.shutdown(self._sock, socket.SHUT_RDWR)    # SSLSocket'inki nesneyi siler
+            # SSLSocket'inki nesneyi siler; NestedTLSSocket'te gerçek soket dıştakidir.
+            socket.socket.shutdown(getattr(self._sock, "outer", self._sock), socket.SHUT_RDWR)
         except OSError:
             pass
 

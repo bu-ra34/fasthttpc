@@ -272,7 +272,7 @@ with Session(
 | `read` | Sunucudan veri bekleme |
 | `write` | Veri gönderme: senkron tarafta her gönderim (TLS kaydı, HTTP/2 frame'i, gövde parçası, proxy el sıkışması; gövde gönderirken HTTP/2 WINDOW_UPDATE beklemesi dahil) `write` içinde işletim sistemine teslim edilmeli; kalan `total` ile kısaltılır. Okumalar `read` ile sınırlı kalır |
 | `pool` | Havuzdan boş bağlantı bekleme (diğer alanlar gibi ilk argümanı alır; yine de `None` ise `Session` `connect` süresini kullanır, `AsyncSession` sınırsız bekler) |
-| `total` | Bağlantı alma/kurma + yanıt (gövde dahil) için istek başına toplam süre sınırı (varsayılan `None`, sınırsız); `read`'in aksine damla damla veri yollayan sunucuyu da keser. `stream=True` iken yanıt başlıklarına kadar geçerlidir; akış gövdesinin her okuması `read` ile sınırlıdır |
+| `total` | Bağlantı alma/kurma + yanıt (gövde dahil) için istek başına toplam süre sınırı (varsayılan `None`, sınırsız); `read`'in aksine damla damla veri yollayan sunucuyu da keser. `stream=True` iken akış gövdesinin okunmasını da kapsar (okumalar arasında kodunuzun harcadığı süre dahil) |
 
 İstek düzeyi `timeout=` (sayı, `(connect, read)` ya da `Timeout`) o istek için
 oturumunkini geçersiz kılar. Zaman aşımları bağlantıya değil isteğe aittir: açık
@@ -392,6 +392,12 @@ baytlarını taşır. Düz `http://` hedefler HTTP proxy'sine CONNECT'siz, mutla
 biçimli istekle (`GET http://host/yol HTTP/1.1`, `Proxy-Authorization` dahil)
 gider; SOCKS5'te tünelin içinde düz HTTP konuşulur.
 
+**`https://` proxy:** proxy'nin kendisine de TLS ile bağlanılır (varsayılan port 443), böylece
+CONNECT ve proxy parolası ağda açık gitmez. Proxy'nin sertifikası ve adı oturumun `verify`
+kökleriyle doğrulanır (`verify="ca.pem"` proxy'nin kökünü de içermeli); uymazsa hiçbir şey
+gönderilmeden `ProxyError`. Bu dış TLS'i sistemin OpenSSL'i kurar, hedefin gördüğü parmak izi
+değişmez; `cert=` proxy'ye sunulmaz. Python 3.10'da `AsyncSession(impersonate=None)` ile çalışmaz.
+
 **Ortam değişkenleri** (`trust_env=True`, varsayılan; requests/httpx gibi):
 `proxy=`/`proxies=` verilmemişse `http://` için `HTTP_PROXY`, `https://` için
 `HTTPS_PROXY`, ikisi de yoksa `ALL_PROXY` kullanılır (küçük harfli adlar
@@ -480,7 +486,7 @@ verir veya belgelenmiştir:
   bütün döner; sıkıştırma (`permessage-deflate`) varsayılan önerilir. Proxy ve eşzamanlı kullanım
   için `AsyncSession` daha kapsamlıdır.
 - **AsyncSession proxy:** `proxy=` / `proxies=` senkron `Session` ile aynı
-  anlamdadır (HTTP CONNECT + Basic, SOCKS5 / RFC 1929; `https://` proxy yok).
+  anlamdadır (HTTP CONNECT + Basic, SOCKS5 / RFC 1929, `https://` proxy).
   Tünelin içinde hem `impersonate` (kendi TLS yığını) hem stdlib `ssl`
   çalışır (Python 3.10'da da). `set_proxies([...])` rotasyonu proxy'yi gerçekten
   kullanır ve `proxy=`'yi geçersiz kılar.
@@ -546,8 +552,6 @@ verir veya belgelenmiştir:
   sunuculara (Cloudflare, nginx, Google) karşı canlı testler her push/PR'da değil,
   yalnızca haftalık ve elle tetiklenen ayrı bir iş akışında çalışır.
 - **`verify=False` yok** (bilinçli; yukarıya bakın).
-- `Timeout.total`, başlıklar geldikten sonra akış (`stream=True`) gövdesinin
-  okunmasını sınırlamaz (oradaki her okuma `read` ile sınırlıdır).
 - İç güvenlik incelemesinin açık bulguları [docs/security-audit.md](docs/security-audit.md)'de.
 
 ## Modül yapısı

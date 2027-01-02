@@ -239,7 +239,7 @@ def test_sync_set_proxies_rotasyonu_ve_hatali_proxy_devre_disi(ca):
         s.get("https://localhost:9/")
     assert s._rotator.stats()["failed"] == ["http://127.0.0.1:1"]
     with pytest.raises(ValueError):
-        s.set_proxies(["https://proxy.test:1"])
+        s.set_proxies(["socks4://proxy.test:1"])
     s.close()
 
 

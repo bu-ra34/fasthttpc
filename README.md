@@ -99,7 +99,7 @@ with Session(transport=transport) as s:
 | Async | `AsyncSession` under asyncio, or trio through anyio (`fasthttpc[trio]`), with the same fingerprinting and real HTTP/2 multiplexing |
 | Streaming | `stream=True` / `s.stream(...)`; `iter_bytes`, `iter_text`, `iter_lines`, `iter_raw`, `iter_sse` (server-sent events) and the async `aiter_*` versions, over HTTP/1.1 and HTTP/2 |
 | Auth and hooks | Basic, Digest (RFC 7616), Bearer, `.netrc`, custom auth (requests or httpx style); requests-style `hooks=`, httpx-style `event_hooks=`; plugins on `Session` and `AsyncSession` |
-| Proxies | HTTP CONNECT (+Basic), SOCKS5 (RFC 1929), per request or per session, rotation; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with `trust_env=True`; TLS always terminates inside the tunnel |
+| Proxies | `http://` and `https://` (CONNECT, +Basic), SOCKS5 (RFC 1929), per request or per session, rotation; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with `trust_env=True`; TLS always terminates inside the tunnel |
 | Timeouts / limits / retries | `Timeout` (separate `read`/`write`, plus a `total` budget), applied per request also on reused keep-alive / HTTP/2 connections; `Limits` (including a decompressed body size limit against compression bombs, 256 MiB by default), urllib3-style `Retry` with `Retry-After` |
 | Threads | One `Session` can be shared by many threads: over HTTP/2 they send at the same time on one connection, over HTTP/1.1 connections are exclusive, `max_connections` enforced under contention, per-request settings never leak, deterministic `close()` ([details](https://bu-ra34.github.io/fasthttpc/usage/#using-one-session-from-many-threads)) |
 | Content decoding | gzip, deflate, brotli, zstd (chained encodings too), identical for streaming and non-streaming, sync and async |
@@ -224,11 +224,7 @@ privately via GitHub security advisories.
   `cert=`, is not used under trio (`http3=True` falls back, `"force"` raises
   `Http3ConnectError`), buffers the whole response body (also
   with `stream=True`), and never uses resumption or 0-RTT.
-- `https://` proxies (TLS to the proxy) are not supported; an explicit or
-  environment proxy URL with such a scheme raises `ValueError`. Proxy and CA
-  environment variables are read once, when the session is created.
-- `Timeout.total` does not bound reading a streamed body after the headers
-  arrived (each read there is bounded by `read`).
+- Proxy and CA environment variables are read once, when the session is created.
 - Four browser families are modelled; profiles are snapshots and age. The
   Android profile is built from Chromium's source and not confirmed by a capture. Known per-profile deviations (e.g. no trust-anchor retry,
   an estimated Firefox ECH GREASE length) are listed in
