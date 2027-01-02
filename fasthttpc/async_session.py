@@ -779,7 +779,7 @@ class AsyncSession:
                             reader, writer, sni, self.impersonate, ca_path=self._ca_path,
                             port=port, client_cert=self.client_cert, **kw, **ech_kw)   # bilet anahtarı: proxy'nin değil hedefin portu
                     except BaseException:
-                        writer.close()
+                        B.drop(writer)
                         raise
 
                 if self.legacy_tls:
@@ -806,6 +806,7 @@ class AsyncSession:
                     host, port, ssl=ctx, server_hostname=sni)
             else:
                 reader, writer = await async_connect_via_proxy(proxy, host, port, timeout=connect_to, progress=progress, ca_path=self._ca_path)
+                tcp = B.tcp_under_tls(writer)
                 try:
                     if hasattr(writer, "start_tls"):   # Python 3.11+
                         await writer.start_tls(ctx, server_hostname=sni)
@@ -815,7 +816,7 @@ class AsyncSession:
                     else:
                         writer = await _start_tls_py310(reader, writer, ctx, sni)
                 except BaseException:
-                    writer.close()
+                    B.drop(writer, tcp)
                     raise
             from .security.tls12_legacy import tls_info as _tls_info
             state = connection_state(writer.get_extra_info("ssl_object"), self.legacy_tls)
@@ -2137,7 +2138,7 @@ class AsyncWebSocket:
             head, _, leftover = bytes(resp).partition(b"\r\n\r\n")
             core = WebSocketCore(validate_handshake_response(head, expected, compression), max_size)
         except BaseException as e:
-            writer.close()
+            B.drop(writer)
             raise_translated(e)
 
         core.feed(leftover)          # 101'den hemen sonra gelen frame'ler kaybolmasın

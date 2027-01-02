@@ -623,7 +623,7 @@ async def async_connect_via_proxy(proxy: ProxyConfig, host: str, port: int,
         try:
             await async_open_tunnel(reader, writer, proxy, host, port)
         except BaseException:
-            writer.close()
+            B.drop(writer)
             raise
         return reader, writer
 

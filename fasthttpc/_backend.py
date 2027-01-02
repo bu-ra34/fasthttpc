@@ -406,6 +406,22 @@ async def wait_closed(w) -> None:
     await asyncio.shield(inner)
 
 
+def tcp_under_tls(w: Any) -> Any:
+    """asyncio'nun TLS taşımasının altındaki TCP taşıması; TLS yoksa ``None``."""
+    t = getattr(getattr(w, "writer", w), "transport", None)
+    return getattr(getattr(t, "_ssl_protocol", None), "_transport", None)
+
+
+def drop(w: Any, tcp: Any = None) -> None:
+    """El sıkışması başarısız bağlantıyı bırakır (beklenmez). TLS taşımada ``close()`` karşı tarafın
+    close_notify'ını bekler, olay döngüsü önce biterse soket açık kalırdı: orada TCP hemen kesilir.
+    ``tcp``: :func:`tcp_under_tls`'in önceden alınmış sonucu (başarısız ``start_tls`` onu koparır)."""
+    tcp = tcp or tcp_under_tls(w)
+    w.close()
+    if tcp is not None:
+        tcp.abort()
+
+
 async def close_streams(writers: list, timeout: float) -> None:
     """Boştaki akışların ``wait_closed``'ını en fazla ``timeout`` sn bekler.
 
