@@ -76,7 +76,9 @@
 - WebSocket: no HTTP/2 tunnel (RFC 8441), and no automatic ping.
 - Four browser families are modelled (Chrome, Edge, Firefox, Safari); profiles age
   (see [Profiles](profiles.md#is-a-profile-out-of-date)).
-- Pure-Python framing is slower than OpenSSL for bulk transfers.
+- Per-request work is pure Python. Large downloads are about as fast as with curl_cffi
+  (with `cryptography` 47 or newer); aiohttp's compiled parser is about 27 % faster for
+  many concurrent HTTP/1.1 requests (see [Performance](performance.md#results)).
 
 ## Browser fingerprint deviations
 

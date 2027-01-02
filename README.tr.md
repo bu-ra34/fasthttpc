@@ -103,7 +103,7 @@ Dürüst karşılaştırma; burada "olgunluk" özellikler kadar önemlidir.
 | Yerleşik yanıt önbelleği | Evet (RFC 9111) | Hayır | Hayır | Hayır |
 | Olgunluk / üretim kullanımı | **Alpha, genç; yalnızca iç inceleme, bağımsız denetim yok** | requests: çok olgun | httpx: olgun | curl_cffi: olgun |
 | Gerçek dünyada sertleşme yılı | Yok | requests: >10 | httpx: >5 | curl_cffi: birkaç |
-| Hız | Küçük istekler: [performans](https://bu-ra34.github.io/fasthttpc/performance/); büyük aktarımda C ve Rust istemcilerinden yavaş | Yeterince hızlı | Yeterince hızlı | En hızlı |
+| Hız | Küçük istekler: [performans](https://bu-ra34.github.io/fasthttpc/performance/); büyük indirmede curl_cffi düzeyinde | Yeterince hızlı | Yeterince hızlı | En hızlı |
 
 ## Güvenlik modeli
 

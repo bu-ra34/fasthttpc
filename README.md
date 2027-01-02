@@ -143,7 +143,7 @@ Honest comparison; "maturity" matters as much as features here.
 | Response cache built in | Yes (RFC 9111) | No | No | No |
 | Maturity / production use | **Alpha, young; internal review only, no external audit** | requests: very mature | httpx: mature | curl_cffi: mature |
 | Years of real-world hardening | None | requests: >10 | httpx: >5 | curl_cffi: several |
-| Speed | Small requests: see [performance](https://bu-ra34.github.io/fasthttpc/performance/); slower than C and Rust clients on large transfers | Fast enough | Fast enough | Fastest |
+| Speed | Small requests: see [performance](https://bu-ra34.github.io/fasthttpc/performance/); large downloads are on par with curl_cffi | Fast enough | Fast enough | Fastest |
 
 Choose fasthttpc if you want a dependency-light, readable, inspectable client
 whose TLS fingerprint you can control precisely, or you cannot ship C
@@ -229,7 +229,8 @@ privately via GitHub security advisories.
   Android profile is built from Chromium's source and not confirmed by a capture. Known per-profile deviations (e.g. no trust-anchor retry,
   an estimated Firefox ECH GREASE length) are listed in
   [limits](https://bu-ra34.github.io/fasthttpc/limits/).
-- Pure-Python crypto framing is slower than OpenSSL for large bulk transfers.
+- Per-request work is pure Python: aiohttp, for example, is faster for many concurrent
+  HTTP/1.1 requests (see [Performance](https://bu-ra34.github.io/fasthttpc/performance/)).
 - Open findings of the internal review are listed in the
   [security review](https://bu-ra34.github.io/fasthttpc/security-audit/).
 

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import random
 import ssl
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,14 @@ both = pytest.mark.parametrize("mode", ["sync", "async"])
 imps = pytest.mark.parametrize("imp", ["chrome", None])
 BODY = random.Random(3).randbytes(1_500_000)
 AUTH = "Basic " + base64.b64encode("ali:gizli ş".encode()).decode()
+
+
+@pytest.fixture(autouse=True)
+def _tls_icinde_tls(request):
+    """Python 3.10'un asyncio'su OpenSSL'i TLS içinde kuramaz: o birleşim açık hata verir (son test)."""
+    p = getattr(getattr(request.node, "callspec", None), "params", {})
+    if sys.version_info < (3, 11) and p.get("mode") == "async" and "imp" in p and p["imp"] is None:
+        pytest.skip("Python 3.10 asyncio: TLS içinde OpenSSL yok")
 
 
 def pieces(b, n=16000):
@@ -286,3 +295,10 @@ def test_url_ve_ortam(monkeypatch):
     with Session() as s:
         got = s.pool.proxy_for(URL("https://a.test/"))
     assert (got.scheme, got.port) == ("https", 8443)
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 11), reason="yalnız Python 3.10")
+def test_python_310_async_openssl_acik_hata(certs):
+    with TLSProxy(certs["proxy"]) as px, pytest.raises(ProxyError, match="3.11"):
+        run("async", None, lambda c: c("GET", "https://localhost:1/"), impersonate=None, verify=certs["ca"],
+            proxy=f"https://localhost:{px.port}")

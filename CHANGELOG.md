@@ -68,9 +68,14 @@ gerçek ECH ve tarayıcının QUIC parmak iziyle HTTP/3.
   Öteki profiller eskisi gibi aioquic ister. `fasthttpc.http3.available()` profil alır.
 
 ### Hız
-Yerel Linux sunucusunda 0.8.0'a göre: ardışık istek yaklaşık üçte bir hızlı; 50 eşzamanlı async
-HTTP/1.1'de 1,7, HTTP/2'de 2 kat; 64 MiB indirme HTTP/1.1'de 1,3, HTTP/2'de 1,6 kat. Koşullar ve
-öbür istemciler docs/performance.md'de.
+Yerel Linux sunucusunda 0.8.0'a göre: ardışık istek yaklaşık 1,4 kat; 50 eşzamanlı async
+HTTP/1.1'de 1,8, HTTP/2'de 2,1 kat; 64 MiB indirme HTTP/1.1'de 1,5, HTTP/2'de 2,1 kat. Büyük
+indirmede curl_cffi ile başa baş; eşzamanlı async HTTP/1.1'de aiohttp hâlâ yaklaşık %27 önde.
+Koşullar ve öbür istemciler docs/performance.md'de.
+- Uzunluğu bilinen büyük gövde (TLS 1.3) doğrudan sonucun belleğine çözülür, senkron ve async;
+  `cryptography` 47 ve üstü gerekir, eskisinde kayıtlar eskisi gibi kopyalanır.
+- `AsyncSession`: gelen veri asyncio'nun tamponuna uğramaz, okuma başına zamanlayıcı kurulmaz.
+  Olmayan `~/.netrc` saniyede en çok bir kez yeniden aranır.
 - İstek başına Python yükü azaldı: yalın URL'ler, profil başlıkları, başlık sırası, HPACK ve
   Huffman çözümü hazır sonuçları kullanır; kurulu olmayan `brotli`/`zstandard` her el
   sıkışmada yeniden aranmaz.
