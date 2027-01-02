@@ -762,6 +762,19 @@ class Session:
     ) -> bytes:
         """Gövdeyi tamamen toplar (bkz. :meth:`_iter_body`)."""
         out = BytesIO()       # büyürken belleği yerinde uzatır, getvalue() kopyasızdır
+        read_body = getattr(conn.socket, "read_body", None)
+        if framing is not None and framing.kind == "length" and not framing.codings \
+                and framing.length >= 65536 and read_body is not None:
+            out.write(memoryview(first_body_chunk)[:framing.length])
+            while (left := framing.length - out.tell()) > 0:
+                left -= read_body(out, left)        # kayıtlar doğrudan out'a çözülür
+                if left:
+                    chunk = self._read_app_data(conn)
+                    if not chunk:
+                        raise ConnectionResetError("Incomplete response body: received "
+                                                   f"{out.tell()}/{framing.length} bytes.")
+                    out.write(memoryview(chunk)[:left])
+            return out.getvalue()
         for chunk in self._iter_body(conn, first_body_chunk, headers, framing):
             out.write(chunk)
         return out.getvalue()

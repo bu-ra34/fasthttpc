@@ -22,6 +22,7 @@ import struct
 import socket
 import hashlib
 import hmac
+from io import BytesIO
 from typing import Callable, Iterable, Optional
 
 from ..crypto_math import (
@@ -34,7 +35,7 @@ from ..tls_crafter import (
 )
 from .._log import get_logger
 from ..exceptions import TLSError
-from ..transport.iotimeout import send_all
+from ..transport.iotimeout import IOTimeouts, is_attributed, send_all, total_timeout_error
 from .alerts import describe_alert
 from .ech import retry_configs
 from .keyshare import (
@@ -56,6 +57,8 @@ from .cert_validator import (
 )
 
 logger = get_logger("tls")
+
+_ZEROS = bytes(262144)
 
 # RFC 8446 §4.1.3 — ServerHello.random bu değere eşitse mesaj aslında bir
 # HelloRetryRequest'tir: SHA-256("HelloRetryRequest")
@@ -409,11 +412,11 @@ class EncryptedSocket:
     def __init__(self, raw_socket: socket.socket, crypto_state: dict):
         self.raw_socket = raw_socket
         self.state = crypto_state
-        # Okuma tamponu: bytearray + okuma ofseti. `bytes += chunk` ve her record'da
-        # dilimleyerek yeni bytes üretmek büyük indirmelerde O(n^2) kopyalamaya yol açıyordu.
-        self.read_buffer = bytearray()
-        self._rbuf_off = 0
-        self._recv_size = self._RECV_SIZE
+        # Okuma tamponu: sabit boylu, soket doğrudan içine yazar; okunmamış bayt [_r, _w) aralığında.
+        # Büyük gövdede _BULK'a büyür, boşalıp küçük okumalara dönülünce eski boyuna iner.
+        self._rb = memoryview(bytearray(self._BUF))
+        self._r = self._w = 0
+        self._full = False                      # son okuma tamponu doldurdu: çekirdekte daha var
         # AEAD nesneleri anahtar başına bir kez kurulur (OpenSSL context kurulumu
         # record başına tekrarlanmaz). Anahtar bytes'ı önbellek anahtarı olduğundan
         # anahtar değişince (handshake->app, KeyUpdate) otomatik olarak yeni nesne oluşur.
@@ -421,7 +424,7 @@ class EncryptedSocket:
         self._post_hs_buffer = b""
         # İsteğin süreleri (transport.iotimeout.IOTimeouts; Session her istekte ayarlar).
         # None iken gönderim soketin o anki zaman aşımıyla yapılır (el sıkışma: connect).
-        self.io = None
+        self.io: Optional[IOTimeouts] = None
         # HTTP/2 çoklamasında okuyan ve yazan ayrı iş parçacıklarıdır: okurken doğan gönderimler
         # (KeyUpdate yanıtı) hemen yapılmaz, yazma sırasına girer (defer(işlev)).
         self.defer: "Callable[[Callable[[], None]], None] | None" = None
@@ -440,73 +443,149 @@ class EncryptedSocket:
         """Anahtar değiştiğinde (KeyUpdate) eski AEAD nesnelerini bırakır."""
         self._cipher_cache.clear()
 
-    # Tek recv() ile istenen en fazla bayt. 16 KiB, tam boy bir record'u (16 KiB + 22)
-    # bile İKİ sistem çağrısına bölüyordu; 64 KiB ~4 record'u tek çağrıda alır. Tampon
-    # yine de sınırlı kalır (bkz. _read_raw_record'daki sıkıştırma).
-    # Tampon dolu dönüyorsa (büyük gövde) sonraki okuma daha büyük istenir.
-    _RECV_SIZE = 65536
-    _RECV_BULK = 131072
+    # Bir kayıt en çok 5 + 2^14 + 256 bayttır; tampon en az iki kaydı alır.
+    _BUF = 36864
+    _BULK = 262144
+
+    def _recv_more(self) -> int:
+        """Soketten tampona BİR okuma; gelen bayt sayısı (0: EOF)."""
+        rb, r, w = self._rb, self._r, self._w
+        size = self._BULK if self._full else self._BUF if r == w else len(rb)
+        if size != len(rb):
+            new = memoryview(bytearray(size))
+            new[:w - r] = rb[r:w]
+            self._rb, rb, r, w = new, new, 0, w - r
+        elif r == w:
+            r = w = 0
+        elif len(rb) - w < 5 + MAX_CIPHERTEXT:
+            rb[:w - r] = rb[r:w]
+            r, w = 0, w - r
+        self._r, self._w = r, w
+        raw = self.raw_socket
+        into = getattr(raw, "recv_into", None)
+        if into is not None:
+            n: int = into(rb[w:])
+        else:
+            data = raw.recv(len(rb) - w)
+            n = len(data)
+            rb[w:w + n] = data
+        self._w = w + n
+        self._full = w + n == len(rb)
+        return n
 
     def _fill(self, need: int, eof_msg: str) -> None:
         """Tamponda okunmamış en az `need` bayt olana kadar soketten okur."""
-        buf = self.read_buffer
-        while len(buf) - self._rbuf_off < need:
-            chunk = self.raw_socket.recv(self._recv_size)
-            if not chunk:
+        while self._w - self._r < need:
+            if not self._recv_more():
                 raise ConnectionResetError(eof_msg)
-            self._recv_size = self._RECV_BULK if len(chunk) >= self._RECV_SIZE else self._RECV_SIZE
-            buf += chunk
 
     def record_ready(self) -> bool:
         """Tamponda tam bir kayıt var mı (``recv_record`` soketi beklemeden döner)?"""
-        buf, off = self.read_buffer, self._rbuf_off
-        n = len(buf) - off
-        return n >= 5 and n >= 5 + ((buf[off + 3] << 8) | buf[off + 4])
+        rb, r = self._rb, self._r
+        n = self._w - r
+        return n >= 5 and n >= 5 + ((rb[r + 3] << 8) | rb[r + 4])
 
     def _open_buffered(self) -> Optional[bytes]:
         """Hızlı yol: tamponda hazır, dolgusuz uygulama verisi kaydını kopyalamadan çözer.
         Başka her durumda (eksik, el sıkışma, alert, sınır aşımı) hiçbir şey tüketmeden ``None``."""
-        buf, off = self.read_buffer, self._rbuf_off
-        n = len(buf) - off
-        if n < 5 or buf[off] != 23 or self._post_hs_buffer:
+        rb, r = self._rb, self._r
+        n = self._w - r
+        if n < 5 or rb[r] != 23 or self._post_hs_buffer:
             return None
-        end = off + 5 + ((buf[off + 3] << 8) | buf[off + 4])
+        end = r + 5 + ((rb[r + 3] << 8) | rb[r + 4])
         state = self.state
-        if end > len(buf) or not 17 < end - off - 5 <= MAX_CIPHERTEXT or not state.get("using_app_keys"):
+        if end > self._w or not 17 < end - r - 5 <= MAX_CIPHERTEXT or not state.get("using_app_keys"):
             return None
         seq = state["app_server_seq_num"]
         if seq > _MAX_SEQ_NUM or not state.get("is_tls13"):
             return None
         cipher = self._cipher(state["app_server_write_key"])[0]
-        with memoryview(buf) as mv:
-            head = mv[off:off + 5].tobytes()
-            with mv[off + 5:end] as body:
-                try:
-                    pt = cipher.open(_nonce(state["app_server_write_iv"], seq), body, head)
-                except ValueError:
-                    return None                 # hatayı yavaş yol verir
+        try:
+            pt = cipher.open(_nonce(state["app_server_write_iv"], seq), rb[r + 5:end], rb[r:r + 5].tobytes())
+        except ValueError:
+            return None                         # hatayı yavaş yol verir
         if pt[-1] != 23 or len(pt) > MAX_PLAINTEXT + 1:
             return None
         state["app_server_seq_num"] = seq + 1
-        self._consume(end)
+        self._r = end
         return pt[:-1]
 
-    def _consume(self, off: int) -> None:
-        """Tamponun ``off``'a kadarı okundu."""
-        if off == len(self.read_buffer):
-            self.read_buffer.clear()
-            off = 0
-        elif off > 65536:
-            # Tüketilmiş baştaki kısmı ara sıra at (amortize O(1)).
-            del self.read_buffer[:off]
-            off = 0
-        self._rbuf_off = off
+    def open_ready(self, dst: memoryview, pos: int, end: int) -> int:
+        """Tamponda hazır bekleyen uygulama verisi kayıtlarını ``dst[pos:end]``'e art arda çözer;
+        yeni ``pos``. Soketi beklemez. Kayıt ``end``'i aşacaksa ya da :meth:`_open_buffered`'ın
+        bakmayacağı türdense tüketmeden durur: onu :meth:`recv_record` işler.
 
-    def _await_record(self) -> int:
+        Her kaydın içerik türü baytı da yazılır (sonraki kayıt üstüne yazar): ``dst[end]`` da
+        yazılabilir olmalı. ``pos``'tan sonrası çöptür, doğrulanmamış kayıt artığı bile olabilir."""
+        state = self.state
+        if self._post_hs_buffer or not (state.get("using_app_keys") and state.get("is_tls13")):
+            return pos
+        open_into = self._cipher(state["app_server_write_key"])[0].open_into
+        if open_into is None:                   # cryptography < 47
+            return pos
+        rb, r, w = self._rb, self._r, self._w
+        seq = first = state["app_server_seq_num"]
+        iv = int.from_bytes(state["app_server_write_iv"], "big")
+        while w - r >= 5:
+            size = (rb[r + 3] << 8) | rb[r + 4]
+            stop, last = r + 5 + size, pos + size - 17
+            if stop > w or rb[r] != 23 or last > end or not 17 < size <= MAX_CIPHERTEXT or seq > _MAX_SEQ_NUM:
+                break
+            try:
+                open_into((iv ^ seq).to_bytes(12, "big"), rb[r + 5:stop], rb[r:r + 5], dst[pos:last + 1])
+            except ValueError:
+                break
+            if dst[last] != 23 or size - 17 > MAX_PLAINTEXT:
+                break
+            pos, r, seq = last, stop, seq + 1
+        if seq != first:
+            self._r = r
+            state["app_server_seq_num"] = seq
+        return pos
+
+    def read_body(self, out: BytesIO, need: int) -> int:
+        """``Content-Length``'li büyük gövde: kayıtları doğrudan ``out``'un belleğine çözer.
+
+        En çok ``need`` bayt ekler ve eklediğini döner. Özel işlem isteyen bir kayıtta (alert,
+        KeyUpdate, dolgu, gövdeyi aşan veri) ya da EOF'ta erken döner; çağıran olağan yoldan sürdürür."""
+        start = pos = cap = out.tell()
+        goal = start + need
+        io = self.io
+        try:
+            while pos < goal:
+                if cap - pos <= MAX_PLAINTEXT and cap <= goal:
+                    # Yer, veri geldikçe açılır: bildirilen uzunluk kadar bellek baştan ayrılmaz.
+                    out.seek(cap)
+                    cap += out.write(_ZEROS[:goal + 1 - cap])
+                with out.getbuffer() as dst:
+                    new = self.open_ready(dst, pos, min(goal, cap - 1))
+                if new != pos:
+                    pos = new
+                elif self.record_ready():
+                    break
+                elif io is None or io.deadline is None:
+                    if not self._recv_more():
+                        break
+                else:
+                    t, by_total = io.limit(io.read)
+                    self.raw_socket.settimeout(t)
+                    try:
+                        if not self._recv_more():
+                            break
+                    except TimeoutError as e:
+                        if by_total and not is_attributed(e):
+                            raise total_timeout_error() from None
+                        raise
+        finally:
+            out.truncate(pos)
+            out.seek(pos)
+        return pos - start
+
+    def wait_record(self) -> int:
         """Tamponda baştan sona bir record olana kadar okur; yükünün uzunluğu."""
         self._fill(5, "Connection lost while waiting for an encrypted TLS record!")
-        buf, off = self.read_buffer, self._rbuf_off
-        rec_len = (buf[off + 3] << 8) | buf[off + 4]
+        rb, r = self._rb, self._r
+        rec_len = (rb[r + 3] << 8) | rb[r + 4]
         if rec_len > MAX_CIPHERTEXT:
             self.close()
             raise TLSProtocolError(
@@ -517,13 +596,11 @@ class EncryptedSocket:
 
     def _read_raw_record(self) -> tuple[int, bytes, bytes]:
         """Telden bir ham TLS record'u okur: (rec_type, 5 baytlık header, payload)."""
-        end = self._rbuf_off + 5 + self._await_record()
-        off = self._rbuf_off
-        # Görünüm, tampon yeniden boyutlanmadan önce bırakılır.
-        with memoryview(self.read_buffer) as mv:
-            record_header = mv[off:off + 5].tobytes()
-            payload = mv[off + 5:end].tobytes()
-        self._consume(end)
+        size = self.wait_record()
+        r, rb = self._r, self._rb
+        record_header = rb[r:r + 5].tobytes()
+        payload = rb[r + 5:r + 5 + size].tobytes()
+        self._r = r + 5 + size
         return record_header[0], record_header, payload
 
     def send_record(self, data: bytes, content_type: int = 0x17, use_app_keys: bool = True) -> None:
@@ -582,7 +659,7 @@ class EncryptedSocket:
         application verisi beklerken handshake record'ları burada yutulmalıdır.
         """
         while True:
-            self._await_record()
+            self.wait_record()
             data = self._open_buffered()
             if data is not None:
                 return data, 23

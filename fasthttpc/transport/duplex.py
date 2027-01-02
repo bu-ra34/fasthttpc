@@ -12,7 +12,7 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 from .iotimeout import SEND_CHUNK, IOTimeouts, bare_copy
 
@@ -70,12 +70,21 @@ class DuplexSocket:
         return self._read_timeout
 
     def recv(self, n: int) -> bytes:
-        sock, t = self._sock, self._read_timeout
+        data: bytes = self._receive(self._sock.recv, n)
+        return data
+
+    def recv_into(self, view: memoryview) -> int:
+        n: int = self._receive(self._sock.recv_into, view)
+        return n
+
+    def _receive(self, op: "Callable[[Any], Any]", arg: Any) -> Any:
+        """``recv(n)`` ya da ``recv_into(view)``."""
+        t = self._read_timeout
         if self._more and not self._is_ssl:     # büyük gövde: veri hazır, süre hesabı gereksiz
             self._more = False
             try:
-                data = sock.recv(n)
-                self._more = len(data) >= _BULK
+                data = op(arg)
+                self._more = (data if type(data) is int else len(data)) >= _BULK
                 return data
             except (BlockingIOError, InterruptedError):
                 pass
@@ -97,19 +106,19 @@ class DuplexSocket:
             try:
                 if self._is_ssl:
                     with self._io_lock:
-                        data = sock.recv(n)
+                        data = op(arg)
                 else:
-                    data = sock.recv(n)
-                    self._more = len(data) >= _BULK
+                    data = op(arg)
+                    self._more = (data if type(data) is int else len(data)) >= _BULK
                 return data
             except ssl.SSLWantWriteError:
                 write = True
             except (BlockingIOError, InterruptedError, ssl.SSLWantReadError):
                 if self._woken:                 # Windows: kapatılan yönde okuma hata vermeyebilir
-                    return b""
+                    return b"" if type(arg) is int else 0
             except OSError:
                 if self._woken:                 # kendi kapattığımız yönde (ör. Python 3.14: EPIPE)
-                    return b""
+                    return b"" if type(arg) is int else 0
                 raise
 
     def _wait_readable(self, mask: int, end: Optional[float]) -> int:

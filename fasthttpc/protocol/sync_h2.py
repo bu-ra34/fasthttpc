@@ -47,6 +47,7 @@ _MAX_STREAM_ID = 2 ** 31 - 1
 _SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS", "TRACE"))
 _MAX_WINDOW = 2 ** 31 - 1
 _MAX_FRAME = 16384              # SETTINGS_MAX_FRAME_SIZE'ı hiçbir profil büyütmez
+_IN_SIZE = 65536               # çözülmüş veri tamponu; en az bir frame + bir kayıt
 # Sunucu SETTINGS'i gelene kadar (ya da hiç söylemezse) varsayılan; Chromium da 100 alır.
 _DEFAULT_MAX_STREAMS = 100
 
@@ -124,6 +125,7 @@ class Http2Connection:
         self.sock = encrypted_socket
         raw = getattr(encrypted_socket, "raw_socket", None)
         self._record_ready = getattr(encrypted_socket, "record_ready", None)
+        self._open_ready = getattr(encrypted_socket, "open_ready", None)
         self._duplex: Any = raw if hasattr(raw, "drain") else None
         self._h2 = h2_for_profile(profile)
         self._decoder = HpackDecoder(max_table_size=h2_setting(self._h2, 0x1, HPACK_DEFAULT_TABLE_SIZE),
@@ -147,7 +149,9 @@ class Http2Connection:
         self.max_streams = _DEFAULT_MAX_STREAMS
         self.settings_received = False
         # Yalnız liderin dokunduğu çözümleme durumu.
-        self._recv_buf = bytearray()
+        # Çözülmüş, henüz dağıtılmamış baytlar [0, _in_end): en çok yarım bir frame + yeni kayıtlar.
+        self._in = memoryview(bytearray(_IN_SIZE))
+        self._in_end = 0
         self._hblock = bytearray()
         self._hblock_sid = 0
         self._hblock_end = False
@@ -390,15 +394,26 @@ class Http2Connection:
             raw.settimeout(timeout)
         try:
             while True:
-                data, kind = self.sock.recv_record(skip_post_handshake=True)
-                if kind == 21:
-                    data = b""                  # close_notify / alert: bağlantı bitti
-                elif kind != 23:
-                    break
-                if not data:
-                    raise Http2ConnectionError("Connection closed unexpectedly.")
+                start, end = self._in_end, self._in_end
+                if self._open_ready is not None:
+                    self.sock.wait_record()
+                    end = self._open_ready(self._in, start, len(self._in) - 1)   # hazır kayıtlar doğrudan yerine
+                if end == start:
+                    data, kind = self.sock.recv_record(skip_post_handshake=True)
+                    if kind == 21:
+                        data = b""              # close_notify / alert: bağlantı bitti
+                    elif kind != 23:
+                        break
+                    if not data:
+                        raise Http2ConnectionError("Connection closed unexpectedly.")
+                    end += len(data)
+                    if end > len(self._in):     # OpenSSL yolu: tek okumada büyük parça
+                        grown = memoryview(bytearray(end))
+                        grown[:start] = self._in[:start]
+                        self._in = grown
+                    self._in[start:end] = data
                 self.last_recv = time.perf_counter()
-                self._recv_buf += data
+                self._in_end = end
                 self._dispatch_buffer()
                 if self._record_ready is None or not self._record_ready():
                     break
@@ -418,8 +433,8 @@ class Http2Connection:
                 self._fail(e)
 
     def _dispatch_buffer(self) -> None:
-        buf = self._recv_buf
-        off, n = 0, len(buf)
+        buf, n = self._in, self._in_end
+        off = 0
         try:
             while n - off >= 9:
                 length = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2]
@@ -430,30 +445,27 @@ class Http2Connection:
                     break
                 sid = int.from_bytes(buf[off + 5:off + 9], "big") & 0x7FFFFFFF
                 kind, flags = buf[off + 3], buf[off + 4]
-                if kind == FrameType.DATA and not flags & FrameFlags.PADDED and not self._hblock_sid \
-                        and not self.debug:
-                    # Gövde tampondan doğrudan yerine yazılır, araya kopya girmez.
-                    with memoryview(buf) as mv, mv[off + 9:end] as view:
-                        off = end
-                        self._on_data(HTTP2Frame(length, kind, flags, sid, view))
+                payload, off = buf[off + 9:end], end
+                if kind == 0 and not flags & 0x8 and not self._hblock_sid and not self.debug:
+                    # DATA, dolgusuz: gövde tampondan doğrudan yerine yazılır, araya kopya girmez.
+                    self._on_data(sid, length, payload, bool(flags & 0x1))
                     continue
-                with memoryview(buf) as mv:     # yük tek kopya
-                    payload = mv[off + 9:end].tobytes()
-                frame = HTTP2Frame(length, kind, flags, sid, payload)
-                off = end
+                frame = HTTP2Frame(length, kind, flags, sid, payload.tobytes())
                 if self.debug:
                     logger.debug("h2 frame received: %r", frame)
                 self._dispatch(frame)
         finally:
-            del buf[:off]
+            if off:
+                buf[:n - off] = buf[off:n]
+                self._in_end = n - off
 
     # ------------------------------------------------------------- dağıtım (lider)
     def _dispatch(self, f: HTTP2Frame) -> None:
         t = f.type
         if self._hblock_sid and (t != FrameType.CONTINUATION or f.stream_id != self._hblock_sid):
             raise self._protocol_error(1, "CONTINUATION sequence was interrupted")
-        if t == FrameType.DATA:
-            self._on_data(f)
+        if t == FrameType.DATA:             # pencere, padding dahil HAM uzunlukla açılır
+            self._on_data(f.stream_id, len(f.payload), _strip_data_frame_padding(f), f.end_stream)
         elif t in (FrameType.HEADERS, FrameType.CONTINUATION):
             self._on_headers(f)
         elif t == FrameType.WINDOW_UPDATE:
@@ -481,37 +493,36 @@ class Http2Connection:
             st.error = error
         st.cond.notify_all()
 
-    def _on_data(self, f: HTTP2Frame) -> None:
-        if f.stream_id == 0:
+    def _on_data(self, sid: int, n: int, data: "Union[bytes, memoryview]", end_stream: bool) -> None:
+        """``n``: dolgu dahil ham uzunluk (akış kontrolü onunla işler); ``data``: içerik."""
+        if sid == 0:
             raise self._protocol_error(1, "DATA on stream 0")
-        n = len(f.payload)                      # pencere, padding dahil HAM uzunlukla açılır
-        data = _strip_data_frame_padding(f)
         with self._lock:
-            st = self._streams.get(f.stream_id)
             out = b""
             self._conn_unacked += n
             if self._conn_unacked >= self._wu_conn_threshold:       # stream sonu ayrıca yollatmaz
                 out = _window_update_frame(0, self._conn_unacked)
                 self._conn_unacked = 0
+            st = self._streams.get(sid)
             if st is not None:
-                st.progress = time.perf_counter()
-                if data:
-                    st._got += len(data)
+                st.progress = self.last_recv
+                size = len(data)
+                if size:
+                    st._got += size
                     if st.streaming:
                         st._chunks.append(bytes(data))
                     else:
                         st._body.write(data)
-                if st._expect is not None and (st._got > st._expect or (f.end_stream and st._got != st._expect)):
-                    self._bad_length(st, f.end_stream)
-                elif f.end_stream:
+                if st._expect is not None and (st._got > st._expect or (end_stream and st._got != st._expect)):
+                    self._bad_length(st, end_stream)
+                elif end_stream:
                     st.ended = True
                     self._end(st)
+                elif st.streaming:
+                    st._unacked += n - size         # padding'i kimse tüketmez
+                    st.cond.notify()
                 else:
-                    if st.streaming:
-                        st._unacked += n - len(data)        # padding'i kimse tüketmez
-                        st.cond.notify()
-                    else:
-                        out += self._stream_credit(st, n)
+                    out += self._stream_credit(st, n)
             if out:
                 self._control.append(out)
 

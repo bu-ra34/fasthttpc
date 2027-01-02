@@ -72,8 +72,8 @@ def test_tam_boy_recordlar_az_sistem_cagrisiyla_okunur():
     es = EncryptedSocket(sock, st)
     for seq in range(n):
         assert es.recv_record() == (bytes([seq % 256]) * size, 0x17)
-    assert sock.recv_calls <= len(wire) // EncryptedSocket._RECV_SIZE + 2
-    assert len(es.read_buffer) == 0
+    assert sock.recv_calls <= len(wire) // EncryptedSocket._BULK + 3
+    assert es._r == es._w
 
 
 def test_send_record_tek_sendall_ve_dogru_sifreli():

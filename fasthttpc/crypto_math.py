@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+from typing import Callable
 
                                                                               
                                                                              
@@ -42,10 +43,26 @@ def _hash_len(hash_alg) -> int:
     return known[1] if known else hash_alg().digest_size
 
 
+def _open_into(aead) -> "Callable[[bytes, memoryview, memoryview, memoryview], int] | None":
+    """``(nonce, ct||tag, aad, hedef)``: çözülen veriyi doğrudan hedefe yazar (cryptography 47+; eskisinde
+    ``None``). Tag tutmazsa ``ValueError``; o durumda hedefin içeriği kullanılmaz."""
+    decrypt_into = getattr(aead, "decrypt_into", None)
+    if decrypt_into is None:
+        return None
+
+    def open_into(nonce: bytes, ciphertext_and_tag: memoryview, aad: memoryview, out: memoryview) -> int:
+        try:
+            return decrypt_into(nonce, ciphertext_and_tag, aad, out)
+        except _InvalidTag as e:
+            raise ValueError("AEAD authentication tag mismatch.") from e
+    return open_into
+
+
 class FastAESGCM:
     """OpenSSL (AES-NI) tabanlı AES-GCM. encrypt_gcm/decrypt_gcm arayüzü."""
     def __init__(self, key: bytes):
         self._aead = AESGCM(key)
+        self.open_into = _open_into(self._aead)
 
     def encrypt_gcm(self, iv: bytes, plaintext: bytes, aad: bytes = b'') -> tuple:
         out = self._aead.encrypt(iv, plaintext, aad)
@@ -79,6 +96,7 @@ class FastChaCha20Poly1305:
     """OpenSSL tabanlı ChaCha20-Poly1305. encrypt_aead/decrypt_aead arayüzü."""
     def __init__(self, key: bytes):
         self._aead = ChaCha20Poly1305(key)
+        self.open_into = _open_into(self._aead)
 
     def encrypt_aead(self, nonce: bytes, plaintext: bytes, aad: bytes = b'') -> tuple:
         out = self._aead.encrypt(nonce, plaintext, aad)
